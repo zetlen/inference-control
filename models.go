@@ -145,6 +145,18 @@ func find(models []listed, name string) (listed, bool, error) {
 	return same[0], true, nil
 }
 
+// routeTo builds the route to a listed model using the highest-priority price available.
+func (b backend) routeTo(m listed) route {
+	r := route{b, m.ID, *b.Estimate, costBackend}
+	if m.price != nil {
+		r.price, r.source = *m.price, costListed
+	}
+	if p, ok := b.Prices[m.ID]; ok {
+		r.price, r.source = p, costSet
+	}
+	return r
+}
+
 func (s *server) route(ctx context.Context, k key, format, asked string) (route, error) {
 	backends, err := s.store.backends(ctx)
 	if err != nil {
@@ -179,14 +191,7 @@ func (s *server) route(ctx context.Context, k key, format, asked string) (route,
 			if !k.allows(m.ID) {
 				return route{}, refusal{403, "permission_error", fmt.Sprintf("This key may not use %s. It may use %s.", asked, strings.Join(k.Models, ", "))}
 			}
-			r := route{b, m.ID, *b.Estimate, costBackend}
-			if m.price != nil {
-				r.price, r.source = *m.price, costListed
-			}
-			if p, ok := b.Prices[m.ID]; ok {
-				r.price, r.source = p, costSet
-			}
-			return r, nil
+			return b.routeTo(m), nil
 		}
 	}
 	if len(unreachable) > 0 {

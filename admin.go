@@ -159,7 +159,7 @@ func (s *server) postKey(r *http.Request) (int, any, error) {
 var backendName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
 func (s *server) putBackend(r *http.Request) (int, any, error) {
-	b := backend{Auth: "bearer", Prices: map[string]price{}}
+	b := backend{Auth: "bearer", Prices: map[string]price{}, CheckModels: map[string]string{}}
 	if err := readJSON(r, &b); err != nil {
 		return 0, nil, err
 	}
@@ -178,9 +178,20 @@ func (s *server) putBackend(r *http.Request) (int, any, error) {
 	case len(b.Formats) == 0:
 		return 0, nil, bad("A backend needs at least one format.")
 	}
-	for _, f := range b.Formats {
+	for i, f := range b.Formats {
 		if !contains([]string{formatAnthropic, formatResponses, formatChat}, f) {
 			return 0, nil, bad("%q is not a format. Use anthropic, responses or chat.", f)
+		}
+		if slices.Index(b.Formats, f) != i {
+			return 0, nil, bad("%q is listed twice in formats.", f)
+		}
+		if strings.TrimSpace(b.CheckModels[f]) == "" {
+			return 0, nil, bad("check_models needs a model for %s.", f)
+		}
+	}
+	for f := range b.CheckModels {
+		if !contains(b.Formats, f) {
+			return 0, nil, bad("check_models names %q, which is not in formats.", f)
 		}
 	}
 	if err := s.authorize(http.Header{}, b); err != nil {
@@ -190,6 +201,11 @@ func (s *server) putBackend(r *http.Request) (int, any, error) {
 	if err != nil {
 		return 0, nil, bad("Cannot read the backend's models: %v", err)
 	}
+	if err := s.checkBackend(r.Context(), b, models); err != nil {
+		return 0, nil, bad("Backend check failed: %s.", strings.TrimSuffix(err.Error(), "."))
+	}
+	b.CheckedAt = s.now()
+	b.CheckError = ""
 	if err := s.store.putBackend(r.Context(), b); err != nil {
 		return 0, nil, err
 	}

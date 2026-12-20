@@ -8,10 +8,11 @@ work as they do without it.
 
 - takes calls in the formats of Anthropic Messages, OpenAI Responses and OpenAI Chat Completions
 - sends each to a backend that has the model and speaks the format
+- checks each backend for streamed tool calls, caching, token usage and complete call records before saving it, and again every day
 - makes keys with limits in dollars and tokens, an expiry date, and the backends and models they may use
 - records what each call used and cost
 
-Fallback chains, the checks on a backend, Gemini's format and `/metrics` are not built.
+Fallback chains, Gemini's format and `/metrics` are not built.
 
 ## Run it
 
@@ -31,17 +32,23 @@ go run .
 Every `/api` call needs `Authorization: Bearer $IC_ADMIN_TOKEN`.
 
 Add OpenRouter. `credential_env` names the variable that holds its key, which must start with
-`IC_CREDENTIAL_`. `estimate` is the price, in
-dollars per million tokens, of a model that has no price of its own.
+`IC_CREDENTIAL_`. `check_models` names the model to run the live checks with for each format listed in
+`formats`. `estimate` is the price, in dollars per million tokens, of a model that has no price of its
+own. `PUT /api/backends/{name}` runs the checks for each format before saving and refuses a backend
+that fails, saving nothing. A daily run checks each saved backend again; a failure is logged, shown in
+`GET /api/backends`, and the backend stays in use.
 
 ```sh
 curl -X PUT localhost:8080/api/backends/openrouter -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
   "base_url": "https://openrouter.ai/api",
   "credential_env": "IC_CREDENTIAL_OPENROUTER",
   "formats": ["anthropic", "responses", "chat"],
+  "check_models": {"anthropic": "claude-haiku-4-5", "responses": "gpt-5-nano", "chat": "gpt-5-nano"},
   "estimate": {"input": 10, "cache_read": 10, "cache_write": 10, "output": 50}
 }'
 ```
+
+This adds the backend after the live checks pass for all three formats.
 
 Make a key. The answer's `secret` is shown once.
 

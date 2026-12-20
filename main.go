@@ -41,12 +41,19 @@ func run(log *slog.Logger) error {
 	}
 	defer st.db.Close()
 	s := newServer(st, token, os.Getenv, time.Now, log)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		s.watchBackends(ctx, checkPoll)
+	}()
 	web := &http.Server{Addr: addr, Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second}
 	failed := make(chan error, 1)
 	go func() { failed <- web.ListenAndServe() }()
 	log.Info("listening", "address", addr)
 	select {
 	case err := <-failed:
+		stop()
+		<-watchDone
 		return err
 	case <-ctx.Done():
 	}
@@ -61,5 +68,6 @@ func run(log *slog.Logger) error {
 	case <-done:
 	case <-end.Done():
 	}
+	<-watchDone
 	return err
 }

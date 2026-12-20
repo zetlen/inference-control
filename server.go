@@ -28,6 +28,12 @@ var callPaths = map[string]string{
 	"/v1/chat/completions": formatChat,
 }
 
+var formatPaths = map[string]string{
+	formatAnthropic: "/v1/messages",
+	formatResponses: "/v1/responses",
+	formatChat:      "/v1/chat/completions",
+}
+
 const (
 	maxBody = 64 << 20
 	// maxCall ends a call whose backend never finishes, and then the call counts the most it could use.
@@ -268,9 +274,9 @@ func (s *server) forward(ctx context.Context, w http.ResponseWriter, r *http.Req
 	return o
 }
 
-// finish records what the call used. c comes with the most it could have used, which stands when the
-// backend did not say, or when its answer broke off before the final count.
-func (s *server) finish(ctx context.Context, c call, to route, o outcome) {
+// settled returns the final record for a call. c comes with the most it could have used, which stands
+// when the backend did not say, or when its answer broke off before the final count.
+func (s *server) settled(c call, to route, o outcome) call {
 	end := s.now()
 	c.EndedAt, c.Status, c.ModelAnswered = &end, o.status, o.model
 	c.CostSource = costHeld
@@ -284,6 +290,12 @@ func (s *server) finish(ctx context.Context, c call, to route, o outcome) {
 			c.Cost, c.CostSource = o.cost, costReported
 		}
 	}
+	return c
+}
+
+// finish records what the call used.
+func (s *server) finish(ctx context.Context, c call, to route, o outcome) {
+	c = s.settled(c, to, o)
 	// The call's own time may be used up, and its record must still be written.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
@@ -328,4 +340,58 @@ func (s *server) serveModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]any{"object": "list", "data": data, "has_more": false})
+}
+
+const (
+	checkInterval = 24 * time.Hour
+	checkPoll     = 15 * time.Minute
+)
+
+// checkDue re-runs the checks on every backend that was last checked at least a day ago. A backend that
+// fails stays in use; the failure is logged and recorded for GET /api/backends.
+func (s *server) checkDue(ctx context.Context) {
+	backends, err := s.store.backends(ctx)
+	if err != nil {
+		s.log.Error("cannot list backends for daily check", "error", err)
+		return
+	}
+	for _, b := range backends {
+		if ctx.Err() != nil {
+			return
+		}
+		if s.now().Sub(b.CheckedAt) < checkInterval {
+			continue
+		}
+		bctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		models, err := s.listModels(bctx, b)
+		if err == nil {
+			s.mu.Lock()
+			s.lists[b.Name] = modelList{models, s.now()}
+			s.mu.Unlock()
+			err = s.checkBackend(bctx, b, models)
+		}
+		cancel()
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+			s.log.Warn("daily backend check failed", "backend", b.Name, "error", msg)
+		}
+		if err := s.store.recordCheck(ctx, b.Name, b.CheckedAt, s.now(), msg); err != nil {
+			s.log.Error("cannot record backend check", "backend", b.Name, "error", err)
+		}
+	}
+}
+
+func (s *server) watchBackends(ctx context.Context, every time.Duration) {
+	s.checkDue(ctx)
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			s.checkDue(ctx)
+		}
+	}
 }
