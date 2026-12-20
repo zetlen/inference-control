@@ -16,8 +16,12 @@ type field struct {
 
 // watched are the fields this program acts on. Some JSON readers ignore case, so a backend could take
 // "Model" for the model while this program reads "model".
-var watched = []string{"model", "models", "background", "n", "max_tokens", "max_output_tokens", "max_completion_tokens", "previous_response_id", "conversation", "prompt", "messages", "input", "tools", "preset", "plugins", "route", "fallbacks",
-	"type", "content", "output", "source", "url", "image_url", "video_url", "file", "file_id", "file_url", "file_data", "id"}
+var watched = []string{"model", "models", "background", "n", "max_tokens", "max_output_tokens", "max_completion_tokens",
+	"previous_response_id", "previous_message_id", "conversation", "prompt", "thread",
+	"messages", "input", "tools", "tool", "definition", "context_management", "edits",
+	"preset", "plugins", "route", "fallbacks",
+	"type", "content", "output", "source", "url", "image_url", "video_url", "file", "file_id", "file_url", "file_data", "id",
+	"speed", "inference_geo", "container", "mcp_servers", "max_uses"}
 
 // topFields finds the top-level values of a JSON object without changing a byte of it. A name that
 // appears twice is refused: this program and the backend could each read a different one, and a caller
@@ -75,12 +79,19 @@ func (f field) count() (int64, bool) {
 
 // request is what the program reads of a call before it passes the call on.
 type request struct {
-	body      []byte
-	model     string
-	modelAt   field
-	maxOutput int64
-	images    int64  // tokens to hold for images the body links to
-	picks     string // what can bring in another model, if anything
+	body         []byte
+	model        string
+	modelAt      field
+	maxOutput    int64
+	images       int64 // tokens to hold for images the body links to
+	webSearches  int64 // maximum billed web searches allowed by the request
+	fast         bool  // speed: "fast" (2x token pricing)
+	usGeo        bool  // inference_geo: "us" (1.1x token pricing)
+	speed        string
+	inferenceGeo string
+	hasFallbacks bool   // request asked for server-side fallback models
+	picks        string // what can bring in another model, if anything
+	strictErr    error  // violation of the strict Anthropic allowlist (enforced when backend does not report costs)
 }
 
 // defaultMaxOutput is held back for a call that does not say how long its answer may be.
@@ -112,8 +123,8 @@ func readRequest(format string, body []byte) (request, error) {
 		return request{}, fmt.Errorf("background calls are not supported, because their use cannot be counted")
 	}
 	// These name text the backend has kept. Its length is not known here, so no limit could hold it.
-	for _, name := range []string{"previous_response_id", "conversation", "prompt"} {
-		if f, ok := fields[name]; ok && string(f.raw) != "null" {
+	for _, name := range []string{"previous_response_id", "previous_message_id", "conversation", "prompt", "thread"} {
+		if f, ok := fields[name]; ok && string(bytes.TrimSpace(f.raw)) != "null" {
 			return request{}, fmt.Errorf("%s is not supported, because what it adds cannot be counted; send the whole conversation", name)
 		}
 	}
@@ -125,6 +136,34 @@ func readRequest(format string, body []byte) (request, error) {
 		r.images += n
 	}
 	r.picks = picksModel(fields)
+	if f, ok := fields["fallbacks"]; ok && string(bytes.TrimSpace(f.raw)) != "null" {
+		r.hasFallbacks = true
+	}
+	if format == formatAnthropic {
+		if f, ok := fields["speed"]; ok && string(bytes.TrimSpace(f.raw)) != "null" {
+			switch s := text(f.raw); s {
+			case "standard":
+				r.speed = s
+			case "fast":
+				r.speed = s
+				r.fast = true
+			default:
+				return request{}, fmt.Errorf("speed %q is not supported; use standard or fast", s)
+			}
+		}
+		if f, ok := fields["inference_geo"]; ok && string(bytes.TrimSpace(f.raw)) != "null" {
+			switch g := text(f.raw); g {
+			case "global":
+				r.inferenceGeo = g
+			case "us":
+				r.inferenceGeo = g
+				r.usGeo = true
+			default:
+				return request{}, fmt.Errorf("inference_geo %q is not supported; use global or us", g)
+			}
+		}
+		r.webSearches, r.strictErr = anthropicValidate(fields)
+	}
 	var bound int64
 	for _, name := range outputFields[format] {
 		if f, ok := fields[name]; ok && string(f.raw) != "null" {
@@ -152,10 +191,11 @@ func readRequest(format string, body []byte) (request, error) {
 // Dense text can use up to three times more. The calls running at that moment can then take a key past
 // its limit, and they are counted in full for what the backend reports.
 func (r request) expected() usage {
-	return usage{Input: int64(len(r.body))/3 + 1 + r.images, Output: r.maxOutput}
+	// On Anthropic, max_tokens bounds each sampling iteration; web_search can run up to 1+max_uses iterations.
+	return usage{Input: int64(len(r.body))/3 + 1 + r.images, Output: r.maxOutput * (1 + r.webSearches), WebSearches: r.webSearches, Fast: r.fast, USGeo: r.usGeo, Speed: r.speed, InferenceGeo: r.inferenceGeo}
 }
 
 // most is counted when the backend does not say what the call used. No text has more tokens than bytes.
 func (r request) most() usage {
-	return usage{Input: int64(len(r.body)) + r.images, Output: r.maxOutput}
+	return usage{Input: int64(len(r.body)) + r.images, Output: r.maxOutput * (1 + r.webSearches), WebSearches: r.webSearches, Fast: r.fast, USGeo: r.usGeo, Speed: r.speed, InferenceGeo: r.inferenceGeo}
 }

@@ -105,10 +105,13 @@ The cost of a call comes from the first of these that exists:
 
 1. the cost the backend reports
 2. the price set for that model on that backend
-3. a price estimated for the backend as a whole, which an administrator can set
+3. the price listed by that backend for the model
+4. the price listed by another backend (such as OpenRouter) for the same model
+5. a price estimated for the backend as a whole, which an administrator can set
 
-The record says which one was used. The last two are estimates. A new model works on the day it is
-released, whether or not it has a price.
+The record says whether the cost is an estimate and which source was used. Every source after the first
+is an estimate. A new model works on the day it is released, whether or not it has a price, and a model
+with no known price is never treated as free.
 
 An administrator can set a price of zero, such as for a local server. A key that may use one
 must have a token limit, because a dollar limit would never be reached.
@@ -133,9 +136,10 @@ and the program that sent it.
 
 ## The record of a call
 
-Key, time, format, model asked for, model that answered, backend, status, uncached, cached and output
-tokens, cost, the source of the cost, and the program that made the call. It holds no prompt or answer text.
-A check call has no key.
+Key, time, format, model asked for, model that answered, backend, status, uncached, cached (including
+the one-hour write share) and output tokens, web searches, speed, inference geography, cost, whether
+the cost is an estimate, the source of the cost, and the program that made the call. It holds no prompt
+or answer text. A check call has no key.
 
 ## Reporting
 

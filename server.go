@@ -105,7 +105,10 @@ func (s *server) caller(r *http.Request) (key, error) {
 	return k, k.usable(s.now())
 }
 
-const credentialPrefix = "IC_CREDENTIAL_"
+const (
+	credentialPrefix = "IC_CREDENTIAL_"
+	anthropicVersion = "2026-10-21"
+)
 
 // authorize sets the backend's credential.
 func (s *server) authorize(h http.Header, b backend) error {
@@ -163,14 +166,19 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		s.refuse(w, refusal{403, "permission_error", "This key is limited to certain models, so it cannot use " + q.picks + "."})
 		return
 	}
+	if q.strictErr != nil && !to.backendHasPrices {
+		s.refuse(w, refusal{400, "invalid_request_error", q.strictErr.Error()})
+		return
+	}
 	if to.price.free() && !k.limitsTokens() {
 		s.refuse(w, refusal{403, "permission_error", to.model + " costs nothing, so a limit in dollars never stops it. This key needs a limit in tokens to use it."})
 		return
 	}
 
-	// Any of the input could be written to the cache, which costs the most.
-	dearest := to.price
-	dearest.Input = dearest.highest()
+	dearest := to.price.dearest()
+	if q.hasFallbacks && to.backend.Estimate != nil {
+		dearest = maxDearest(dearest, to.backend.Estimate.dearest())
+	}
 	expected := q.expected()
 	kid := k.ID
 	c := call{KeyID: &kid, Format: format, ModelAsked: q.model, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
@@ -185,6 +193,22 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), maxCall)
 	defer cancel()
 	o := s.forward(ctx, w, r, q, c, to)
+	if q.fast && !o.Fast {
+		o.Fast = true
+		if o.Speed == "" {
+			o.Speed = q.speed
+		}
+	}
+	if q.usGeo && !o.USGeo {
+		o.USGeo = true
+		if o.InferenceGeo == "" {
+			o.InferenceGeo = q.inferenceGeo
+		}
+	}
+	for i := range o.iterations {
+		o.iterations[i].Fast = o.Fast
+		o.iterations[i].USGeo = o.USGeo
+	}
 	c.Tokens, c.Cost = q.most().total(), dearest.cost(q.most())
 	s.finish(ctx, c, to, o)
 }
@@ -215,8 +239,18 @@ func (s *server) forward(ctx context.Context, w http.ResponseWriter, r *http.Req
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 	if err == nil {
 		req.Header = r.Header.Clone()
+		for _, conn := range req.Header.Values("Connection") {
+			for h := range strings.SplitSeq(conn, ",") {
+				if h = strings.TrimSpace(h); h != "" {
+					req.Header.Del(h)
+				}
+			}
+		}
 		for _, h := range notForwarded {
 			req.Header.Del(h)
+		}
+		if c.Format == formatAnthropic && req.Header.Get("Anthropic-Version") == "" {
+			req.Header.Set("Anthropic-Version", anthropicVersion)
 		}
 		err = s.authorize(req.Header, to.backend)
 	}
@@ -271,7 +305,7 @@ func (s *server) forward(ctx context.Context, w http.ResponseWriter, r *http.Req
 	}
 	o := outcome{status: resp.StatusCode, reported: read.done()}
 	o.finished = o.finished && !broke
-	o.notRun = resp.StatusCode >= 300 && !o.hasUsage
+	o.notRun = resp.StatusCode >= 300 && !o.hasUsage && !o.corruptUsage
 	return o
 }
 
@@ -284,14 +318,34 @@ func (s *server) finish(ctx context.Context, c call, to route, o outcome) call {
 	switch {
 	case o.notRun:
 		c.Tokens, c.Cost, c.CostSource = 0, 0, costNone
-	case o.hasUsage && o.finished:
-		c.Input, c.CacheRead, c.CacheWrite, c.Output = o.Input, o.CacheRead, o.CacheWrite, o.Output
-		c.Tokens, c.Cost, c.CostSource = o.total(), to.price.cost(o.usage), to.source
+	case o.hasUsage && o.finished && (o.hasCost || !o.unknownToolFee):
+		c.Input, c.CacheRead, c.CacheWrite, c.CacheWrite1h, c.Output = o.Input, o.CacheRead, o.CacheWrite, o.CacheWrite1h, o.Output
+		c.WebSearches, c.Speed, c.InferenceGeo = o.WebSearches, o.Speed, o.InferenceGeo
+		c.Tokens = o.total()
 		if o.hasCost {
 			c.Cost, c.CostSource = o.cost, costReported
+		} else if len(o.iterations) > 0 {
+			var total usd
+			src := costSet
+			for i, it := range o.iterations {
+				modelID := it.Model
+				if modelID == "" {
+					modelID = o.model
+				}
+				p, ssrc := s.priceForModel(ctx, to, modelID)
+				total = addUSD(total, p.cost(it.usage))
+				if i == 0 || costRank(ssrc) > costRank(src) {
+					src = ssrc
+				}
+			}
+			c.Cost = addUSD(total, to.price.webSearchCost(o.WebSearches))
+			c.CostSource = src
+		} else {
+			p, src := s.priceForModel(ctx, to, o.model)
+			c.Cost, c.CostSource = p.cost(o.usage), src
 		}
 	}
-	// The call's own time may be used up, and its record must still be written.
+	c.CostEstimated = isEstimate(c.CostSource)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	if err := s.store.settle(ctx, c); err != nil {

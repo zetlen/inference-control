@@ -100,6 +100,10 @@ func mustMarshal(v any) json.RawMessage {
 
 // checkBackend runs the live checks once for each format the backend lists.
 func (s *server) checkBackend(ctx context.Context, b backend, models []listed) error {
+	all, err := s.store.backends(ctx)
+	if err != nil {
+		return err
+	}
 	for _, format := range b.Formats {
 		asked := b.CheckModels[format]
 		name := strings.TrimPrefix(asked, b.Name+"/")
@@ -110,7 +114,7 @@ func (s *server) checkBackend(ctx context.Context, b backend, models []listed) e
 		if !ok {
 			return fmt.Errorf("%s: the backend has no model %q", format, asked)
 		}
-		if err := s.checkFormat(ctx, format, asked, b.routeTo(m)); err != nil {
+		if err := s.checkFormat(ctx, format, asked, s.resolveRoute(ctx, all, b, models, m)); err != nil {
 			return fmt.Errorf("%s: %w", format, err)
 		}
 	}
@@ -346,12 +350,14 @@ func (s *server) sendCheck(ctx context.Context, format string, body []byte, to r
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("User-Agent", checkProgram)
+	if format == formatAnthropic {
+		req.Header.Set("Anthropic-Version", anthropicVersion)
+	}
 	if err := s.authorize(req.Header, to.backend); err != nil {
 		return checkResult{}, fmt.Errorf("proper inference: call %d %v", n, err)
 	}
 
-	dearest := to.price
-	dearest.Input = dearest.highest()
+	dearest := to.price.dearest()
 	started := s.now()
 	most := q.most()
 	c := call{
@@ -410,7 +416,7 @@ func (s *server) sendCheck(ctx context.Context, format string, body []byte, to r
 	} else {
 		o.finished = o.finished && !broke
 	}
-	o.notRun = resp.StatusCode >= 300 && !o.hasUsage
+	o.notRun = resp.StatusCode >= 300 && !o.hasUsage && !o.corruptUsage
 	c = s.finish(ctx, c, to, o)
 
 	if resp.StatusCode != 200 {

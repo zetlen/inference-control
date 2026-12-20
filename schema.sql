@@ -42,11 +42,19 @@ CREATE TABLE IF NOT EXISTS calls (
     status       int NOT NULL DEFAULT 0,
     input_tokens bigint NOT NULL DEFAULT 0,
     cache_read_tokens  bigint NOT NULL DEFAULT 0,
-    cache_write_tokens bigint NOT NULL DEFAULT 0,
-    output_tokens      bigint NOT NULL DEFAULT 0,
+    cache_write_tokens    bigint NOT NULL DEFAULT 0,
+    cache_write_1h_tokens bigint NOT NULL DEFAULT 0,
+    output_tokens         bigint NOT NULL DEFAULT 0,
+    web_searches          bigint NOT NULL DEFAULT 0,
+    speed                 text NOT NULL DEFAULT '',
+    inference_geo         text NOT NULL DEFAULT '',
     -- What counts against the key's limits. Dollars are in billionths, so a limit never meets a float.
     tokens       bigint NOT NULL,
     cost_nano    bigint NOT NULL,
     cost_source  text NOT NULL
 );
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS cache_write_1h_tokens bigint NOT NULL DEFAULT 0;
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS web_searches bigint NOT NULL DEFAULT 0;
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS speed text NOT NULL DEFAULT '';
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS inference_geo text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS calls_key_started ON calls (key_id, started_at);
