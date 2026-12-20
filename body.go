@@ -16,7 +16,8 @@ type field struct {
 
 // watched are the fields this program acts on. Some JSON readers ignore case, so a backend could take
 // "Model" for the model while this program reads "model".
-var watched = []string{"model", "models", "background", "n", "max_tokens", "max_output_tokens", "max_completion_tokens", "previous_response_id", "conversation", "prompt", "messages", "input", "tools", "preset", "plugins", "route", "fallbacks"}
+var watched = []string{"model", "models", "background", "n", "max_tokens", "max_output_tokens", "max_completion_tokens", "previous_response_id", "conversation", "prompt", "messages", "input", "tools", "preset", "plugins", "route", "fallbacks",
+	"type", "content", "output", "source", "url", "image_url", "video_url", "file", "file_id", "file_url", "file_data", "id"}
 
 // topFields finds the top-level values of a JSON object without changing a byte of it. A name that
 // appears twice is refused: this program and the backend could each read a different one, and a caller

@@ -264,6 +264,14 @@ func TestLinkedContentIsHeldForOrRefused(t *testing.T) {
 		{"a document by address", formatAnthropic, `{"type":"document","source":{"type":"url","url":"https://x/y.pdf"}}`, 0, true},
 		{"a stored file", formatAnthropic, `{"type":"document","source":{"type":"file","file_id":"f1"}}`, 0, true},
 		{"a stored file in Chat", formatChat, `{"type":"file","file":{"file_id":"f1"}}`, 0, true},
+		{"a file whose name is in capitals", formatResponses, `{"type":"input_file","FILE_ID":"f1"}`, 0, true},
+		{"a file whose data is an address", formatChat, `{"type":"file","file":{"file_data":"https://x/y.pdf"}}`, 0, true},
+		{"a file in the body", formatChat, `{"type":"file","file":{"file_data":"data:application/pdf;base64,aaaa"}}`, 0, false},
+		{"an address written with escapes", formatChat, `{"type":"image_url","image_url":{"url":"\u0068ttps://x/y.png"}}`, imageTokens, false},
+		{"an image inside a document", formatAnthropic, `{"type":"document","source":{"type":"content","content":[{"type":"image","source":{"type":"url","url":"https://x"}}]}}`, imageTokens, false},
+		{"a video by address", formatChat, `{"type":"video_url","video_url":{"url":"https://x/y.mp4"}}`, 0, true},
+		{"an earlier answer", formatResponses, `{"type":"item_reference","id":"msg_1"}`, 0, true},
+		{"an earlier answer with no type", formatResponses, `{"id":"msg_1"}`, 0, true},
 		{"a tool whose argument is called file_id", formatAnthropic, `{"type":"tool_use","name":"open","input":{"file_id":"f1","file_url":"https://x"}}`, 0, false},
 	} {
 		r, err := readRequest(c.format, []byte(`{"model":"m","max_tokens":1,"messages":[{"role":"user","content":[`+c.content+`]},{"role":"user","content":"text"}]}`))
@@ -389,6 +397,8 @@ func TestAKeyReachesOnlyWhatItMay(t *testing.T) {
 		{"the maker the key allows", maker, gpt, 200},
 		{"a setting that brings in another model", narrow, `{"model":"claude-opus-5-5","preset":"other"}`, 403},
 		{"a tool with a model of its own", narrow, `{"model":"claude-opus-5-5","tools":[{"type":"advisor","model":"openai/gpt-6.1-terra"}]}`, 403},
+		{"a built-in tool with a model in its settings", narrow, `{"model":"claude-opus-5-5","tools":[{"type":"openrouter:helper","parameters":{"model":"openai/gpt-6.1-terra"}}]}`, 403},
+		{"a function with an argument called model", narrow, `{"model":"claude-opus-5-5","tools":[{"name":"buy","input_schema":{"type":"object","properties":{"model":{"type":"string"}}}}]}`, 200},
 		{"two model names", narrow, `{"model":"claude-opus-5-5","model":"openai/gpt-6.1-terra"}`, 400},
 		{"a call whose answer arrives later", narrow, `{"model":"claude-opus-5-5","background":true}`, 400},
 		{"a name two models share", narrow, `{"model":"twin-1-0"}`, 400},
