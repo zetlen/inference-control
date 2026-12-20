@@ -1,0 +1,264 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+//go:embed schema.sql
+var schema string
+
+type store struct{ db *pgxpool.Pool }
+
+func openStore(ctx context.Context, url string) (*store, error) {
+	db, err := pgxpool.New(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := db.Exec(ctx, schema); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &store{db}, nil
+}
+
+// limit is the most a key may use in a period. A nil amount is not limited.
+type limit struct {
+	Period string `json:"period"` // day, month or total, in UTC
+	USD    *usd   `json:"usd,omitempty"`
+	Tokens *int64 `json:"tokens,omitempty"`
+}
+
+// window is when the limit's current period began and when it ends. A total never ends.
+func (l limit) window(now time.Time) (from, to time.Time) {
+	y, m, d := now.UTC().Date()
+	switch l.Period {
+	case "day":
+		return time.Date(y, m, d, 0, 0, 0, 0, time.UTC), time.Date(y, m, d+1, 0, 0, 0, 0, time.UTC)
+	case "month":
+		return time.Date(y, m, 1, 0, 0, 0, 0, time.UTC), time.Date(y, m+1, 1, 0, 0, 0, 0, time.UTC)
+	}
+	return time.Time{}, time.Time{}
+}
+
+type key struct {
+	ID        int64      `json:"id"`
+	Name      string     `json:"name"`
+	Limits    []limit    `json:"limits"`
+	Backends  []string   `json:"backends"` // none means every backend
+	Models    []string   `json:"models"`   // none means every model
+	CreatedAt time.Time  `json:"created_at"`
+	ExpiresAt *time.Time `json:"expires_at"`
+	RevokedAt *time.Time `json:"revoked_at"`
+}
+
+func (k key) limitsTokens() bool {
+	for _, l := range k.Limits {
+		if l.Tokens != nil {
+			return true
+		}
+	}
+	return false
+}
+
+const keyColumns = "id, name, limits, backends, models, created_at, expires_at, revoked_at"
+
+func scanKey(row pgx.CollectableRow) (k key, err error) {
+	err = row.Scan(&k.ID, &k.Name, &k.Limits, &k.Backends, &k.Models, &k.CreatedAt, &k.ExpiresAt, &k.RevokedAt)
+	return
+}
+
+func hashOf(secret string) []byte { h := sha256.Sum256([]byte(secret)); return h[:] }
+
+// mint makes a key and returns its secret, which is not stored and cannot be read again.
+func (s *store) mint(ctx context.Context, k key) (key, string, error) {
+	b := make([]byte, 32)
+	rand.Read(b)
+	secret := "ic-" + hex.EncodeToString(b)
+	rows, _ := s.db.Query(ctx, `INSERT INTO keys (name, hash, limits, backends, models, created_at, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING `+keyColumns,
+		k.Name, hashOf(secret), k.Limits, k.Backends, k.Models, k.CreatedAt, k.ExpiresAt)
+	made, err := pgx.CollectExactlyOneRow(rows, scanKey)
+	return made, secret, err
+}
+
+func (s *store) keys(ctx context.Context) ([]key, error) {
+	rows, _ := s.db.Query(ctx, "SELECT "+keyColumns+" FROM keys ORDER BY id")
+	return pgx.CollectRows(rows, scanKey)
+}
+
+func (s *store) keyBySecret(ctx context.Context, secret string) (key, error) {
+	rows, _ := s.db.Query(ctx, "SELECT "+keyColumns+" FROM keys WHERE hash = $1", hashOf(secret))
+	return pgx.CollectExactlyOneRow(rows, scanKey)
+}
+
+// revoke reports whether there is such a key. Revoking twice keeps the first time.
+func (s *store) revoke(ctx context.Context, id int64, now time.Time) (bool, error) {
+	t, err := s.db.Exec(ctx, "UPDATE keys SET revoked_at = coalesce(revoked_at, $2) WHERE id = $1", id, now)
+	return t.RowsAffected() == 1, err
+}
+
+func (s *store) setLimits(ctx context.Context, id int64, l []limit) (bool, error) {
+	t, err := s.db.Exec(ctx, "UPDATE keys SET limits = $2 WHERE id = $1", id, l)
+	return t.RowsAffected() == 1, err
+}
+
+// backend is a service that answers calls.
+type backend struct {
+	Name          string           `json:"name"`
+	BaseURL       string           `json:"base_url"`
+	CredentialEnv string           `json:"credential_env"` // the environment variable that holds the credential
+	Auth          string           `json:"auth"`           // bearer, x-api-key or none
+	Formats       []string         `json:"formats"`
+	Estimate      *price           `json:"estimate"` // for a model with no price of its own
+	Prices        map[string]price `json:"prices"`   // by the backend's name for the model
+	Position      int              `json:"position"` // the lowest is asked first
+}
+
+func (s *store) putBackend(ctx context.Context, b backend) error {
+	_, err := s.db.Exec(ctx, `INSERT INTO backends (name, base_url, credential_env, auth, formats, estimate, prices, position)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (name) DO UPDATE SET base_url = $2, credential_env = $3, auth = $4, formats = $5, estimate = $6, prices = $7, position = $8`,
+		b.Name, b.BaseURL, b.CredentialEnv, b.Auth, b.Formats, b.Estimate, b.Prices, b.Position)
+	return err
+}
+
+func (s *store) backends(ctx context.Context) ([]backend, error) {
+	rows, _ := s.db.Query(ctx, "SELECT name, base_url, credential_env, auth, formats, estimate, prices, position FROM backends ORDER BY position, name")
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (b backend, err error) {
+		err = row.Scan(&b.Name, &b.BaseURL, &b.CredentialEnv, &b.Auth, &b.Formats, &b.Estimate, &b.Prices, &b.Position)
+		return
+	})
+}
+
+func (s *store) deleteBackend(ctx context.Context, name string) (bool, error) {
+	t, err := s.db.Exec(ctx, "DELETE FROM backends WHERE name = $1", name)
+	return t.RowsAffected() == 1, err
+}
+
+// call is the record of one call. It holds no text of the request or the answer.
+type call struct {
+	ID            int64      `json:"id"`
+	KeyID         int64      `json:"key_id"`
+	StartedAt     time.Time  `json:"started_at"`
+	EndedAt       *time.Time `json:"ended_at"`
+	Format        string     `json:"format"`
+	ModelAsked    string     `json:"model_asked"`
+	ModelSent     string     `json:"model_sent"`
+	ModelAnswered string     `json:"model_answered"`
+	Backend       string     `json:"backend"`
+	Program       string     `json:"program"`
+	Status        int        `json:"status"`
+	Input         int64      `json:"input_tokens"`
+	CacheRead     int64      `json:"cache_read_tokens"`
+	CacheWrite    int64      `json:"cache_write_tokens"`
+	Output        int64      `json:"output_tokens"`
+	Tokens        int64      `json:"tokens"`
+	Cost          usd        `json:"cost_usd"`
+	CostSource    string     `json:"cost_source"`
+}
+
+// The sources of a call's cost, from the most to the least certain.
+const (
+	costReported = "reported" // the backend said what the call cost
+	costSet      = "set"      // the price an administrator set for the model
+	costListed   = "listed"   // the price in the backend's list of models
+	costBackend  = "backend"  // the estimate for the whole backend
+	costHeld     = "held"     // the most the call could cost: the backend did not say what it used
+	costNone     = "none"     // the backend refused the call
+)
+
+// refusal is a reason the caller is told.
+type refusal struct {
+	status int
+	kind   string
+	msg    string
+}
+
+func (r refusal) Error() string { return r.msg }
+
+// hold checks the key and starts the call's record with the most the call can use. The key's row stays
+// locked in between, so calls that start together cannot each see the same room under a limit.
+func (s *store) hold(ctx context.Context, c call, now time.Time) (int64, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	rows, _ := tx.Query(ctx, "SELECT "+keyColumns+" FROM keys WHERE id = $1 FOR UPDATE", c.KeyID)
+	k, err := pgx.CollectExactlyOneRow(rows, scanKey)
+	if err != nil {
+		return 0, err
+	}
+	if err := k.usable(now); err != nil {
+		return 0, err
+	}
+	for _, l := range k.Limits {
+		from, to := l.window(now)
+		// ponytail: adds up the key's calls each time; keep running totals if a key makes millions in a period.
+		var tokens, cost int64
+		if err := tx.QueryRow(ctx, "SELECT coalesce(sum(tokens), 0)::bigint, coalesce(sum(cost_nano), 0)::bigint FROM calls WHERE key_id = $1 AND started_at >= $2", k.ID, from).Scan(&tokens, &cost); err != nil {
+			return 0, err
+		}
+		reset := "This limit does not reset."
+		if !to.IsZero() {
+			reset = "It resets at " + to.Format(time.RFC3339) + "."
+		}
+		if l.USD != nil && int64(*l.USD)-cost < int64(c.Cost) {
+			return 0, refusal{402, "billing_error", fmt.Sprintf("This call could cost $%s, and the key has $%s left of its $%s limit (%s). %s A lower max output lowers what the call could cost.", c.Cost, max(*l.USD-usd(cost), 0), *l.USD, l.Period, reset)}
+		}
+		if l.Tokens != nil && *l.Tokens-tokens < c.Tokens {
+			return 0, refusal{402, "billing_error", fmt.Sprintf("This call could use %d tokens, and the key has %d left of its %d token limit (%s). %s A lower max output lowers what the call could use.", c.Tokens, max(*l.Tokens-tokens, 0), *l.Tokens, l.Period, reset)}
+		}
+	}
+	var id int64
+	if err := tx.QueryRow(ctx, `INSERT INTO calls (key_id, started_at, format, model_asked, model_sent, backend, program, tokens, cost_nano, cost_source)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+		c.KeyID, now, c.Format, c.ModelAsked, c.ModelSent, c.Backend, c.Program, c.Tokens, int64(c.Cost), costHeld).Scan(&id); err != nil {
+		return 0, err
+	}
+	return id, tx.Commit(ctx)
+}
+
+func (k key) usable(now time.Time) error {
+	if k.RevokedAt != nil {
+		return refusal{401, "authentication_error", "This key is revoked."}
+	}
+	if k.ExpiresAt != nil && !now.Before(*k.ExpiresAt) {
+		return refusal{401, "authentication_error", "This key expired at " + k.ExpiresAt.UTC().Format(time.RFC3339) + "."}
+	}
+	return nil
+}
+
+// settle replaces what was held with what the call used.
+func (s *store) settle(ctx context.Context, c call) error {
+	_, err := s.db.Exec(ctx, `UPDATE calls SET ended_at = $2, model_answered = $3, status = $4, input_tokens = $5, cache_read_tokens = $6,
+		cache_write_tokens = $7, output_tokens = $8, tokens = $9, cost_nano = $10, cost_source = $11 WHERE id = $1`,
+		c.ID, c.EndedAt, c.ModelAnswered, c.Status, c.Input, c.CacheRead, c.CacheWrite, c.Output, c.Tokens, int64(c.Cost), c.CostSource)
+	return err
+}
+
+// calls returns the newest calls, before the id given when it is above zero.
+func (s *store) calls(ctx context.Context, keyID, before int64, n int) ([]call, error) {
+	rows, _ := s.db.Query(ctx, `SELECT id, key_id, started_at, ended_at, format, model_asked, model_sent, model_answered, backend, program, status,
+		input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, tokens, cost_nano, cost_source FROM calls
+		WHERE ($1 = 0 OR key_id = $1) AND ($2 = 0 OR id < $2) ORDER BY id DESC LIMIT $3`, keyID, before, n)
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (c call, err error) {
+		var cost int64
+		err = row.Scan(&c.ID, &c.KeyID, &c.StartedAt, &c.EndedAt, &c.Format, &c.ModelAsked, &c.ModelSent, &c.ModelAnswered, &c.Backend, &c.Program, &c.Status,
+			&c.Input, &c.CacheRead, &c.CacheWrite, &c.Output, &c.Tokens, &cost, &c.CostSource)
+		c.Cost = usd(cost)
+		return
+	})
+}
+
+func notFound(err error) bool { return errors.Is(err, pgx.ErrNoRows) }
