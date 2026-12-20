@@ -18,7 +18,8 @@ One address for every AI model its owner uses, hosted or local, with a key and l
 ## What it does
 
 1. **Backends.** A backend is an address, a key, the request formats it speaks, and how its calls are
-   priced. The formats are Anthropic Messages, OpenAI Responses, OpenAI Chat Completions and Gemini.
+   priced. The formats are Anthropic Messages, OpenAI Responses, OpenAI Chat Completions, OpenAI
+   Embeddings and Gemini.
 2. **Models.** It asks each backend which models it has, gives each model one name, and says which
    backends and formats serve it. There is no hand-kept model list.
 3. **Keys.** A key has spending limits, an expiry date, and the backends and models it may use. A limit
@@ -32,7 +33,7 @@ call the same API, and the server renders nothing.
 
 | Backend | Formats it would serve | Cost of a call |
 |---|---|---|
-| OpenRouter | Anthropic, Responses, Chat | Reported by OpenRouter |
+| OpenRouter | Anthropic, Responses, Chat, Embeddings | Reported by OpenRouter |
 | Anthropic | Anthropic | Estimated from tokens |
 | Gemini | Gemini | Estimated from tokens |
 | Local | What the server speaks | Set by an administrator, zero allowed |
@@ -92,6 +93,9 @@ paid backend.
 | Caching | The same conversation, one turn longer | A cached token costs less than another input token, and the second call does not read most of the first from the cache (Gemini sends ~20,000 tokens and retries up to three follow-up calls on the same prefix because its implicit cache is opportunistic and leaves roughly the last 2,000 tokens uncached) |
 | Limits on callers | The reported usage | The backend reports no token usage, because then no limit can hold |
 | Auditability | The record of both calls | A field below is missing |
+
+For `embeddings`, the live check sends one embedding request and refuses the backend if it returns no
+embedding vector, reports no input token usage, or omits the answering model.
 
 When several backends serve one model, an administrator puts the backends in order. The gateway never
 picks at random.

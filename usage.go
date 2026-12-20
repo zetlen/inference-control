@@ -307,7 +307,11 @@ func (r *reader) done() reported {
 		g.CacheRead, g.CacheWrite = v(d.Cached), v(d.Write)
 		g.CacheWrite1h = g.CacheWrite
 		g.Input = max(v(u.InputTokens, u.PromptTokens)-g.CacheRead-g.CacheWrite, 0)
-		g.hasUsage = (u.InputTokens != nil || u.PromptTokens != nil) && (u.OutputTokens != nil || u.CompletionTokens != nil)
+		if r.format == formatEmbeddings {
+			g.hasUsage = u.InputTokens != nil || u.PromptTokens != nil
+		} else {
+			g.hasUsage = (u.InputTokens != nil || u.PromptTokens != nil) && (u.OutputTokens != nil || u.CompletionTokens != nil)
+		}
 	}
 	if u.Cost != nil {
 		if c, err := parseUSD(u.Cost.String()); err == nil {

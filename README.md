@@ -6,7 +6,7 @@ work as they do without it.
 
 [docs/spec.md](docs/spec.md) says what it is meant to do. It does this much of it now:
 
-- takes calls in the formats of Anthropic Messages, OpenAI Responses, OpenAI Chat Completions and Gemini (`/v1beta/models`: `generateContent`, `streamGenerateContent` with or without `alt=sse`, `countTokens`, and model listing)
+- takes calls in the formats of Anthropic Messages, OpenAI Responses, OpenAI Chat Completions, OpenAI Embeddings (`/v1/embeddings`) and Gemini (`/v1beta/models`: `generateContent`, `streamGenerateContent` with or without `alt=sse`, `countTokens`, and model listing)
 - sends each to a backend that has the model and speaks the format
 - checks each backend for streamed tool calls, caching, token usage and complete call records before saving it, and again every day
 - makes keys with limits in dollars and tokens, an expiry date, and the backends and models they may use
@@ -69,14 +69,17 @@ that fails, saving nothing. A daily run checks each saved backend again; a failu
 curl -X PUT localhost:8080/api/backends/openrouter -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
   "base_url": "https://openrouter.ai/api",
   "credential_env": "IC_CREDENTIAL_OPENROUTER",
-  "formats": ["anthropic", "responses", "chat"],
-  "check_models": {"anthropic": "claude-haiku-5-5", "responses": "gpt-6-luna", "chat": "gpt-6-luna"},
+  "formats": ["anthropic", "responses", "chat", "embeddings"],
+  "check_models": {"anthropic": "claude-haiku-5-5", "responses": "gpt-6-luna", "chat": "gpt-6-luna", "embeddings": "text-embedding-3-small"},
   "estimate": {"input": 10, "cache_read": 10, "cache_write": 10, "output": 50},
   "position": 1
 }'
 ```
 
-This adds the backend after the live checks pass for all three formats.
+This adds the backend after the live checks pass for all four formats. When `embeddings` is in
+`formats`, model discovery also fetches `/v1/embeddings/models` if the backend serves it (as
+OpenRouter does), and the live check for `embeddings` makes one call to `/v1/embeddings` and checks
+that it returns an embedding vector, input token usage, and the answering model.
 
 Add Anthropic. It uses `x-api-key` authentication and lists models across pages without prices, so its
 calls are estimated from OpenRouter's listed prices for the same models until you set per-model prices
@@ -154,7 +157,9 @@ missing or wrong. It makes no calls to AI backends and responds with
 ## Call it
 
 Claude Code: set `ANTHROPIC_BASE_URL=http://localhost:8080` and `ANTHROPIC_API_KEY` to a key. Codex: use
-`http://localhost:8080/v1` as the `base_url` of a model provider with `wire_api = "responses"`. `agy`
+`http://localhost:8080/v1` as the `base_url` of a model provider with `wire_api = "responses"`. OpenAI
+embeddings callers (such as OpenAI SDKs sending `POST /v1/embeddings`): set
+`OPENAI_BASE_URL=http://localhost:8080/v1` and `OPENAI_API_KEY` to a key. `agy`
 (Antigravity CLI): set
 `{"modelProvider":"gemini","customModelsConfig":{"customModels":{"helium":{"modelName":"gemini-api://gemini-helium","label":"Gemini Helium"}}}}`
 in `~/.gemini/antigravity-cli/settings.json`, `GOOGLE_GEMINI_BASE_URL=http://localhost:8080`, and
@@ -176,7 +181,9 @@ Callers can inspect their own key and calls with the same key:
 
 Every answer to a model call carries `X-Inference-Control-Call: <id>`, set before the body starts.
 
-A call is refused when it could cost more than the key has left. That hold covers the request body,
+A call is refused when it could cost more than the key has left. Embedding calls (`/v1/embeddings`)
+have no output tokens and hold only for the input body and any linked images, settling from reported
+`usage.cost`, the model's listed input price, or the backend estimate. For generation formats, that hold covers the request body,
 the longest answer it allows (or the model's `outputTokenLimit` on Gemini when `maxOutputTokens` is
 omitted), the one-hour cache write price, any prompt-size price tier the request could reach, `candidateCount`, audio/image rates,
 service tiers, and billed server tool fees. On Anthropic (where the backend does not report costs),

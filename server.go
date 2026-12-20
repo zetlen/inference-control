@@ -17,10 +17,11 @@ import (
 )
 
 const (
-	formatAnthropic = "anthropic"
-	formatResponses = "responses"
-	formatChat      = "chat"
-	formatGemini    = "gemini"
+	formatAnthropic  = "anthropic"
+	formatResponses  = "responses"
+	formatChat       = "chat"
+	formatEmbeddings = "embeddings"
+	formatGemini     = "gemini"
 )
 
 // callPaths are the paths a call can have, which are the same on this server and on a backend.
@@ -28,12 +29,14 @@ var callPaths = map[string]string{
 	"/v1/messages":         formatAnthropic,
 	"/v1/responses":        formatResponses,
 	"/v1/chat/completions": formatChat,
+	"/v1/embeddings":       formatEmbeddings,
 }
 
 var formatPaths = map[string]string{
-	formatAnthropic: "/v1/messages",
-	formatResponses: "/v1/responses",
-	formatChat:      "/v1/chat/completions",
+	formatAnthropic:  "/v1/messages",
+	formatResponses:  "/v1/responses",
+	formatChat:       "/v1/chat/completions",
+	formatEmbeddings: "/v1/embeddings",
 }
 
 const (
@@ -417,7 +420,7 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 	w.Header().Set("X-Inference-Model", to.model)
 	w.WriteHeader(resp.StatusCode)
 
-	read := &reader{format: c.Format, stream: strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream"), status: resp.StatusCode}
+	read := &reader{format: c.Format, stream: c.Format != formatEmbeddings && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream"), status: resp.StatusCode}
 	flush := http.NewResponseController(w)
 	gone := false
 	broke := false

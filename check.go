@@ -137,6 +137,9 @@ type checkResult struct {
 }
 
 func (s *server) checkFormat(ctx context.Context, format, asked string, to route) error {
+	if format == formatEmbeddings {
+		return s.checkEmbeddings(ctx, asked, to)
+	}
 	prompt, err := newCheckPrompt(format)
 	if err != nil {
 		return err
@@ -210,6 +213,25 @@ func (s *server) checkFormat(ctx context.Context, format, asked string, to route
 		}
 	}
 	return fmt.Errorf("caching: call 2 read %d cached tokens out of %d input tokens in call 1", lastCacheRead, lastIn1)
+}
+
+func (s *server) checkEmbeddings(ctx context.Context, asked string, to route) error {
+	body := marshalCheckBody(formatEmbeddings, "", asked, nil)
+	r1, err := s.sendCheck(ctx, formatEmbeddings, asked, body, to, 1)
+	if err != nil {
+		return err
+	}
+	if !r1.outcome.hasUsage || !r1.outcome.finished {
+		return fmt.Errorf("limits on callers: call 1 reported no token usage")
+	}
+	in := r1.outcome.Input + r1.outcome.CacheRead + r1.outcome.CacheWrite
+	if in <= 0 {
+		return fmt.Errorf("limits on callers: call 1 reported %d input tokens", in)
+	}
+	if r1.call.ModelAnswered == "" {
+		return fmt.Errorf("auditability: call 1 did not report which model answered")
+	}
+	return nil
 }
 
 func checkUsage(o outcome, n int) error {
@@ -390,6 +412,11 @@ func marshalCheckBody(format, cacheKey, model string, items []json.RawMessage) [
 			Tools               json.RawMessage   `json:"tools"`
 			Messages            []json.RawMessage `json:"messages"`
 		}{Model: model, MaxCompletionTokens: checkMaxOutput, Stream: true, PromptCacheKey: cacheKey, Tools: checkChatTools, Messages: items})
+	case formatEmbeddings:
+		return mustMarshal(struct {
+			Model string   `json:"model"`
+			Input []string `json:"input"`
+		}{Model: model, Input: []string{"inference-control check"}})
 	case formatGemini:
 		return mustMarshal(struct {
 			GenerationConfig struct {
@@ -432,7 +459,11 @@ func (s *server) sendCheck(ctx context.Context, format, asked string, body []byt
 		return checkResult{}, fmt.Errorf("proper inference: call %d could not build request", n)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
+	if format == formatEmbeddings {
+		req.Header.Set("Accept", "application/json")
+	} else {
+		req.Header.Set("Accept", "text/event-stream")
+	}
 	req.Header.Set("User-Agent", checkProgram)
 	if format == formatAnthropic {
 		req.Header.Set("Anthropic-Version", anthropicVersion)
@@ -472,9 +503,10 @@ func (s *server) sendCheck(ctx context.Context, format, asked string, body []byt
 	defer resp.Body.Close()
 
 	ct := resp.Header.Get("Content-Type")
-	isStream := strings.HasPrefix(ct, "text/event-stream")
+	isStream := format != formatEmbeddings && strings.HasPrefix(ct, "text/event-stream")
 	read := &reader{format: format, stream: isStream, status: resp.StatusCode}
 	sc := &streamCheck{format: format}
+	var embBuf bytes.Buffer
 	limited := io.LimitReader(resp.Body, checkMaxBytes)
 	buf := make([]byte, 32<<10)
 	broke := false
@@ -484,6 +516,8 @@ func (s *server) sendCheck(ctx context.Context, format, asked string, body []byt
 			read.Write(buf[:nr])
 			if resp.StatusCode == 200 && isStream {
 				sc.Write(buf[:nr])
+			} else if resp.StatusCode == 200 && format == formatEmbeddings {
+				embBuf.Write(buf[:nr])
 			}
 		}
 		if rerr != nil {
@@ -505,6 +539,20 @@ func (s *server) sendCheck(ctx context.Context, format, asked string, body []byt
 
 	if resp.StatusCode != 200 {
 		return checkResult{}, fmt.Errorf("proper inference: call %d answered HTTP %d", n, resp.StatusCode)
+	}
+	if format == formatEmbeddings {
+		if broke {
+			return checkResult{}, fmt.Errorf("proper inference: call %d response ended before completion", n)
+		}
+		var emb struct {
+			Data []struct {
+				Embedding []float64 `json:"embedding"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(embBuf.Bytes(), &emb) != nil || len(emb.Data) == 0 || len(emb.Data[0].Embedding) == 0 {
+			return checkResult{}, fmt.Errorf("proper inference: call %d returned no embedding vector", n)
+		}
+		return checkResult{call: c, outcome: o}, nil
 	}
 	if !isStream {
 		return checkResult{}, fmt.Errorf("proper inference: call %d answered Content-Type %q, want text/event-stream", n, ct)

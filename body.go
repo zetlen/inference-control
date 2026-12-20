@@ -121,7 +121,11 @@ func readRequest(format string, body []byte) (request, error) {
 	if err != nil {
 		return request{}, err
 	}
-	r := request{body: body, modelAt: fields["model"], maxOutput: defaultMaxOutput, candidateCount: 1}
+	maxOut := int64(defaultMaxOutput)
+	if format == formatEmbeddings {
+		maxOut = 0
+	}
+	r := request{body: body, modelAt: fields["model"], maxOutput: maxOut, candidateCount: 1}
 	if json.Unmarshal(r.modelAt.raw, &r.model) != nil || r.model == "" {
 		return request{}, fmt.Errorf("the body names no model")
 	}

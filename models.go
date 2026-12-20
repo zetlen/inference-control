@@ -36,13 +36,55 @@ func spelling(id string) string { return strings.ReplaceAll(strings.ToLower(id),
 const maxModelPages = 100
 
 // listModels asks the backend for its models, following cursor pagination until the last page.
-// A partial or cut-short list is returned as an error.
+// A partial or cut-short list is returned as an error. When embeddings is in formats, it also checks
+// /v1/embeddings/models (used by OpenRouter) and merges any models found there.
 func (s *server) listModels(ctx context.Context, b backend) ([]listed, error) {
 	if contains(b.Formats, formatGemini) {
 		return s.listGeminiModels(ctx, b)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+	embeddingsOnly := len(b.Formats) == 1 && b.Formats[0] == formatEmbeddings
+	models, status, err := s.fetchModelPages(ctx, b, "/v1/models", embeddingsOnly)
+	if err != nil {
+		if !(embeddingsOnly && status == http.StatusNotFound) {
+			return nil, err
+		}
+		models = nil
+	}
+	if !contains(b.Formats, formatEmbeddings) {
+		return models, nil
+	}
+	embModels, embStatus, embErr := s.fetchModelPages(ctx, b, "/v1/embeddings/models", true)
+	if embErr != nil {
+		if err == nil && (embStatus == http.StatusNotFound || embStatus == http.StatusMethodNotAllowed || embStatus == http.StatusNotImplemented) {
+			return models, nil
+		}
+		return nil, embErr
+	}
+	return mergeListedModels(models, embModels), nil
+}
+
+func mergeListedModels(base, extra []listed) []listed {
+	index := make(map[string]int, len(base))
+	out := append([]listed{}, base...)
+	for i, m := range out {
+		index[m.ID] = i
+	}
+	for _, m := range extra {
+		if i, ok := index[m.ID]; ok {
+			if out[i].price == nil && m.price != nil {
+				out[i].price = m.price
+			}
+			continue
+		}
+		index[m.ID] = len(out)
+		out = append(out, m)
+	}
+	return out
+}
+
+func (s *server) fetchModelPages(ctx context.Context, b backend, listPath string, allowMissingOutputPrice bool) ([]listed, int, error) {
 	type rawOverride struct {
 		MinPromptTokens *float64 `json:"min_prompt_tokens"`
 		Prompt          string   `json:"prompt"`
@@ -78,13 +120,13 @@ func (s *server) listModels(ctx context.Context, b backend) ([]listed, error) {
 	seenCursors := map[string]bool{}
 	afterID := ""
 	for page := range maxModelPages {
-		u := b.BaseURL + "/v1/models"
+		u := b.BaseURL + listPath
 		if afterID != "" {
 			u += "?after_id=" + url.QueryEscape(afterID)
 		}
 		req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		// Send Anthropic-Version only for x-api-key backends; OpenRouter switches /v1/models to
 		// Anthropic's unpriced shape with [1m] suffixes if it sees that header.
@@ -92,11 +134,11 @@ func (s *server) listModels(ctx context.Context, b backend) ([]listed, error) {
 			req.Header.Set("Anthropic-Version", anthropicVersion)
 		}
 		if err := s.authorize(req.Header, b); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		resp, err := s.client.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		var list modelPage
 		status := resp.StatusCode
@@ -107,16 +149,19 @@ func (s *server) listModels(ctx context.Context, b backend) ([]listed, error) {
 		}
 		resp.Body.Close()
 		if status != 200 {
-			return nil, fmt.Errorf("the list of models answered %s", statusText)
+			return nil, status, fmt.Errorf("the list of models answered %s", statusText)
 		}
 		if decodeErr != nil {
-			return nil, decodeErr
+			return nil, status, decodeErr
 		}
 		for _, m := range list.Data {
 			l := listed{ID: m.ID}
 			if p := m.Pricing; p != nil {
 				in, ok1 := perMillion(p.Prompt)
 				out, ok2 := perMillion(p.Completion)
+				if allowMissingOutputPrice && p.Completion == "" {
+					out, ok2 = 0, true
+				}
 				if ok1 && ok2 {
 					pr := &price{Input: in, Output: out, CacheRead: in, CacheWrite: in}
 					// With no cache price listed, a cached token is taken to cost as much as any other.
@@ -189,15 +234,15 @@ func (s *server) listModels(ctx context.Context, b backend) ([]listed, error) {
 			models = append(models, l)
 		}
 		if !list.HasMore {
-			return models, nil
+			return models, http.StatusOK, nil
 		}
 		if list.LastID == "" || seenCursors[list.LastID] {
-			return nil, fmt.Errorf("the list of models was cut short at page %d", page+1)
+			return nil, http.StatusOK, fmt.Errorf("the list of models was cut short at page %d", page+1)
 		}
 		seenCursors[list.LastID] = true
 		afterID = list.LastID
 	}
-	return nil, fmt.Errorf("the list of models exceeded %d pages", maxModelPages)
+	return nil, http.StatusOK, fmt.Errorf("the list of models exceeded %d pages", maxModelPages)
 }
 
 // listGeminiModels fetches all pages of GET /v1beta/models from a Gemini backend.
