@@ -11,8 +11,9 @@ work as they do without it.
 - checks each backend for streamed tool calls, caching, token usage and complete call records before saving it, and again every day
 - makes keys with limits in dollars and tokens, an expiry date, and the backends and models they may use
 - records what each call used and cost
+- serves Prometheus metrics at `/metrics`
 
-Fallback chains and `/metrics` are not built.
+Fallback chains are not built.
 
 ## Run it
 
@@ -133,6 +134,22 @@ curl localhost:8080/api/keys -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
 | `PUT /api/keys/{id}/limits` | Replaces a key's limits |
 | `DELETE /api/keys/{id}` | Revokes a key |
 | `GET /api/calls?key_id=&before=&limit=` | Lists the records of calls, newest first |
+| `GET /metrics` | Serves Prometheus metrics in text exposition format |
+
+### Metrics
+
+`GET /metrics` requires `Authorization: Bearer $IC_ADMIN_TOKEN`. It returns HTTP 401 when the token is
+missing or wrong. It makes no calls to AI backends and responds with
+`Content-Type: text/plain; version=0.0.4; charset=utf-8`.
+
+| Metric | Type | Labels | What it reports |
+|---|---|---|---|
+| `inference_control_calls_total` | counter | `backend`, `format`, `key`, `status` | Recorded calls from Postgres (`key=""` for backend check calls) |
+| `inference_control_tokens_total` | counter | `backend`, `format`, `key`, `kind` | Recorded tokens by `kind` (`input`, `cache_read`, `cache_write`, `cache_write_1h`, `output`) |
+| `inference_control_cost_usd_total` | counter | `backend`, `format`, `key`, `estimated` | Recorded cost in USD, split by whether the cost is estimated (`true` or `false`) |
+| `inference_control_refusals_total` | counter | `key`, `reason` | In-memory count of gateway refusals (`budget`, `auth`, `permission`, `invalid_request`, `not_found`, `backend_error`) |
+| `inference_control_backend_check_ok` | gauge | `backend` | `1` when the latest backend check succeeded, `0` when it failed |
+| `inference_control_backend_check_timestamp_seconds` | gauge | `backend` | Unix timestamp in seconds of the latest backend check |
 
 ## Call it
 

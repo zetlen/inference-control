@@ -53,13 +53,14 @@ type server struct {
 	client     *http.Client
 	log        *slog.Logger
 
-	running sync.WaitGroup // the calls whose use is not recorded yet
-	mu      sync.Mutex
-	lists   map[string]modelList
+	running  sync.WaitGroup // the calls whose use is not recorded yet
+	mu       sync.Mutex
+	lists    map[string]modelList
+	refusals map[refusalKey]int64
 }
 
 func newServer(st *store, adminToken string, env func(string) string, now func() time.Time, log *slog.Logger) *server {
-	return &server{store: st, adminToken: adminToken, env: env, now: now, log: log, lists: map[string]modelList{},
+	return &server{store: st, adminToken: adminToken, env: env, now: now, log: log, lists: map[string]modelList{}, refusals: map[refusalKey]int64{},
 		// A redirect could carry the backend's credential to another host.
 		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
@@ -71,6 +72,7 @@ func (s *server) handler() http.Handler {
 	}
 	mux.HandleFunc("GET /v1/models", s.serveModels)
 	mux.HandleFunc("GET /healthz", s.serveHealth)
+	mux.HandleFunc("GET /metrics", s.serveMetrics)
 	s.adminRoutes(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Handle /v1beta before ServeMux so dot-segments and percent-encoded slashes are refused rather
@@ -97,21 +99,29 @@ func (s *server) serveHealth(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, "ok\n")
 }
 
-// refuse answers in a shape both makers' clients read: Anthropic's reads type and error, OpenAI's reads error.message.
-func (s *server) refuse(w http.ResponseWriter, err error) {
+// writeRefusal answers in a shape both makers' clients read: Anthropic's reads type and error, OpenAI's reads error.message.
+func (s *server) writeRefusal(w http.ResponseWriter, err error) refusal {
 	r := refusal{500, "api_error", "The gateway failed. Its log says why."}
 	if !errors.As(err, &r) {
 		s.log.Error("request failed", "error", err)
 	}
 	writeJSON(w, r.status, map[string]any{"type": "error", "error": map[string]string{"type": r.kind, "message": r.msg}})
+	return r
 }
 
-// refuseGemini answers in Google's error shape (error.code, error.message, error.status).
-func (s *server) refuseGemini(w http.ResponseWriter, err error) {
+// refuse writes the error response and records a caller refusal metric.
+func (s *server) refuse(w http.ResponseWriter, keyName string, err error) {
+	r := s.writeRefusal(w, err)
+	s.recordRefusal(keyName, r.kind)
+}
+
+// refuseGemini answers in Google's error shape (error.code, error.message, error.status) and records a caller refusal metric.
+func (s *server) refuseGemini(w http.ResponseWriter, keyName string, err error) {
 	r := refusal{500, "api_error", "The gateway failed. Its log says why."}
 	if !errors.As(err, &r) {
 		s.log.Error("request failed", "error", err)
 	}
+	s.recordRefusal(keyName, r.kind)
 	writeJSON(w, r.status, map[string]any{
 		"error": map[string]any{
 			"code":    r.status,
@@ -239,38 +249,38 @@ func copyGeminiHeaders(dst, src http.Header) {
 func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string) {
 	k, err := s.caller(r)
 	if err != nil {
-		s.refuse(w, err)
+		s.refuse(w, k.Name, err)
 		return
 	}
 	if e := r.Header.Get("Content-Encoding"); e != "" {
-		s.refuse(w, refusal{415, "invalid_request_error", "Send the body without " + e + " compression."})
+		s.refuse(w, k.Name, refusal{415, "invalid_request_error", "Send the body without " + e + " compression."})
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
-		s.refuse(w, refusal{400, "invalid_request_error", "Cannot read the body: " + err.Error()})
+		s.refuse(w, k.Name, refusal{400, "invalid_request_error", "Cannot read the body: " + err.Error()})
 		return
 	}
 	q, err := readRequest(format, body)
 	if err != nil {
-		s.refuse(w, refusal{400, "invalid_request_error", err.Error()})
+		s.refuse(w, k.Name, refusal{400, "invalid_request_error", err.Error()})
 		return
 	}
 	to, err := s.route(r.Context(), k, format, q.model)
 	if err != nil {
-		s.refuse(w, err)
+		s.refuse(w, k.Name, err)
 		return
 	}
 	if len(k.Models) > 0 && q.picks != "" {
-		s.refuse(w, refusal{403, "permission_error", "This key is limited to certain models, so it cannot use " + q.picks + "."})
+		s.refuse(w, k.Name, refusal{403, "permission_error", "This key is limited to certain models, so it cannot use " + q.picks + "."})
 		return
 	}
 	if q.strictErr != nil && !to.backendHasPrices {
-		s.refuse(w, refusal{400, "invalid_request_error", q.strictErr.Error()})
+		s.refuse(w, k.Name, refusal{400, "invalid_request_error", q.strictErr.Error()})
 		return
 	}
 	if to.price.free() && !k.limitsTokens() {
-		s.refuse(w, refusal{403, "permission_error", to.model + " costs nothing, so a limit in dollars never stops it. This key needs a limit in tokens to use it."})
+		s.refuse(w, k.Name, refusal{403, "permission_error", to.model + " costs nothing, so a limit in dollars never stops it. This key needs a limit in tokens to use it."})
 		return
 	}
 
@@ -282,7 +292,7 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 	kid := k.ID
 	c := call{KeyID: &kid, Format: format, ModelAsked: q.model, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
 	if c.ID, err = s.store.hold(r.Context(), c, s.now()); err != nil {
-		s.refuse(w, err)
+		s.refuse(w, k.Name, err)
 		return
 	}
 	s.running.Add(1)
@@ -291,7 +301,7 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 	// The call outlives the caller's connection, so hanging up does not hide what it used.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), maxCall)
 	defer cancel()
-	o := s.forward(ctx, w, r, q, c, to)
+	o := s.forward(ctx, w, r, k.Name, q, c, to)
 	if q.fast && !o.Fast {
 		o.Fast = true
 		if o.Speed == "" {
@@ -326,11 +336,11 @@ type outcome struct {
 	reported
 }
 
-func (s *server) forward(ctx context.Context, w http.ResponseWriter, r *http.Request, q request, c call, to route) outcome {
-	return s.forwardAt(ctx, w, r, q, c, to, "")
+func (s *server) forward(ctx context.Context, w http.ResponseWriter, r *http.Request, keyName string, q request, c call, to route) outcome {
+	return s.forwardAt(ctx, w, r, keyName, q, c, to, "")
 }
 
-func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.Request, q request, c call, to route, upstreamSuffix string) outcome {
+func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.Request, keyName string, q request, c call, to route, upstreamSuffix string) outcome {
 	body := q.body
 	if c.Format != formatGemini && to.model != q.model {
 		body = q.modelAt.replace(body, to.model)
@@ -368,9 +378,9 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 	}
 	if err != nil {
 		if c.Format == formatGemini {
-			s.refuseGemini(w, err)
+			s.refuseGemini(w, keyName, err)
 		} else {
-			s.refuse(w, err)
+			s.refuse(w, keyName, err)
 		}
 		return outcome{notRun: true}
 	}
@@ -379,9 +389,9 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 		s.log.Warn("the backend did not answer", "call", c.ID, "backend", to.backend.Name, "error", err)
 		apiErr := refusal{502, "api_error", to.backend.Name + " did not answer."}
 		if c.Format == formatGemini {
-			s.refuseGemini(w, apiErr)
+			s.refuseGemini(w, keyName, apiErr)
 		} else {
-			s.refuse(w, apiErr)
+			s.refuse(w, keyName, apiErr)
 		}
 		// When the connection was never made, the backend did nothing. After that, it may have.
 		var op *net.OpError
@@ -479,12 +489,12 @@ func (s *server) finish(ctx context.Context, c call, to route, o outcome) call {
 func (s *server) serveModels(w http.ResponseWriter, r *http.Request) {
 	k, err := s.caller(r)
 	if err != nil {
-		s.refuse(w, err)
+		s.refuse(w, k.Name, err)
 		return
 	}
 	backends, err := s.store.backends(r.Context())
 	if err != nil {
-		s.refuse(w, err)
+		s.refuse(w, k.Name, err)
 		return
 	}
 	type model struct {
@@ -583,19 +593,19 @@ func rawRequestPath(r *http.Request) string {
 func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 	rawPath := rawRequestPath(r)
 	if strings.Contains(rawPath, "%") {
-		s.refuseGemini(w, refusal{400, "invalid_request_error", "Percent-encoded characters are not allowed in Gemini paths."})
+		s.refuseGemini(w, "", refusal{400, "invalid_request_error", "Percent-encoded characters are not allowed in Gemini paths."})
 		return
 	}
 	if rawPath == "/v1beta/models" {
 		if r.Method != "GET" {
-			s.refuseGemini(w, refusal{405, "invalid_request_error", "GET is required for /v1beta/models."})
+			s.refuseGemini(w, "", refusal{405, "invalid_request_error", "GET is required for /v1beta/models."})
 			return
 		}
 		for param := range r.URL.Query() {
 			switch param {
 			case "key", "pageSize", "pageToken":
 			default:
-				s.refuseGemini(w, refusal{400, "invalid_request_error", fmt.Sprintf("Query parameter %q is not supported.", param)})
+				s.refuseGemini(w, "", refusal{400, "invalid_request_error", fmt.Sprintf("Query parameter %q is not supported.", param)})
 				return
 			}
 		}
@@ -604,20 +614,20 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 	}
 	rest, ok := strings.CutPrefix(rawPath, "/v1beta/models/")
 	if !ok {
-		s.refuseGemini(w, refusal{404, "not_found_error", "This Gemini endpoint is not supported."})
+		s.refuseGemini(w, "", refusal{404, "not_found_error", "This Gemini endpoint is not supported."})
 		return
 	}
 	modelPart, action, hasColon := strings.Cut(rest, ":")
 	if !hasColon || !validGeminiModelID(modelPart) {
-		s.refuseGemini(w, refusal{404, "not_found_error", "This Gemini endpoint is not supported."})
+		s.refuseGemini(w, "", refusal{404, "not_found_error", "This Gemini endpoint is not supported."})
 		return
 	}
 	if action != "generateContent" && action != "streamGenerateContent" && action != "countTokens" {
-		s.refuseGemini(w, refusal{404, "not_found_error", "This Gemini method is not supported."})
+		s.refuseGemini(w, "", refusal{404, "not_found_error", "This Gemini method is not supported."})
 		return
 	}
 	if r.Method != "POST" {
-		s.refuseGemini(w, refusal{405, "invalid_request_error", "POST is required for " + action + "."})
+		s.refuseGemini(w, "", refusal{405, "invalid_request_error", "POST is required for " + action + "."})
 		return
 	}
 	upstreamSuffix := "/v1beta/models/"
@@ -627,28 +637,28 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 		case "key":
 		case "alt":
 			if action != "streamGenerateContent" || len(vals) != 1 || vals[0] != "sse" {
-				s.refuseGemini(w, refusal{400, "invalid_request_error", "Only alt=sse is supported on streamGenerateContent."})
+				s.refuseGemini(w, "", refusal{400, "invalid_request_error", "Only alt=sse is supported on streamGenerateContent."})
 				return
 			}
 			altSSE = true
 		default:
-			s.refuseGemini(w, refusal{400, "invalid_request_error", fmt.Sprintf("Query parameter %q is not supported.", param)})
+			s.refuseGemini(w, "", refusal{400, "invalid_request_error", fmt.Sprintf("Query parameter %q is not supported.", param)})
 			return
 		}
 	}
 
 	k, err := s.callerFrom(r, true)
 	if err != nil {
-		s.refuseGemini(w, err)
+		s.refuseGemini(w, k.Name, err)
 		return
 	}
 	if e := r.Header.Get("Content-Encoding"); e != "" {
-		s.refuseGemini(w, refusal{415, "invalid_request_error", "Send the body without " + e + " compression."})
+		s.refuseGemini(w, k.Name, refusal{415, "invalid_request_error", "Send the body without " + e + " compression."})
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
-		s.refuseGemini(w, refusal{400, "invalid_request_error", "Cannot read the body: " + err.Error()})
+		s.refuseGemini(w, k.Name, refusal{400, "invalid_request_error", "Cannot read the body: " + err.Error()})
 		return
 	}
 	if action == "countTokens" {
@@ -658,34 +668,34 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 
 	q, err := readRequest(formatGemini, body)
 	if err != nil {
-		s.refuseGemini(w, refusal{400, "invalid_request_error", err.Error()})
+		s.refuseGemini(w, k.Name, refusal{400, "invalid_request_error", err.Error()})
 		return
 	}
 	q.model = modelPart
 	if q.bodyModel != "" && !sameModel(strings.TrimPrefix(q.bodyModel, "models/"), modelPart) {
-		s.refuseGemini(w, refusal{400, "invalid_request_error", "The model in the body does not match the model in the URL path."})
+		s.refuseGemini(w, k.Name, refusal{400, "invalid_request_error", "The model in the body does not match the model in the URL path."})
 		return
 	}
 	to, err := s.route(r.Context(), k, formatGemini, modelPart)
 	if err != nil {
-		s.refuseGemini(w, err)
+		s.refuseGemini(w, k.Name, err)
 		return
 	}
 	if !validGeminiModelID(to.model) {
-		s.refuseGemini(w, refusal{500, "api_error", "The routed model name is not valid."})
+		s.refuseGemini(w, k.Name, refusal{500, "api_error", "The routed model name is not valid."})
 		return
 	}
 	if len(k.Models) > 0 && q.picks != "" {
-		s.refuseGemini(w, refusal{403, "permission_error", "This key is limited to certain models, so it cannot use " + q.picks + "."})
+		s.refuseGemini(w, k.Name, refusal{403, "permission_error", "This key is limited to certain models, so it cannot use " + q.picks + "."})
 		return
 	}
 	if to.price.free() && !k.limitsTokens() {
-		s.refuseGemini(w, refusal{403, "permission_error", to.model + " costs nothing, so a limit in dollars never stops it. This key needs a limit in tokens to use it."})
+		s.refuseGemini(w, k.Name, refusal{403, "permission_error", to.model + " costs nothing, so a limit in dollars never stops it. This key needs a limit in tokens to use it."})
 		return
 	}
 	if !q.hasMaxOutput {
 		if to.outputTokenLimit <= 0 {
-			s.refuseGemini(w, refusal{400, "invalid_request_error", "The request sets no maxOutputTokens and the model lists no outputTokenLimit, so its output cannot be bounded."})
+			s.refuseGemini(w, k.Name, refusal{400, "invalid_request_error", "The request sets no maxOutputTokens and the model lists no outputTokenLimit, so its output cannot be bounded."})
 			return
 		}
 		q.maxOutput = max(to.outputTokenLimit, q.thinkingBudget) * q.candidateCount
@@ -703,7 +713,7 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 	kid := k.ID
 	c := call{KeyID: &kid, Format: formatGemini, ModelAsked: modelPart, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
 	if c.ID, err = s.store.hold(r.Context(), c, s.now()); err != nil {
-		s.refuseGemini(w, err)
+		s.refuseGemini(w, k.Name, err)
 		return
 	}
 	s.running.Add(1)
@@ -711,7 +721,7 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), maxCall)
 	defer cancel()
-	o := s.forwardAt(ctx, w, r, q, c, to, upstreamSuffix)
+	o := s.forwardAt(ctx, w, r, k.Name, q, c, to, upstreamSuffix)
 	if q.fast && !o.Fast && o.Speed == "" {
 		o.Fast = true
 		o.Speed = q.speed
@@ -723,20 +733,20 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 func (s *server) serveGeminiCountTokens(w http.ResponseWriter, r *http.Request, k key, modelPart string, body []byte) {
 	fields, err := geminiFields(body)
 	if err != nil {
-		s.refuseGemini(w, refusal{400, "invalid_request_error", err.Error()})
+		s.refuseGemini(w, k.Name, refusal{400, "invalid_request_error", err.Error()})
 		return
 	}
 	if f, ok := fields["cachedContent"]; ok && !isNullRaw(f.raw) {
-		s.refuseGemini(w, refusal{400, "invalid_request_error", "cachedContent is not supported."})
+		s.refuseGemini(w, k.Name, refusal{400, "invalid_request_error", "cachedContent is not supported."})
 		return
 	}
 	to, err := s.route(r.Context(), k, formatGemini, modelPart)
 	if err != nil {
-		s.refuseGemini(w, err)
+		s.refuseGemini(w, k.Name, err)
 		return
 	}
 	if !validGeminiModelID(to.model) {
-		s.refuseGemini(w, refusal{500, "api_error", "The routed model name is not valid."})
+		s.refuseGemini(w, k.Name, refusal{500, "api_error", "The routed model name is not valid."})
 		return
 	}
 	targetURL := to.backend.BaseURL + "/v1beta/models/" + to.model + ":countTokens"
@@ -746,13 +756,13 @@ func (s *server) serveGeminiCountTokens(w http.ResponseWriter, r *http.Request, 
 		err = s.authorize(req.Header, to.backend)
 	}
 	if err != nil {
-		s.refuseGemini(w, err)
+		s.refuseGemini(w, k.Name, err)
 		return
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
 		s.log.Warn("the backend did not answer", "backend", to.backend.Name, "error", err)
-		s.refuseGemini(w, refusal{502, "api_error", to.backend.Name + " did not answer."})
+		s.refuseGemini(w, k.Name, refusal{502, "api_error", to.backend.Name + " did not answer."})
 		return
 	}
 	defer resp.Body.Close()
@@ -771,12 +781,12 @@ func (s *server) serveGeminiCountTokens(w http.ResponseWriter, r *http.Request, 
 func (s *server) serveGeminiModels(w http.ResponseWriter, r *http.Request) {
 	k, err := s.callerFrom(r, true)
 	if err != nil {
-		s.refuseGemini(w, err)
+		s.refuseGemini(w, k.Name, err)
 		return
 	}
 	backends, err := s.store.backends(r.Context())
 	if err != nil {
-		s.refuseGemini(w, err)
+		s.refuseGemini(w, k.Name, err)
 		return
 	}
 	var out []json.RawMessage
