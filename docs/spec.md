@@ -1,0 +1,155 @@
+# inference-control: spec
+
+This is what the program is meant to do. The README says what is built.
+
+## Purpose
+
+One address for every AI model its owner uses, hosted or local, with a key and limits for each caller.
+
+## The rules
+
+1. **Backends may have untrustworthy prices.** The gateway accepts such a backend and marks its costs
+   as estimates.
+2. **Callers may not get around their limits.** Every call is counted against its key, whatever happens
+   to the call and however little is known about its price.
+3. **The gateway never degrades a call itself.** It refuses a configuration that would break
+   auditability, caching or proper inference, and says which check failed.
+
+## What it does
+
+1. **Backends.** A backend is an address, a key, the request formats it speaks, and how its calls are
+   priced. The formats are Anthropic Messages, OpenAI Responses, OpenAI Chat Completions and Gemini.
+2. **Models.** It asks each backend which models it has, gives each model one name, and says which
+   backends and formats serve it. There is no hand-kept model list.
+3. **Keys.** A key has spending limits, an expiry date, and the backends and models it may use. A limit
+   is in dollars, in tokens, or both, for each period it names, such as a day and a month.
+4. **Fallback.** A chain of models to try when a backend cannot answer.
+
+All of it is controlled through an HTTP API. If it ever has a web page, the page is static files that
+call the same API, and the server renders nothing.
+
+## The first four backends
+
+| Backend | Formats it would serve | Cost of a call |
+|---|---|---|
+| OpenRouter | Anthropic, Responses, Chat | Reported by OpenRouter |
+| Anthropic | Anthropic | Estimated from tokens |
+| Gemini | Gemini, Chat | Estimated from tokens |
+| Local | What the server speaks | Set by an administrator, zero allowed |
+
+OpenRouter publishes a price for each model it lists. The gateway uses that price as the estimate for
+the same model on Anthropic or Gemini, until an administrator sets another.
+
+Anthropic and Gemini need an API account each, billed by use. A personal subscription is not used as a
+backend.
+
+Claude can fall back between Anthropic and OpenRouter. A caller that speaks Gemini's format has only
+the Gemini backend. GPT models come only from OpenRouter.
+
+Gemini caches repeated prompts by itself. Its separately created caches are not supported in the first
+version, and a request that names one is refused.
+
+## Model names
+
+The names follow omp: `backend/model`, such as `openrouter/claude-opus-5-5`, or `claude-opus-5-5`
+alone for any backend that has it.
+
+Backends spell the same model differently: `claude-opus-5-5` and `anthropic/claude-opus-5.5`. The
+gateway matches them by a rule: drop the maker's prefix, and treat a dot and a hyphen as the same. It
+then sends the name the backend itself listed. A new model needs no entry anywhere. Two models on one
+backend that the rule cannot tell apart are refused, and an administrator names them.
+
+## Fallback
+
+The chains follow omp: a list keyed by model, by `backend/*`, or by `default`, where the most specific
+key wins and the model that failed is skipped.
+
+- It moves on only for a rate limit, an outage, or a backend that is out of credit. It does not move on
+  for a request the backend refused as wrong.
+- It moves on only before any of the answer has been sent.
+- It tries only backends that speak the caller's format.
+- **It never moves from a free or prepaid backend to one that charges per token**, unless the key
+  allows it. Every step counts against the same key's limits.
+- It tries the same model on another backend before a different model. A key can forbid a different
+  model. An interview tool would, when the candidate chose the model.
+- A conversation stays on the backend that answered it, because moving loses its cache.
+- The answer's headers and the record name the model and backend that answered.
+
+## What it changes in a request
+
+It replaces the credential. It may replace the model name with the backend's name for the same model.
+It changes nothing else in the body.
+
+## Checks on a backend
+
+The gateway runs these against the live backend, once for each format, before the backend can be used.
+They cost a few cents on a paid backend.
+
+| Protects | Check | Refused when |
+|---|---|---|
+| Proper inference | A streamed conversation with a tool call and its result | The stream breaks, or the tool call or its result is lost |
+| Caching | The same conversation, one turn longer | The backend prices cached input, and the second call does not read the first from the cache |
+| Limits on callers | The reported usage | The backend reports no token usage, because then no limit can hold |
+| Auditability | The record of both calls | A field below is missing |
+
+When several backends serve one model, an administrator puts the backends in order. The gateway never
+picks at random.
+
+The checks run again every day. A backend that starts to fail is reported and stays in use, so a check
+cannot end a live interview. A person decides whether to turn it off.
+
+## Cost
+
+The cost of a call comes from the first of these that exists:
+
+1. the cost the backend reports
+2. the price set for that model on that backend
+3. a price estimated for the backend as a whole, which an administrator can set
+
+The record says which one was used. The last two are estimates. A new model works on the day it is
+released, whether or not it has a price.
+
+An administrator can set a price of zero, such as for a local server. A key that may use one
+must have a token limit, because a dollar limit would never be reached.
+
+## Callers
+
+The gateway holds each key to its limits:
+
+- **Before a call**, it holds back an estimate of what the call can use. Calls that run at the same
+  time cannot pass a limit together.
+- **When a caller hangs up**, the call still counts. The gateway reads the backend's answer to the end,
+  or counts the estimate.
+- **When a limit is reached**, the next call is refused with a message that names the limit and the time
+  it resets.
+- **An expired or revoked key** is refused from that moment.
+- **A key can be narrowed** to certain backends or models. A key with no such setting can use
+  everything.
+
+The gateway reports wasteful callers and does not block them. It passes requests through unchanged, so
+a long conversation that is not read from the cache is the caller's doing. The record names the key
+and the program that sent it.
+
+## The record of a call
+
+Key, time, format, model asked for, model that answered, backend, status, uncached, cached and output
+tokens, cost, the source of the cost, and the program that made the call. It holds no prompt or answer text.
+
+## Reporting
+
+`/metrics` serves counts, tokens, costs, refusals, cache reads and the results of the backend checks in
+Prometheus format. The API serves the records of calls. Alarms are the job of a monitoring system.
+
+## What it does not do
+
+It has no format conversion, MCP, agent sandboxes, guardrails, alerting, answer cache, prompt storage
+or plugins. A feature is added only when one of our own programs needs it.
+
+## First version
+
+- Go and Postgres.
+- The four backends above, added in this order: OpenRouter, Anthropic, local, Gemini.
+
+It is accepted when a caller cannot pass a limit by hanging up or by sending calls at the same time, and
+when Claude Code and Codex, run through it, show the same cached tokens and cost as they do when they
+call the backend directly.
