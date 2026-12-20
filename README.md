@@ -73,8 +73,9 @@ Add Google Gemini. It uses `x-goog-api-key` authentication (never in the URL) an
 pages without prices, so its calls follow the same price order as Anthropic: admin-set `prices`, then
 another backend's listed price (such as OpenRouter, including `audio_input`, `audio_cache_read`,
 `image_input`, `audio_output`, `image_output` and `web_search`), then `estimate`. Because Google's
-implicit caching is opportunistic across replicas, the live Gemini caching check retries follow-up calls
-on the same prefix up to three times and passes if at least one reads 80% or more from the cache.
+implicit caching is opportunistic across replicas and leaves roughly the last 2,000 tokens uncached,
+the live Gemini check sends a ~20,000-token prompt and retries follow-up calls on the same prefix up to
+three times, passing if at least one reads 80% or more from the cache.
 
 ```sh
 curl -X PUT localhost:8080/api/backends/google -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
@@ -82,7 +83,7 @@ curl -X PUT localhost:8080/api/backends/google -H "Authorization: Bearer $IC_ADM
   "credential_env": "IC_CREDENTIAL_GOOGLE",
   "auth": "x-goog-api-key",
   "formats": ["gemini"],
-  "check_models": {"gemini": "gemini-3.1-pro-preview"},
+  "check_models": {"gemini": "gemini-3.8-flash"},
   "estimate": {"input": 4, "cache_read": 0.4, "cache_write": 4, "output": 20, "web_search": 0.035},
   "position": 0
 }'

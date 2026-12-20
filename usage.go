@@ -379,6 +379,7 @@ type geminiUsage struct {
 	ToolUsePromptTokenCount    *int64                `json:"toolUsePromptTokenCount"`
 	ThoughtsTokenCount         *int64                `json:"thoughtsTokenCount"`
 	TotalTokenCount            *int64                `json:"totalTokenCount"`
+	ServiceTier                string                `json:"serviceTier"`
 	PromptTokensDetails        []geminiModalityCount `json:"promptTokensDetails"`
 	CacheTokensDetails         []geminiModalityCount `json:"cacheTokensDetails"`
 	CandidatesTokensDetails    []geminiModalityCount `json:"candidatesTokensDetails"`
@@ -403,6 +404,9 @@ func (dst *geminiUsage) merge(next geminiUsage) {
 	}
 	if next.TotalTokenCount != nil {
 		dst.TotalTokenCount = next.TotalTokenCount
+	}
+	if next.ServiceTier != "" {
+		dst.ServiceTier = next.ServiceTier
 	}
 	if next.PromptTokensDetails != nil {
 		dst.PromptTokensDetails = next.PromptTokensDetails
@@ -500,7 +504,6 @@ func (r *reader) geminiEvent(b []byte) {
 	var e struct {
 		Error          json.RawMessage `json:"error"`
 		ModelVersion   string          `json:"modelVersion"`
-		ServiceTier    string          `json:"serviceTier"`
 		UsageMetadata  json.RawMessage `json:"usageMetadata"`
 		PromptFeedback *struct {
 			BlockReason string `json:"blockReason"`
@@ -527,24 +530,6 @@ func (r *reader) geminiEvent(b []byte) {
 	}
 	if e.ModelVersion != "" {
 		r.got.model = e.ModelVersion
-	}
-	if e.ServiceTier != "" {
-		switch e.ServiceTier {
-		case "standard", "unspecified", "STANDARD", "UNSPECIFIED":
-			r.got.Speed = "standard"
-			r.got.Fast = false
-			r.got.Flex = false
-		case "flex", "FLEX":
-			r.got.Speed = "flex"
-			r.got.Fast = false
-			r.got.Flex = true
-		case "priority", "PRIORITY":
-			r.got.Speed = "priority"
-			r.got.Fast = true
-			r.got.Flex = false
-		default:
-			r.got.corruptUsage = true
-		}
 	}
 	if e.PromptFeedback != nil && e.PromptFeedback.BlockReason != "" && e.PromptFeedback.BlockReason != "BLOCK_REASON_UNSPECIFIED" {
 		r.geminiBlocked = true
@@ -645,6 +630,26 @@ func (r *reader) finishGemini(g *reported) {
 		g.corruptUsage = true
 		g.hasUsage = false
 		return
+	}
+	if u.ServiceTier != "" {
+		switch u.ServiceTier {
+		case "standard", "unspecified", "STANDARD", "UNSPECIFIED":
+			g.Speed = "standard"
+			g.Fast = false
+			g.Flex = false
+		case "flex", "FLEX":
+			g.Speed = "flex"
+			g.Fast = false
+			g.Flex = true
+		case "priority", "PRIORITY":
+			g.Speed = "priority"
+			g.Fast = true
+			g.Flex = false
+		default:
+			g.corruptUsage = true
+			g.hasUsage = false
+			return
+		}
 	}
 	sumMods := func(lists ...[]geminiModalityCount) (audio, image int64, bad bool) {
 		for _, list := range lists {

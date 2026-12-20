@@ -87,7 +87,7 @@ func newFakeGoogle(t *testing.T, onCall func(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15},"modelVersion":"gemini-3.1-pro-preview"}`)
+		io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15,"serviceTier":"standard"},"modelVersion":"gemini-3.1-pro-preview"}`)
 	}))
 	t.Cleanup(fg.server.Close)
 	return fg
@@ -191,13 +191,19 @@ func (fg *fakeGoogle) serveCheck(w http.ResponseWriter, r *http.Request) {
 	if len(turn2.Parts) > 0 && turn2.Parts[0].FunctionResponse != nil {
 		packet = turn2.Parts[0].FunctionResponse.Response.Result
 	}
-	eligible := len(strings.Fields(packet)) >= 4096
+	prefixTokens := int64(len(strings.Fields(packet))) + 275
+	// Google leaves roughly the last 2,050 tokens uncached and caches nothing when the cacheable prefix is under 4,096 tokens.
+	cacheable := max(prefixTokens-2050, 0)
+	eligible := prefixTokens >= 4096 && cacheable >= 4096
 	key := prefixHash([]byte("gemini"), req.Tools, req.Contents[0], req.Contents[1], req.Contents[2])
 	callNum := 1
 	if len(req.Contents) >= 5 {
 		callNum = 2
 	}
 	cacheRead, _ := fg.checks.cacheLookup(key, eligible, callNum, fault)
+	if cacheRead == 4600 {
+		cacheRead = cacheable
+	}
 	if callNum == 2 && fault == "" {
 		fg.mu.Lock()
 		fg.checkAttempt++
@@ -228,10 +234,10 @@ func (fg *fakeGoogle) serveCheck(w http.ResponseWriter, r *http.Request) {
 			code = "wrong"
 		}
 		if fault != "no_tool_call" {
-			writeSSE(fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"sig_confirm_1","functionCall":{"id":"call_confirm_1","name":"confirm","args":{"code":%q}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4650,"candidatesTokenCount":15,"thoughtsTokenCount":5,"totalTokenCount":4670},"modelVersion":%q}`, code, respModel))
+			writeSSE(fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"sig_confirm_1","functionCall":{"id":"call_confirm_1","name":"confirm","args":{"code":%q}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":%d,"candidatesTokenCount":15,"thoughtsTokenCount":5,"totalTokenCount":%d,"serviceTier":"standard"},"modelVersion":%q}`, code, prefixTokens, prefixTokens+20, respModel))
 			return
 		}
-		writeSSE(fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[{"text":"no tool"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4650,"candidatesTokenCount":15,"totalTokenCount":4665},"modelVersion":%q}`, respModel))
+		writeSSE(fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[{"text":"no tool"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":%d,"candidatesTokenCount":15,"totalTokenCount":%d,"serviceTier":"standard"},"modelVersion":%q}`, prefixTokens, prefixTokens+15, respModel))
 		return
 	}
 
@@ -271,15 +277,16 @@ func (fg *fakeGoogle) serveCheck(w http.ResponseWriter, r *http.Request) {
 		reply = "wrong"
 	}
 	mid := len(reply) / 2
+	call2Prompt := prefixTokens + 50
 	if fault == "no_usage" {
 		writeSSE(fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[{"text":%q}]}}],"modelVersion":%q}`, reply[:mid], respModel))
 	} else {
-		writeSSE(fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[{"text":%q}]}}],"usageMetadata":{"promptTokenCount":4700,"cachedContentTokenCount":%d,"candidatesTokenCount":2,"totalTokenCount":4702},"modelVersion":%q}`, reply[:mid], cacheRead, respModel))
+		writeSSE(fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[{"text":%q}]}}],"usageMetadata":{"promptTokenCount":%d,"cachedContentTokenCount":%d,"candidatesTokenCount":2,"totalTokenCount":%d,"serviceTier":"standard"},"modelVersion":%q}`, reply[:mid], call2Prompt, cacheRead, call2Prompt+2, respModel))
 	}
 	if fault == "cut_stream" {
 		return
 	}
-	usageJSON := fmt.Sprintf(`"usageMetadata":{"promptTokenCount":4700,"cachedContentTokenCount":%d,"candidatesTokenCount":10,"thoughtsTokenCount":5,"totalTokenCount":4715}`, cacheRead)
+	usageJSON := fmt.Sprintf(`"usageMetadata":{"promptTokenCount":%d,"cachedContentTokenCount":%d,"candidatesTokenCount":10,"thoughtsTokenCount":5,"totalTokenCount":%d,"serviceTier":"standard"}`, call2Prompt, cacheRead, call2Prompt+15)
 	if fault == "no_usage" {
 		usageJSON = `"usageMetadata":null`
 	}
@@ -434,8 +441,8 @@ func TestGeminiModelsChecksAuthAndBodyPassthrough(t *testing.T) {
 			t.Errorf("unexpected check call record: %+v", c)
 		}
 		if c.Backend == "google" {
-			if c.Format != formatGemini {
-				t.Errorf("unexpected google check format: %+v", c)
+			if c.Format != formatGemini || c.Tokens < 19000 {
+				t.Errorf("unexpected google check call: %+v", c)
 			}
 			googleCalls++
 		}
@@ -765,7 +772,7 @@ func TestGeminiUsageStreamingPricingHoldsAndRefusals(t *testing.T) {
 	resp, body = x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:generateContent", map[string]string{"x-goog-api-key": kPrio, "Content-Type": "application/json"}, `{"contents":[{"parts":[{"text":"hi"}]}],"serviceTier":"priority","generationConfig":{"maxOutputTokens":1000}}`)
 	assertGeminiError(t, resp, body, 402, "RESOURCE_EXHAUSTED")
 
-	nextResp = `{"candidates":[{"finishReason":"STOP"}],"serviceTier":"standard","usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":1000,"totalTokenCount":2000},"modelVersion":"gemini-3.1-pro-preview"}`
+	nextResp = `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":1000,"totalTokenCount":2000,"serviceTier":"standard"},"modelVersion":"gemini-3.1-pro-preview"}`
 	if resp, body := x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:generateContent", hdr, `{"contents":[{"parts":[{"text":"hi"}]}],"serviceTier":"priority","generationConfig":{"maxOutputTokens":1000}}`); resp.StatusCode != 200 {
 		t.Fatalf("priority downgrade call failed: %d %s", resp.StatusCode, body)
 	}
@@ -774,7 +781,16 @@ func TestGeminiUsageStreamingPricingHoldsAndRefusals(t *testing.T) {
 		t.Errorf("priority downgrade recorded %+v, want 0.014000000 standard", c)
 	}
 
-	nextResp = `{"candidates":[{"finishReason":"STOP"}],"serviceTier":"flex","usageMetadata":{"promptTokenCount":2000,"cachedContentTokenCount":1000,"candidatesTokenCount":1000,"totalTokenCount":3000},"modelVersion":"gemini-3.1-pro-preview"}`
+	nextResp = `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":1000,"totalTokenCount":2000,"serviceTier":"priority"},"modelVersion":"gemini-3.1-pro-preview"}`
+	if resp, body := x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:generateContent", hdr, `{"contents":[{"parts":[{"text":"hi"}]}],"serviceTier":"priority","generationConfig":{"maxOutputTokens":1000}}`); resp.StatusCode != 200 {
+		t.Fatalf("priority confirmed call failed: %d %s", resp.StatusCode, body)
+	}
+	// Confirmed priority: 2 * (1000*$2 + 1000*$12) = $0.028.
+	if c := x.calls()[0]; c.Cost.String() != "0.028000000" || c.Speed != "priority" {
+		t.Errorf("priority confirmed recorded %+v, want 0.028000000 priority", c)
+	}
+
+	nextResp = `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2000,"cachedContentTokenCount":1000,"candidatesTokenCount":1000,"totalTokenCount":3000,"serviceTier":"flex"},"modelVersion":"gemini-3.1-pro-preview"}`
 	if resp, body := x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:generateContent", hdr, `{"contents":[{"parts":[{"text":"hi"}]}],"serviceTier":"flex","generationConfig":{"maxOutputTokens":1000}}`); resp.StatusCode != 200 {
 		t.Fatalf("flex call failed: %d %s", resp.StatusCode, body)
 	}

@@ -21,7 +21,9 @@ const (
 	checkTimeout   = time.Minute
 	// checkWordCount exceeds the 4,096-token minimum caching threshold across BPE tokenizers.
 	checkWordCount = 4600
-	checkProgram   = "inference-control/check"
+	// geminiCheckWordCount targets ~20,000 tokens so Google's ~2,050-token uncached tail still leaves ~90% cached.
+	geminiCheckWordCount = 19800
+	checkProgram         = "inference-control/check"
 )
 
 // geminiCacheRetryWait pauses between opportunistic Gemini implicit-cache retry attempts.
@@ -56,7 +58,11 @@ func randomHex(n int) (string, error) {
 }
 
 // newCheckPrompt builds a fresh prompt per run so a check cannot hit a cache entry from an earlier run.
-func newCheckPrompt() (checkPrompt, error) {
+func newCheckPrompt(format string) (checkPrompt, error) {
+	words := checkWordCount
+	if format == formatGemini {
+		words = geminiCheckWordCount
+	}
 	nonce, err := randomHex(16)
 	if err != nil {
 		return checkPrompt{}, err
@@ -69,12 +75,12 @@ func newCheckPrompt() (checkPrompt, error) {
 	if err != nil {
 		return checkPrompt{}, err
 	}
-	pick := make([]byte, checkWordCount)
+	pick := make([]byte, words)
 	if _, err := rand.Read(pick); err != nil {
 		return checkPrompt{}, err
 	}
 	var notes strings.Builder
-	notes.Grow(checkWordCount * 6)
+	notes.Grow(words * 6)
 	for i, b := range pick {
 		if i > 0 {
 			notes.WriteByte(' ')
@@ -131,7 +137,7 @@ type checkResult struct {
 }
 
 func (s *server) checkFormat(ctx context.Context, format, asked string, to route) error {
-	prompt, err := newCheckPrompt()
+	prompt, err := newCheckPrompt(format)
 	if err != nil {
 		return err
 	}
