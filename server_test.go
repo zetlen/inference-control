@@ -497,6 +497,10 @@ func start(t *testing.T, h http.HandlerFunc) *setup {
 	logs := &lockedBuffer{}
 	back := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/models" {
+			if r.Header.Get("Anthropic-Version") != "" {
+				io.WriteString(w, `{"data":[{"id":"anthropic/claude-opus-5.5[1m]","type":"model"},{"id":"openai/gpt-6.1-terra","type":"model"}],"has_more":false}`)
+				return
+			}
 			io.WriteString(w, testModels)
 			return
 		}
@@ -1231,6 +1235,12 @@ func addFakeOpenRouter(t *testing.T, x *setup, position int, onCall func(w http.
 	fc := newFakeChecks()
 	or := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/models" {
+			if r.Header.Get("Anthropic-Version") != "" {
+				// Real OpenRouter returns Anthropic's paginated shape without pricing and with [1m] suffixes
+				// when Anthropic-Version is sent on GET /v1/models.
+				io.WriteString(w, `{"data":[{"id":"anthropic/claude-opus-5.5[1m]","type":"model"},{"id":"anthropic/claude-haiku-5.5[1m]","type":"model"},{"id":"openai/gpt-6-luna","type":"model"}],"has_more":false}`)
+				return
+			}
 			io.WriteString(w, openRouterAnthropicModels)
 			return
 		}

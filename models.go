@@ -74,7 +74,9 @@ func (s *server) listModels(ctx context.Context, b backend) ([]listed, error) {
 		if err != nil {
 			return nil, err
 		}
-		if contains(b.Formats, formatAnthropic) || b.Auth == "x-api-key" {
+		// Send Anthropic-Version only for x-api-key backends; OpenRouter switches /v1/models to
+		// Anthropic's unpriced shape with [1m] suffixes if it sees that header.
+		if b.Auth == "x-api-key" {
 			req.Header.Set("Anthropic-Version", anthropicVersion)
 		}
 		if err := s.authorize(req.Header, b); err != nil {
