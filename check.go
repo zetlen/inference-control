@@ -114,7 +114,7 @@ func (s *server) checkBackend(ctx context.Context, b backend, models []listed) e
 		if !ok {
 			return fmt.Errorf("%s: the backend has no model %q", format, asked)
 		}
-		if err := s.checkFormat(ctx, format, asked, s.resolveRoute(ctx, all, b, m)); err != nil {
+		if err := s.checkFormat(ctx, format, asked, s.resolveRoute(ctx, all, b, models, m)); err != nil {
 			return fmt.Errorf("%s: %w", format, err)
 		}
 	}
@@ -416,7 +416,7 @@ func (s *server) sendCheck(ctx context.Context, format string, body []byte, to r
 	} else {
 		o.finished = o.finished && !broke
 	}
-	o.notRun = resp.StatusCode >= 300 && !o.hasUsage
+	o.notRun = resp.StatusCode >= 300 && !o.hasUsage && !o.corruptUsage
 	c = s.finish(ctx, c, to, o)
 
 	if resp.StatusCode != 200 {

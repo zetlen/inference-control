@@ -136,9 +136,10 @@ and the program that sent it.
 
 ## The record of a call
 
-Key, time, format, model asked for, model that answered, backend, status, uncached, cached and output
-tokens, cost, whether the cost is an estimate, the source of the cost, and the program that made the
-call. It holds no prompt or answer text. A check call has no key.
+Key, time, format, model asked for, model that answered, backend, status, uncached, cached (including
+the one-hour write share) and output tokens, web searches, speed, inference geography, cost, whether
+the cost is an estimate, the source of the cost, and the program that made the call. It holds no prompt
+or answer text. A check call has no key.
 
 ## Reporting
 

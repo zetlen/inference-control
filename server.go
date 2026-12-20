@@ -166,8 +166,8 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		s.refuse(w, refusal{403, "permission_error", "This key is limited to certain models, so it cannot use " + q.picks + "."})
 		return
 	}
-	if q.toolErr != nil {
-		s.refuse(w, refusal{400, "invalid_request_error", q.toolErr.Error()})
+	if q.strictErr != nil && !to.backendHasPrices {
+		s.refuse(w, refusal{400, "invalid_request_error", q.strictErr.Error()})
 		return
 	}
 	if to.price.free() && !k.limitsTokens() {
@@ -176,6 +176,9 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 	}
 
 	dearest := to.price.dearest()
+	if q.hasFallbacks && to.backend.Estimate != nil {
+		dearest = maxDearest(dearest, to.backend.Estimate.dearest())
+	}
 	expected := q.expected()
 	kid := k.ID
 	c := call{KeyID: &kid, Format: format, ModelAsked: q.model, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
@@ -190,8 +193,22 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), maxCall)
 	defer cancel()
 	o := s.forward(ctx, w, r, q, c, to)
-	o.Fast = o.Fast || q.fast
-	o.USGeo = o.USGeo || q.usGeo
+	if q.fast && !o.Fast {
+		o.Fast = true
+		if o.Speed == "" {
+			o.Speed = q.speed
+		}
+	}
+	if q.usGeo && !o.USGeo {
+		o.USGeo = true
+		if o.InferenceGeo == "" {
+			o.InferenceGeo = q.inferenceGeo
+		}
+	}
+	for i := range o.iterations {
+		o.iterations[i].Fast = o.Fast
+		o.iterations[i].USGeo = o.USGeo
+	}
 	c.Tokens, c.Cost = q.most().total(), dearest.cost(q.most())
 	s.finish(ctx, c, to, o)
 }
@@ -288,7 +305,7 @@ func (s *server) forward(ctx context.Context, w http.ResponseWriter, r *http.Req
 	}
 	o := outcome{status: resp.StatusCode, reported: read.done()}
 	o.finished = o.finished && !broke
-	o.notRun = resp.StatusCode >= 300 && !o.hasUsage
+	o.notRun = resp.StatusCode >= 300 && !o.hasUsage && !o.corruptUsage
 	return o
 }
 
@@ -302,10 +319,30 @@ func (s *server) finish(ctx context.Context, c call, to route, o outcome) call {
 	case o.notRun:
 		c.Tokens, c.Cost, c.CostSource = 0, 0, costNone
 	case o.hasUsage && o.finished && (o.hasCost || !o.unknownToolFee):
-		c.Input, c.CacheRead, c.CacheWrite, c.Output = o.Input, o.CacheRead, o.CacheWrite, o.Output
-		c.Tokens, c.Cost, c.CostSource = o.total(), to.price.cost(o.usage), to.source
+		c.Input, c.CacheRead, c.CacheWrite, c.CacheWrite1h, c.Output = o.Input, o.CacheRead, o.CacheWrite, o.CacheWrite1h, o.Output
+		c.WebSearches, c.Speed, c.InferenceGeo = o.WebSearches, o.Speed, o.InferenceGeo
+		c.Tokens = o.total()
 		if o.hasCost {
 			c.Cost, c.CostSource = o.cost, costReported
+		} else if len(o.iterations) > 0 {
+			var total usd
+			src := costSet
+			for i, it := range o.iterations {
+				modelID := it.Model
+				if modelID == "" {
+					modelID = o.model
+				}
+				p, ssrc := s.priceForModel(ctx, to, modelID)
+				total = addUSD(total, p.cost(it.usage))
+				if i == 0 || costRank(ssrc) > costRank(src) {
+					src = ssrc
+				}
+			}
+			c.Cost = addUSD(total, to.price.webSearchCost(o.WebSearches))
+			c.CostSource = src
+		} else {
+			p, src := s.priceForModel(ctx, to, o.model)
+			c.Cost, c.CostSource = p.cost(o.usage), src
 		}
 	}
 	c.CostEstimated = isEstimate(c.CostSource)

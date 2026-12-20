@@ -171,7 +171,11 @@ type call struct {
 	Input         int64      `json:"input_tokens"`
 	CacheRead     int64      `json:"cache_read_tokens"`
 	CacheWrite    int64      `json:"cache_write_tokens"`
+	CacheWrite1h  int64      `json:"cache_write_1h_tokens"`
 	Output        int64      `json:"output_tokens"`
+	WebSearches   int64      `json:"web_searches"`
+	Speed         string     `json:"speed,omitempty"`
+	InferenceGeo  string     `json:"inference_geo,omitempty"`
 	Tokens        int64      `json:"tokens"`
 	Cost          usd        `json:"cost_usd"`
 	CostSource    string     `json:"cost_source"`
@@ -190,6 +194,25 @@ const (
 )
 
 func isEstimate(source string) bool { return source != costReported && source != costNone }
+
+// costRank orders cost sources from most to least certain so a multi-iteration call records the
+// least-certain source used across its iterations.
+func costRank(source string) int {
+	switch source {
+	case costReported:
+		return 0
+	case costSet:
+		return 1
+	case costListed:
+		return 2
+	case costOther:
+		return 3
+	case costBackend:
+		return 4
+	default:
+		return 5
+	}
+}
 
 // refusal is a reason the caller is told.
 type refusal struct {
@@ -265,20 +288,23 @@ func (k key) usable(now time.Time) error {
 // settle replaces what was held with what the call used.
 func (s *store) settle(ctx context.Context, c call) error {
 	_, err := s.db.Exec(ctx, `UPDATE calls SET ended_at = $2, model_answered = $3, status = $4, input_tokens = $5, cache_read_tokens = $6,
-		cache_write_tokens = $7, output_tokens = $8, tokens = $9, cost_nano = $10, cost_source = $11 WHERE id = $1`,
-		c.ID, c.EndedAt, c.ModelAnswered, c.Status, c.Input, c.CacheRead, c.CacheWrite, c.Output, c.Tokens, int64(c.Cost), c.CostSource)
+		cache_write_tokens = $7, cache_write_1h_tokens = $8, output_tokens = $9, web_searches = $10, speed = $11, inference_geo = $12,
+		tokens = $13, cost_nano = $14, cost_source = $15 WHERE id = $1`,
+		c.ID, c.EndedAt, c.ModelAnswered, c.Status, c.Input, c.CacheRead, c.CacheWrite, c.CacheWrite1h, c.Output, c.WebSearches, c.Speed, c.InferenceGeo,
+		c.Tokens, int64(c.Cost), c.CostSource)
 	return err
 }
 
 // calls returns the newest calls, before the id given when it is above zero.
 func (s *store) calls(ctx context.Context, keyID, before int64, n int) ([]call, error) {
 	rows, _ := s.db.Query(ctx, `SELECT id, key_id, started_at, ended_at, format, model_asked, model_sent, model_answered, backend, program, status,
-		input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, tokens, cost_nano, cost_source FROM calls
+		input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, output_tokens, web_searches, speed, inference_geo,
+		tokens, cost_nano, cost_source FROM calls
 		WHERE ($1 = 0 OR key_id = $1) AND ($2 = 0 OR id < $2) ORDER BY id DESC LIMIT $3`, keyID, before, n)
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (c call, err error) {
 		var cost int64
 		err = row.Scan(&c.ID, &c.KeyID, &c.StartedAt, &c.EndedAt, &c.Format, &c.ModelAsked, &c.ModelSent, &c.ModelAnswered, &c.Backend, &c.Program, &c.Status,
-			&c.Input, &c.CacheRead, &c.CacheWrite, &c.Output, &c.Tokens, &cost, &c.CostSource)
+			&c.Input, &c.CacheRead, &c.CacheWrite, &c.CacheWrite1h, &c.Output, &c.WebSearches, &c.Speed, &c.InferenceGeo, &c.Tokens, &cost, &c.CostSource)
 		c.Cost = usd(cost)
 		c.CostEstimated = isEstimate(c.CostSource)
 		return

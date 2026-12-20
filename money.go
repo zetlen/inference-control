@@ -109,8 +109,9 @@ func (p *price) UnmarshalJSON(b []byte) error {
 	}
 	if raw.CacheWrite1h != nil {
 		out.CacheWrite1h = *raw.CacheWrite1h
-	} else if out.CacheWrite > 0 {
-		out.CacheWrite1h = out.CacheWrite
+	} else if out.Input > 0 || out.CacheWrite > 0 {
+		// Anthropic prices 1-hour cache writes at 2x base input; never fall back to the 5-minute rate.
+		out.CacheWrite1h = max(out.CacheWrite, doubleUSD(out.Input))
 	}
 	if raw.WebSearch != nil {
 		out.WebSearch = *raw.WebSearch
@@ -123,6 +124,20 @@ func (p *price) UnmarshalJSON(b []byte) error {
 	out.Overrides = raw.Overrides
 	*p = out
 	return nil
+}
+
+func doubleUSD(u usd) usd {
+	if u > (1<<63-1)/2 {
+		return 1<<63 - 1
+	}
+	return u * 2
+}
+
+func addUSD(a, b usd) usd {
+	if a > (1<<63-1)-b {
+		return 1<<63 - 1
+	}
+	return a + b
 }
 
 func (p price) write1h() usd { return max(p.CacheWrite, p.CacheWrite1h) }
@@ -179,6 +194,8 @@ func (p price) forPrompt(promptTokens int64) price {
 	}
 	if match.CacheWrite1h != nil {
 		tier.CacheWrite1h = *match.CacheWrite1h
+	} else if match.Input != nil {
+		tier.CacheWrite1h = max(tier.CacheWrite, doubleUSD(*match.Input))
 	}
 	if match.Output != nil {
 		tier.Output = *match.Output
@@ -194,6 +211,9 @@ func (p price) dearest() price {
 	for _, ov := range p.Overrides {
 		if ov.Input != nil {
 			in = max(in, *ov.Input)
+			if ov.CacheWrite1h == nil {
+				in = max(in, doubleUSD(*ov.Input))
+			}
 		}
 		if ov.CacheRead != nil {
 			in = max(in, *ov.CacheRead)
@@ -209,6 +229,22 @@ func (p price) dearest() price {
 		}
 	}
 	return price{Input: in, CacheRead: in, CacheWrite: in, CacheWrite1h: in, Output: out, WebSearch: p.WebSearch}
+}
+
+func maxDearest(a, b price) price {
+	in := max(a.Input, b.Input)
+	return price{Input: in, CacheRead: in, CacheWrite: in, CacheWrite1h: in, Output: max(a.Output, b.Output), WebSearch: max(a.WebSearch, b.WebSearch)}
+}
+
+func (p price) webSearchCost(n int64) usd {
+	if n <= 0 {
+		return 0
+	}
+	c := new(big.Int).Mul(big.NewInt(int64(p.webSearchFee())), big.NewInt(n))
+	if !c.IsInt64() {
+		return 1<<63 - 1
+	}
+	return usd(c.Int64())
 }
 
 func (p price) cost(u usage) usd {

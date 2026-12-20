@@ -97,11 +97,14 @@ A model can be named as its maker does, `claude-opus-5-5`, or with its backend,
 `anthropic/claude-opus-5-5` or `openrouter/claude-opus-5-5`. `GET /v1/models` lists the ones the key may
 use.
 
-A call is refused when it could cost more than the key has left. That hold covers the whole request,
+A call is refused when it could cost more than the key has left. That hold covers the request body,
 the longest answer it allows, the one-hour cache write price, any prompt-size price tier, and billed
-server tool fees (such as `web_search`, which requires `max_uses`). Calls whose cost is estimated
-(including all Anthropic calls) are marked with `cost_estimated: true` and their `cost_source` in
-`GET /api/calls`.
+server tool fees. On Anthropic (where the backend does not report costs), `web_fetch` and
+`code_execution` are refused because their token or container costs cannot be bounded; `web_search`
+requires `max_uses` and holds the per-search fee plus `1 + max_uses` output turns, though search result
+input tokens cannot be bounded ahead of time and can overshoot the hold until the call settles. Calls
+whose cost is estimated (including all Anthropic calls) are marked with `cost_estimated: true` and their
+`cost_source` in `GET /api/calls`.
 
 ## License
 

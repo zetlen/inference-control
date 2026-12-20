@@ -575,7 +575,7 @@ const opus = `{"model":"claude-opus-5-5","max_tokens":100,"messages":[{"role":"u
 func answer(w http.ResponseWriter, r *http.Request) {
 	io.Copy(io.Discard, r.Body)
 	w.Header().Set("Content-Type", "application/json")
-	io.WriteString(w, `{"model":"claude-opus-5.5","usage":{"input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":100,"output_tokens":20}}`)
+	io.WriteString(w, `{"model":"claude-opus-5.5","usage":{"input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":100,"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":0},"output_tokens":20}}`)
 }
 
 const roomy = `{"name":"roomy","limits":[{"period":"month","usd":100}]}`
@@ -1140,7 +1140,7 @@ func newFakeAnthropic(t *testing.T, onCall func(w http.ResponseWriter, r *http.R
 		checks: newFakeChecks(),
 		onCall: onCall,
 		pages: []string{
-			`{"data":[{"id":"claude-opus-5-5","type":"model"},{"id":"claude-haiku-5-5","type":"model"}],"has_more":true,"first_id":"claude-opus-5-5","last_id":"claude-haiku-5-5"}`,
+			`{"data":[{"id":"claude-opus-5-5","type":"model"},{"id":"claude-haiku-5-5","type":"model"},{"id":"claude-sonnet-5-5","type":"model"}],"has_more":true,"first_id":"claude-opus-5-5","last_id":"claude-sonnet-5-5"}`,
 			`{"data":[{"id":"claude-haiku-4-5-20251001","type":"model"}],"has_more":true,"first_id":"claude-haiku-4-5-20251001","last_id":"claude-haiku-4-5-20251001"}`,
 			`{"data":[{"id":"claude-brand-new-6","type":"model"},{"id":"claude-free-elsewhere","type":"model"}],"has_more":false,"first_id":"claude-brand-new-6","last_id":"claude-free-elsewhere"}`,
 		},
@@ -1219,6 +1219,7 @@ func (fa *fakeAnthropic) serveModels(w http.ResponseWriter, r *http.Request) {
 const openRouterAnthropicModels = `{"data":[
 	{"id":"anthropic/claude-opus-5.5","pricing":{"prompt":"0.000004","completion":"0.00002","web_search":"0.01","input_cache_read":"0.0000002","input_cache_write":"0.000005","input_cache_write_1h":"0.000008"}},
 	{"id":"anthropic/claude-haiku-5.5","pricing":{"prompt":"0.0000001","completion":"0.0000005","web_search":"0.01","input_cache_read":"0.00000001","input_cache_write":"0.000000125","input_cache_write_1h":"0.0000002","overrides":[{"min_prompt_tokens":100000,"prompt":"0.0000005","completion":"0.0000025","input_cache_read":"0.00000005","input_cache_write":"0.000000625","input_cache_write_1h":"0.000001"}]}},
+	{"id":"anthropic/claude-sonnet-5.5","pricing":{"prompt":"0.000002","completion":"0.00001","input_cache_read":"0.0000001","input_cache_write":"0.0000025"}},
 	{"id":"anthropic/claude-haiku-4.5","pricing":{"prompt":"0.000001","completion":"0.000005","web_search":"0.01","input_cache_read":"0.0000001","input_cache_write":"0.00000125","input_cache_write_1h":"0.000002"}},
 	{"id":"openai/gpt-6-luna","pricing":{"prompt":"0.000001","completion":"0.000005"}},
 	{"id":"anthropic/claude-brand-new-6","pricing":{"prompt":"-1","completion":"-1"}},
@@ -1414,13 +1415,13 @@ func TestAnthropicPricingHoldsEstimatesCacheSplitOverridesAndToolFees(t *testing
 		`data: {"type":"message_stop"}`,
 		"",
 	}, "\n\n")
-	if resp, b := x.do("POST", "/v1/messages", k, `{"model":"claude-opus-5-5","max_tokens":500,"tools":[{"type":"web_search_20260318","name":"web_search","max_uses":3},{"type":"web_fetch_20260318","name":"web_fetch"},{"type":"bash_20250124","name":"bash"}],"messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 200 {
+	if resp, b := x.do("POST", "/v1/messages", k, `{"model":"claude-opus-5-5","max_tokens":500,"tools":[{"type":"web_search_20260318","name":"web_search","max_uses":3},{"type":"bash_20250124","name":"bash"}],"messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 200 {
 		t.Fatalf("web search call failed: %d %s", resp.StatusCode, b)
 	}
 	// Opus 5.5: 100*$4 + 1000*$0.20 + 600*$5 + 400*$8 + 200*$20 = 400+200+3000+3200+4000 = $0.0108 + 2*$0.01 = $0.0308.
 	c := x.calls()[0]
-	if c.Cost.String() != "0.030800000" || c.CostSource != costOther || !c.CostEstimated || c.Input != 100 || c.CacheRead != 1000 || c.CacheWrite != 1000 || c.Output != 200 {
-		t.Errorf("split cache + web search call recorded %+v, want cost 0.030800000 from %s (estimated)", c, costOther)
+	if c.Cost.String() != "0.030800000" || c.CostSource != costOther || !c.CostEstimated || c.Input != 100 || c.CacheRead != 1000 || c.CacheWrite != 1000 || c.CacheWrite1h != 400 || c.Output != 200 || c.WebSearches != 2 {
+		t.Errorf("split cache + web search call recorded %+v, want cost 0.030800000 (w1h=400, searches=2) from %s", c, costOther)
 	}
 
 	// 2. OpenRouter call with reported cost sets cost_estimated: false.
@@ -1449,10 +1450,10 @@ func TestAnthropicPricingHoldsEstimatesCacheSplitOverridesAndToolFees(t *testing
 		if resp, b := x.do("POST", "/v1/messages", k, `{"model":"`+model+`","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 200 {
 			t.Fatalf("%s call failed: %d %s", model, resp.StatusCode, b)
 		}
-		// estimate {"input":10,"output":50} defaults cache_read/cache_write/cache_write_1h to 10:
-		// (100+1000+500)*$10 + 100*$50 = 16000 + 5000 = $0.021.
-		if c := x.calls()[0]; c.Cost.String() != "0.021000000" || c.CostSource != costBackend || !c.CostEstimated {
-			t.Errorf("%s recorded %+v, want 0.021000000 from %s", model, c, costBackend)
+		// estimate {"input":10,"output":50} defaults cache_read/cache_write to 10 and cache_write_1h to 20:
+		// 100*$10 + 1000*$10 + 500*$20 + 100*$50 = 1000 + 10000 + 10000 + 5000 = $0.026.
+		if c := x.calls()[0]; c.Cost.String() != "0.026000000" || c.CostSource != costBackend || !c.CostEstimated {
+			t.Errorf("%s recorded %+v, want 0.026000000 from %s", model, c, costBackend)
 		}
 	}
 
@@ -1507,8 +1508,8 @@ func TestAnthropicPricingHoldsEstimatesCacheSplitOverridesAndToolFees(t *testing
 	if resp, b := x.do("POST", "/v1/messages", k, `{"model":"claude-opus-5-5","max_tokens":1000,"speed":"fast","inference_geo":"us","messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 200 {
 		t.Fatalf("fast+us call failed: %d %s", resp.StatusCode, b)
 	}
-	if c := x.calls()[0]; c.Cost.String() != "0.052800000" || c.CostSource != costOther {
-		t.Errorf("fast+us recorded %+v, want 0.052800000", c)
+	if c := x.calls()[0]; c.Cost.String() != "0.052800000" || c.CostSource != costOther || c.Speed != "fast" || c.InferenceGeo != "us" {
+		t.Errorf("fast+us recorded %+v, want 0.052800000 speed=fast geo=us", c)
 	}
 
 	// 7. Tools and features with uncountable or unbounded fees are refused on an allowlist basis.
@@ -1517,10 +1518,20 @@ func TestAnthropicPricingHoldsEstimatesCacheSplitOverridesAndToolFees(t *testing
 	}{
 		{"web_search without max_uses", `{"model":"claude-opus-5-5","max_tokens":10,"tools":[{"type":"web_search_20260318","name":"web_search"}],"messages":[{"role":"user","content":"hi"}]}`},
 		{"web_search with zero max_uses", `{"model":"claude-opus-5-5","max_tokens":10,"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":0}],"messages":[{"role":"user","content":"hi"}]}`},
+		{"web_fetch tool", `{"model":"claude-opus-5-5","max_tokens":10,"tools":[{"type":"web_fetch_20260318","name":"web_fetch"}],"messages":[{"role":"user","content":"hi"}]}`},
 		{"code_execution tool", `{"model":"claude-opus-5-5","max_tokens":10,"tools":[{"type":"code_execution_20260120","name":"code_execution"}],"messages":[{"role":"user","content":"hi"}]}`},
 		{"unknown future tool type", `{"model":"claude-opus-5-5","max_tokens":10,"tools":[{"type":"future_paid_tool_20270101","name":"future"}],"messages":[{"role":"user","content":"hi"}]}`},
 		{"container parameter", `{"model":"claude-opus-5-5","max_tokens":10,"container":"cnt_123","messages":[{"role":"user","content":"hi"}]}`},
 		{"mcp_servers parameter", `{"model":"claude-opus-5-5","max_tokens":10,"mcp_servers":[{"type":"url","url":"https://mcp.example"}],"messages":[{"role":"user","content":"hi"}]}`},
+		{"thread parameter", `{"model":"claude-opus-5-5","max_tokens":10,"thread":{"type":"continue","previous_message_id":"msg_1"},"messages":[{"role":"user","content":"hi"}]}`},
+		{"previous_message_id parameter", `{"model":"claude-opus-5-5","max_tokens":10,"previous_message_id":"msg_1","messages":[{"role":"user","content":"hi"}]}`},
+		{"unknown top-level field", `{"model":"claude-opus-5-5","max_tokens":10,"future_feature":true,"messages":[{"role":"user","content":"hi"}]}`},
+		{"unknown context_management edit", `{"model":"claude-opus-5-5","max_tokens":10,"context_management":{"edits":[{"type":"future_edit_2027"}]},"messages":[{"role":"user","content":"hi"}]}`},
+		{"unknown content block type", `{"model":"claude-opus-5-5","max_tokens":10,"messages":[{"role":"user","content":[{"type":"future_block"}]}]}`},
+		{"tool_addition web_fetch in messages", `{"model":"claude-opus-5-5","max_tokens":10,"messages":[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"web_fetch_20260318","name":"web_fetch"}}}]}]}`},
+		{"tool_addition code_execution in messages", `{"model":"claude-opus-5-5","max_tokens":10,"messages":[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"code_execution_20260120","name":"code_execution"}}}]}]}`},
+		{"tool_addition web_search without max_uses in messages", `{"model":"claude-opus-5-5","max_tokens":10,"messages":[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"web_search_20260318","name":"web_search"}}}]}]}`},
+		{"tool_addition mcp_tool_reference in messages", `{"model":"claude-opus-5-5","max_tokens":10,"messages":[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"mcp_tool_reference","server_name":"s","name":"t"}}]}]}`},
 		{"unknown speed", `{"model":"claude-opus-5-5","max_tokens":10,"speed":"turbo","messages":[{"role":"user","content":"hi"}]}`},
 		{"unknown inference_geo", `{"model":"claude-opus-5-5","max_tokens":10,"inference_geo":"mars","messages":[{"role":"user","content":"hi"}]}`},
 	} {
@@ -1550,5 +1561,143 @@ func TestAnthropicPricingHoldsEstimatesCacheSplitOverridesAndToolFees(t *testing
 	// 1000*$6 + 1000*$30 = $0.036.
 	if c := x.calls()[0]; c.Cost.String() != "0.036000000" || c.CostSource != costSet || !c.CostEstimated {
 		t.Errorf("admin set price recorded %+v, want 0.036000000 from %s", c, costSet)
+	}
+}
+
+func TestAnthropicIterationsFallbacksCorruptUsageAllowlistAndDefaults(t *testing.T) {
+	var nextResp string
+	var nextStream bool
+	x := start(t, answer)
+	x.admin("DELETE", "/api/backends/fake", "", 200)
+	addFakeOpenRouter(t, x, 1, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"model":"anthropic/claude-opus-5.5","usage":{"input_tokens":100,"output_tokens":50,"cost":0.002}}`)
+	})
+	fa := newFakeAnthropic(t, func(w http.ResponseWriter, r *http.Request) {
+		if nextStream {
+			w.Header().Set("Content-Type", "text/event-stream")
+		} else {
+			w.Header().Set("Content-Type", "application/json")
+		}
+		io.WriteString(w, nextResp)
+	})
+	x.admin("PUT", "/api/backends/anthropic", fmt.Sprintf(
+		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_ANTHROPIC","auth":"x-api-key","formats":["anthropic"],"check_models":{"anthropic":"claude-haiku-5-5"},"estimate":{"input":10,"output":50},"position":0}`,
+		fa.server.URL), 200)
+	k := x.key(roomy)
+
+	// 1. Compaction: usage.iterations is summed (top-level input_tokens leaves compaction out).
+	nextStream = false
+	nextResp = `{"model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":100,"iterations":[{"type":"compaction","input_tokens":180000,"output_tokens":3500},{"type":"message","input_tokens":100,"output_tokens":100}]}}`
+	if resp, b := x.do("POST", "/v1/messages", k, `{"model":"claude-opus-5-5","max_tokens":4000,"context_management":{"edits":[{"type":"compact_20260112"}]},"messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 200 {
+		t.Fatalf("compaction call failed: %d %s", resp.StatusCode, b)
+	}
+	// 180100*$4 + 3600*$20 = $0.7204 + $0.0720 = $0.7924.
+	if c := x.calls()[0]; c.Input != 180100 || c.Output != 3600 || c.Cost.String() != "0.792400000" || c.CostSource != costOther {
+		t.Errorf("compaction recorded %+v, want input=180100 output=3600 cost=0.792400000", c)
+	}
+
+	// 2a. Server-side fallbacks: each entry in usage.iterations is billed at its own model's price.
+	nextResp = `{"model":"claude-opus-5-5","usage":{"input_tokens":1000,"output_tokens":500,"iterations":[{"type":"message","model":"claude-haiku-5-5","input_tokens":1000,"output_tokens":100},{"type":"fallback_message","model":"claude-opus-5-5","input_tokens":1000,"output_tokens":500}]}}`
+	if resp, b := x.do("POST", "/v1/messages", k, `{"model":"claude-haiku-5-5","max_tokens":1000,"fallbacks":"default","messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 200 {
+		t.Fatalf("fallback call failed: %d %s", resp.StatusCode, b)
+	}
+	// Haiku: 1000*$0.10 + 100*$0.50 = $0.00015; Opus: 1000*$4 + 500*$20 = $0.014; total = $0.01415.
+	if c := x.calls()[0]; c.ModelAnswered != "claude-opus-5-5" || c.Cost.String() != "0.014150000" || c.CostSource != costOther {
+		t.Errorf("fallback call recorded %+v, want model=claude-opus-5-5 cost=0.014150000", c)
+	}
+
+	// 2b. Without fallbacks or iterations, an answer from a pricier model is billed at that model's price.
+	nextResp = `{"model":"claude-opus-5-5","usage":{"input_tokens":1000,"output_tokens":1000}}`
+	if resp, b := x.do("POST", "/v1/messages", k, `{"model":"claude-haiku-5-5","max_tokens":1000,"messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 200 {
+		t.Fatalf("model mismatch call failed: %d %s", resp.StatusCode, b)
+	}
+	// Opus: 1000*$4 + 1000*$20 = $0.024 (not Haiku's $0.0006).
+	if c := x.calls()[0]; c.ModelAnswered != "claude-opus-5-5" || c.Cost.String() != "0.024000000" || c.CostSource != costOther {
+		t.Errorf("model mismatch recorded %+v, want 0.024000000 from %s", c, costOther)
+	}
+
+	// 2c. Answering with an unknown model falls back to the backend estimate, never the asked model's price.
+	nextResp = `{"model":"claude-unlisted-9","usage":{"input_tokens":1000,"output_tokens":1000}}`
+	if resp, b := x.do("POST", "/v1/messages", k, `{"model":"claude-haiku-5-5","max_tokens":1000,"messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 200 {
+		t.Fatalf("unknown answered model call failed: %d %s", resp.StatusCode, b)
+	}
+	// Backend estimate: 1000*$10 + 1000*$50 = $0.060.
+	if c := x.calls()[0]; c.Cost.String() != "0.060000000" || c.CostSource != costBackend {
+		t.Errorf("unknown answered model recorded %+v, want 0.060000000 from %s", c, costBackend)
+	}
+
+	// 3. web_search holds (1+max_uses)*max_tokens output in addition to the search fee.
+	// Opus: max_tokens=1000, max_uses=5 -> 6*1000*$20/MTok ($0.12) + 5*$0.01 ($0.05) = $0.17.
+	kSearchTurns := x.key(`{"name":"search-turns","limits":[{"period":"total","usd":0.10}]}`)
+	if resp, b := x.do("POST", "/v1/messages", kSearchTurns, `{"model":"claude-opus-5-5","max_tokens":1000,"tools":[{"type":"web_search_20260318","name":"web_search","max_uses":5}],"messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 402 {
+		t.Fatalf("web_search multi-turn output hold got %d %s, want 402", resp.StatusCode, b)
+	}
+
+	// 4. Mid-conversation tool_addition in messages is checked by both picksModel (403 on narrow key)
+	// and web_search fee holds (402 on tight budget), while valid Claude Code requests pass (200).
+	narrow := x.key(`{"name":"narrow-inline","limits":[{"period":"day","usd":10}],"models":["claude-haiku-*"]}`)
+	if resp, b := x.do("POST", "/v1/messages", narrow, `{"model":"claude-haiku-5-5","max_tokens":10,"messages":[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"advisor","model":"claude-opus-5-5"}}}]}]}`); resp.StatusCode != 403 {
+		t.Fatalf("tool_addition model bypass got %d %s, want 403", resp.StatusCode, b)
+	}
+	kInlineWS := x.key(`{"name":"inline-ws","limits":[{"period":"total","usd":0.03}]}`)
+	if resp, b := x.do("POST", "/v1/messages", kInlineWS, `{"model":"claude-haiku-5-5","max_tokens":10,"messages":[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"web_search_20260318","name":"web_search","max_uses":5}}}]}]}`); resp.StatusCode != 402 {
+		t.Fatalf("inline tool_addition web_search hold got %d %s, want 402", resp.StatusCode, b)
+	}
+	// Exact default Claude Code request shape (clear_thinking_20251015, safeguards, output_config, thinking,
+	// mid-conversation system message with tool_reference and custom tool_definition).
+	nextResp = `{"model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":50,"inference_geo":"not_available"}}`
+	ccBody := `{"model":"claude-opus-5-5","max_tokens":100,"stream":false,"safeguards":{},"thinking":{"type":"adaptive","display":"omitted"},"output_config":{"effort":"medium"},"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]},"system":[{"type":"text","text":"sys"}],"tools":[{"name":"Bash","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"system","content":[{"type":"text","text":"note"},{"type":"tool_addition","tool":{"type":"tool_reference","name":"Bash"}},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"Extra","input_schema":{"type":"object"}}}}]}]}`
+	if resp, b := x.do("POST", "/v1/messages", k, ccBody); resp.StatusCode != 200 {
+		t.Fatalf("Claude Code request shape refused: %d %s", resp.StatusCode, b)
+	}
+	// inference_geo: "not_available" does not add the 1.1x US multiplier: 100*$4 + 50*$20 = $0.0014.
+	if c := x.calls()[0]; c.Cost.String() != "0.001400000" || c.InferenceGeo != "not_available" {
+		t.Errorf("not_available geo recorded %+v, want cost=0.001400000 geo=not_available", c)
+	}
+
+	// 5. Corrupt usage event in message_delta fails safe to held cost (never keeps message_start's 1 token).
+	nextStream = true
+	nextResp = strings.Join([]string{
+		`data: {"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":1}}}`,
+		`data: {"type":"message_delta","usage":{"output_tokens":"5000"}}`,
+		`data: {"type":"message_stop"}`,
+		"",
+	}, "\n\n")
+	if resp, b := x.do("POST", "/v1/messages", k, `{"model":"claude-opus-5-5","max_tokens":5000,"messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 200 {
+		t.Fatalf("corrupt usage call failed: %d %s", resp.StatusCode, b)
+	}
+	if c := x.calls()[0]; c.CostSource != costHeld || c.Tokens < 5000 {
+		t.Errorf("corrupt message_delta usage recorded %+v, want %s with >=5000 tokens", c, costHeld)
+	}
+
+	// 6. A set price that omits cache_write_1h defaults to 2x input ($8/MTok), never the 5m rate ($5/MTok).
+	nextStream = false
+	x.admin("PUT", "/api/backends/anthropic", fmt.Sprintf(
+		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_ANTHROPIC","auth":"x-api-key","formats":["anthropic"],"check_models":{"anthropic":"claude-haiku-5-5"},"estimate":{"input":10,"output":50},"prices":{"claude-opus-5-5":{"input":4,"cache_read":0.2,"cache_write":5,"output":20}},"position":0}`,
+		fa.server.URL), 200)
+	nextResp = `{"model":"claude-opus-5-5","usage":{"input_tokens":0,"cache_creation_input_tokens":100000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":100000},"output_tokens":0}}`
+	if resp, b := x.do("POST", "/v1/messages", k, opus); resp.StatusCode != 200 {
+		t.Fatalf("set price without cache_write_1h failed: %d %s", resp.StatusCode, b)
+	}
+	if c := x.calls()[0]; c.Cost.String() != "0.800000000" || c.CostSource != costSet || c.CacheWrite1h != 100000 {
+		t.Errorf("set price without cache_write_1h recorded %+v, want 0.800000000 (not 0.50)", c)
+	}
+	// Listed model on OpenRouter omitting input_cache_write_1h also defaults to 2x input ($4/MTok, not $2.50/MTok).
+	nextResp = `{"model":"claude-sonnet-5-5","usage":{"input_tokens":0,"cache_creation_input_tokens":100000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":100000},"output_tokens":0}}`
+	if resp, b := x.do("POST", "/v1/messages", k, `{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 200 {
+		t.Fatalf("listed price without cache_write_1h failed: %d %s", resp.StatusCode, b)
+	}
+	if c := x.calls()[0]; c.Cost.String() != "0.400000000" || c.CostSource != costOther || c.CacheWrite1h != 100000 {
+		t.Errorf("listed price without cache_write_1h recorded %+v, want 0.400000000 (not 0.25)", c)
+	}
+	// 7. OpenRouter behaves as it did: accepts OpenRouter-side fields and web_fetch when routed there.
+	if resp, b := x.do("POST", "/v1/messages", k, `{"model":"openrouter/claude-opus-5-5","max_tokens":10,"z":{"custom":true},"tools":[{"type":"web_fetch_20260318","name":"web_fetch"}],"messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 200 {
+		t.Errorf("OpenRouter request regressed: got %d %s, want 200", resp.StatusCode, b)
+	}
+	// thread is still refused everywhere (including OpenRouter).
+	if resp, b := x.do("POST", "/v1/messages", k, `{"model":"openrouter/claude-opus-5-5","max_tokens":10,"thread":{"type":"continue","previous_message_id":"msg_1"},"messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 400 {
+		t.Errorf("OpenRouter thread got %d %s, want 400", resp.StatusCode, b)
 	}
 }

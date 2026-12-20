@@ -16,17 +16,28 @@ type usage struct {
 	WebSearches  int64
 	Fast         bool
 	USGeo        bool
+	Speed        string
+	InferenceGeo string
 }
 
 func (u usage) promptTokens() int64 { return u.Input + u.CacheRead + u.CacheWrite }
 func (u usage) total() int64        { return u.Input + u.CacheRead + u.CacheWrite + u.Output }
 
+// iterationUsage is one sampling step reported in Anthropic's usage.iterations (such as compaction or
+// server-side fallback).
+type iterationUsage struct {
+	Model string
+	usage
+}
+
 // reported is what a backend's answer says about the call.
 type reported struct {
 	usage
+	iterations     []iterationUsage
 	cost           usd
 	hasCost        bool
 	hasUsage       bool
+	corruptUsage   bool // a usage object could not be parsed; never settle below the held cost
 	unknownToolFee bool // a server_tool_use field with an unknown fee was non-zero
 	finished       bool // the backend said the answer was complete
 	model          string
@@ -51,6 +62,7 @@ type rawUsage struct {
 	CacheRead     *int64            `json:"cache_read_input_tokens"`
 	CacheWrite    *int64            `json:"cache_creation_input_tokens"`
 	CacheCreation *rawCacheCreation `json:"cache_creation"`
+	Iterations    []rawIteration    `json:"iterations"`
 	ServerToolUse map[string]*int64 `json:"server_tool_use"`
 	Speed         *string           `json:"speed"`
 	InferenceGeo  *string           `json:"inference_geo"`
@@ -62,6 +74,16 @@ type rawUsage struct {
 	PromptTokens     *int64   `json:"prompt_tokens"`
 	CompletionTokens *int64   `json:"completion_tokens"`
 	PromptDetails    *details `json:"prompt_tokens_details"`
+}
+
+type rawIteration struct {
+	Type          string            `json:"type"`
+	Model         string            `json:"model"`
+	InputTokens   *int64            `json:"input_tokens"`
+	OutputTokens  *int64            `json:"output_tokens"`
+	CacheRead     *int64            `json:"cache_read_input_tokens"`
+	CacheWrite    *int64            `json:"cache_creation_input_tokens"`
+	CacheCreation *rawCacheCreation `json:"cache_creation"`
 }
 
 type rawCacheCreation struct {
@@ -102,6 +124,9 @@ func (dst *rawUsage) merge(next rawUsage) {
 		if next.CacheCreation.Ephemeral1h != nil {
 			dst.CacheCreation.Ephemeral1h = next.CacheCreation.Ephemeral1h
 		}
+	}
+	if len(next.Iterations) > 0 {
+		dst.Iterations = next.Iterations
 	}
 	for k, val := range next.ServerToolUse {
 		if val != nil {
@@ -155,6 +180,11 @@ func (r *reader) done() reported {
 		r.got.finished = true
 	}
 	r.buf = nil
+	u, g := r.raw, &r.got
+	if g.corruptUsage {
+		g.hasUsage = false
+		return *g
+	}
 	v := func(ps ...*int64) int64 {
 		for _, p := range ps {
 			if p != nil {
@@ -163,36 +193,83 @@ func (r *reader) done() reported {
 		}
 		return 0
 	}
-	u, g := r.raw, &r.got
+	splitCacheWrite := func(cw int64, cc *rawCacheCreation) (total, w1h int64) {
+		if cc == nil {
+			return cw, cw
+		}
+		w5m := v(cc.Ephemeral5m)
+		e1h := v(cc.Ephemeral1h)
+		total = max(cw, w5m+e1h)
+		// Any cache write tokens not accounted for by the TTL breakdown are priced at the higher 1h rate.
+		return total, e1h + (total - w5m - e1h)
+	}
 	g.Output = v(u.OutputTokens, u.CompletionTokens)
 	if r.format == formatAnthropic {
-		g.Input, g.CacheRead = v(u.InputTokens), v(u.CacheRead)
-		cw := v(u.CacheWrite)
-		if u.CacheCreation != nil {
-			w5m := v(u.CacheCreation.Ephemeral5m)
-			w1h := v(u.CacheCreation.Ephemeral1h)
-			cw = max(cw, w5m+w1h)
-			// Any cache write tokens not accounted for by the TTL breakdown are priced at the higher 1h rate.
-			g.CacheWrite1h = w1h + (cw - w5m - w1h)
-		} else {
-			g.CacheWrite1h = cw
+		if u.Speed != nil {
+			g.Speed = *u.Speed
+			g.Fast = g.Speed == "fast"
 		}
-		g.CacheWrite = cw
+		if u.InferenceGeo != nil {
+			g.InferenceGeo = *u.InferenceGeo
+			switch g.InferenceGeo {
+			case "", "global", "not_available":
+			default:
+				// "us" and any unknown region (other than "not_available") add the 1.1x multiplier.
+				g.USGeo = true
+			}
+		}
 		for k, val := range u.ServerToolUse {
 			n := v(val)
 			switch k {
 			case "web_search_requests":
 				g.WebSearches = n
 			case "web_fetch_requests":
-				// Web fetch has no fee outside tokens.
+				// Web fetch is refused on Anthropic, and has no per-request fee outside tokens.
 			default:
 				if n > 0 {
 					g.unknownToolFee = true
 				}
 			}
 		}
-		g.Fast = u.Speed != nil && *u.Speed == "fast"
-		g.USGeo = u.InferenceGeo != nil && *u.InferenceGeo != "" && *u.InferenceGeo != "global"
+		if len(u.Iterations) > 0 {
+			g.Input, g.CacheRead, g.CacheWrite, g.CacheWrite1h, g.Output = 0, 0, 0, 0, 0
+			for _, it := range u.Iterations {
+				if it.InputTokens == nil || it.OutputTokens == nil {
+					g.corruptUsage = true
+					g.hasUsage = false
+					return *g
+				}
+				cw, w1h := splitCacheWrite(v(it.CacheWrite), it.CacheCreation)
+				iu := iterationUsage{
+					Model: it.Model,
+					usage: usage{
+						Input:        v(it.InputTokens),
+						CacheRead:    v(it.CacheRead),
+						CacheWrite:   cw,
+						CacheWrite1h: w1h,
+						Output:       v(it.OutputTokens),
+						Fast:         g.Fast,
+						USGeo:        g.USGeo,
+						Speed:        g.Speed,
+						InferenceGeo: g.InferenceGeo,
+					},
+				}
+				g.iterations = append(g.iterations, iu)
+				g.Input += iu.Input
+				g.CacheRead += iu.CacheRead
+				g.CacheWrite += iu.CacheWrite
+				g.CacheWrite1h += iu.CacheWrite1h
+				g.Output += iu.Output
+				if it.Type == "fallback_message" && it.Model != "" {
+					g.model = it.Model
+				}
+			}
+			g.hasUsage = true
+		} else {
+			g.Input, g.CacheRead = v(u.InputTokens), v(u.CacheRead)
+			g.CacheWrite, g.CacheWrite1h = splitCacheWrite(v(u.CacheWrite), u.CacheCreation)
+			g.hasUsage = u.InputTokens != nil && u.OutputTokens != nil
+		}
 	} else {
 		d := details{}
 		for _, x := range []*details{u.InputDetails, u.PromptDetails} {
@@ -203,8 +280,8 @@ func (r *reader) done() reported {
 		g.CacheRead, g.CacheWrite = v(d.Cached), v(d.Write)
 		g.CacheWrite1h = g.CacheWrite
 		g.Input = max(v(u.InputTokens, u.PromptTokens)-g.CacheRead-g.CacheWrite, 0)
+		g.hasUsage = (u.InputTokens != nil || u.PromptTokens != nil) && (u.OutputTokens != nil || u.CompletionTokens != nil)
 	}
-	g.hasUsage = (u.InputTokens != nil || u.PromptTokens != nil) && (u.OutputTokens != nil || u.CompletionTokens != nil)
 	if u.Cost != nil {
 		if c, err := parseUSD(u.Cost.String()); err == nil {
 			g.cost, g.hasCost = c, true
@@ -231,6 +308,9 @@ func (r *reader) event(b []byte) {
 		Response *box   `json:"response"`
 	}
 	if json.Unmarshal(b, &e) != nil {
+		if bytes.Contains(b, []byte(`"usage"`)) {
+			r.got.corruptUsage = true
+		}
 		return
 	}
 	for _, x := range []*box{&e.box, e.Message, e.Response} {
@@ -240,11 +320,13 @@ func (r *reader) event(b []byte) {
 		if x.Model != "" {
 			r.got.model = x.Model
 		}
-		if len(x.Usage) > 0 && string(x.Usage) != "null" {
+		if len(x.Usage) > 0 && string(bytes.TrimSpace(x.Usage)) != "null" {
 			var next rawUsage
-			if json.Unmarshal(x.Usage, &next) == nil {
-				r.raw.merge(next)
+			if json.Unmarshal(x.Usage, &next) != nil {
+				r.got.corruptUsage = true
+				continue
 			}
+			r.raw.merge(next)
 			// Chat Completions states the usage once, at the end.
 			r.got.finished = r.got.finished || r.format == formatChat
 		}
