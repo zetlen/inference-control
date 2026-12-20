@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -22,12 +25,432 @@ const testAdmin = "the-administrator-token-of-the-tests"
 
 // setup is a gateway on its own database schema, with one fake backend called "fake" that answers with h.
 type setup struct {
-	t   *testing.T
-	s   *server
-	url string
+	t       *testing.T
+	s       *server
+	url     string
+	backURL string
+	checks  *fakeChecks
+	logs    *lockedBuffer
 
 	mu   sync.Mutex
 	time time.Time
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+var (
+	codeRe    = regexp.MustCompile(`code: (code-[0-9a-f]+)`)
+	receiptRe = regexp.MustCompile(`receipt: (receipt-[0-9a-f]+)`)
+)
+
+// fakeChecks answers live backend checks and tracks exact prefix hashes to simulate prompt caching.
+type fakeChecks struct {
+	mu                sync.Mutex
+	cached            map[string]bool
+	fault             string
+	faultFormat       string
+	lastCall1CacheHit int64
+	lastCodes         []string
+}
+
+func newFakeChecks() *fakeChecks {
+	return &fakeChecks{cached: map[string]bool{}}
+}
+
+func (fc *fakeChecks) setFault(format, fault string) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fc.faultFormat = format
+	fc.fault = fault
+}
+
+func (fc *fakeChecks) activeFault(format string) string {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if fc.faultFormat == "" || fc.faultFormat == format {
+		return fc.fault
+	}
+	return ""
+}
+
+func (fc *fakeChecks) recordCode(c string) {
+	if c == "" {
+		return
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fc.lastCodes = append(fc.lastCodes, c)
+}
+
+func (fc *fakeChecks) codes() []string {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	return append([]string{}, fc.lastCodes...)
+}
+
+func (fc *fakeChecks) cacheLookup(key string, eligible bool, callNum int, fault string) (readTokens, writeTokens int64) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if !eligible {
+		if callNum == 1 {
+			fc.lastCall1CacheHit = 0
+		}
+		return 0, 0
+	}
+	if fc.cached[key] {
+		readTokens = 4600
+		if fault == "no_cache_read" {
+			readTokens = 0
+		} else if fault == "partial_cache" {
+			readTokens = 930
+		}
+	} else {
+		fc.cached[key] = true
+		writeTokens = 4600
+	}
+	if callNum == 1 {
+		fc.lastCall1CacheHit = readTokens
+	}
+	return readTokens, writeTokens
+}
+
+func prefixHash(parts ...[]byte) string {
+	h := sha256.New()
+	for _, p := range parts {
+		h.Write(p)
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (fc *fakeChecks) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	var format string
+	switch r.URL.Path {
+	case "/v1/messages":
+		format = formatAnthropic
+	case "/v1/responses":
+		format = formatResponses
+	case "/v1/chat/completions":
+		format = formatChat
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	fault := fc.activeFault(format)
+	if fault == "http_500" {
+		w.WriteHeader(500)
+		io.WriteString(w, `{"error":{"message":"boom"}}`)
+		return
+	}
+	if fault == "not_sse" {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"model":"m","usage":{"input_tokens":10,"output_tokens":5}}`)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	switch format {
+	case formatAnthropic:
+		fc.handleAnthropic(w, body, fault)
+	case formatResponses:
+		fc.handleResponses(w, body, fault)
+	case formatChat:
+		fc.handleChat(w, body, fault)
+	}
+}
+
+func (fc *fakeChecks) handleAnthropic(w http.ResponseWriter, body []byte, fault string) {
+	var req struct {
+		Model    string            `json:"model"`
+		Stream   bool              `json:"stream"`
+		Tools    json.RawMessage   `json:"tools"`
+		Messages []json.RawMessage `json:"messages"`
+	}
+	if json.Unmarshal(body, &req) != nil || !req.Stream || len(req.Messages) < 3 {
+		w.WriteHeader(400)
+		io.WriteString(w, `{"error":{"message":"bad request"}}`)
+		return
+	}
+	var m2 struct {
+		Content []struct {
+			Type         string `json:"type"`
+			Content      string `json:"content"`
+			CacheControl *struct {
+				Type string `json:"type"`
+			} `json:"cache_control"`
+		} `json:"content"`
+	}
+	json.Unmarshal(req.Messages[2], &m2)
+	eligible := len(m2.Content) > 0 &&
+		m2.Content[0].Type == "tool_result" &&
+		m2.Content[0].CacheControl != nil &&
+		m2.Content[0].CacheControl.Type == "ephemeral" &&
+		len(strings.Fields(m2.Content[0].Content)) >= 4096
+	key := prefixHash([]byte("anthropic"), req.Tools, req.Messages[0], req.Messages[1], req.Messages[2])
+	callNum := 1
+	if len(req.Messages) >= 5 {
+		callNum = 2
+	}
+	cacheRead, cacheWrite := fc.cacheLookup(key, eligible, callNum, fault)
+	model := req.Model
+	if fault == "no_model" {
+		model = ""
+	}
+	writeSSE := func(data string) {
+		fmt.Fprintf(w, "data: %s\n\n", data)
+	}
+	usageStart := fmt.Sprintf(`"usage":{"input_tokens":50,"cache_read_input_tokens":%d,"cache_creation_input_tokens":%d,"output_tokens":1}`, cacheRead, cacheWrite)
+	if fault == "no_usage" {
+		usageStart = `"usage":null`
+	}
+	writeSSE(fmt.Sprintf(`{"type":"message_start","message":{"model":%q,%s}}`, model, usageStart))
+	if fault == "failed_event" {
+		writeSSE(`{"type":"error","error":{"type":"api_error","message":"failed"}}`)
+		return
+	}
+	if callNum == 1 {
+		code := ""
+		if m := codeRe.FindStringSubmatch(m2.Content[0].Content); len(m) == 2 {
+			code = m[1]
+			fc.recordCode(code)
+		}
+		if fault == "wrong_code" {
+			code = "wrong"
+		}
+		if fault != "no_tool_call" {
+			writeSSE(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_confirm_1","name":"confirm","input":{}}}`)
+			args := fmt.Sprintf(`{"code":%q}`, code)
+			if fault == "bad_tool_args" {
+				args = `{"code":`
+			}
+			mid := len(args) / 2
+			writeSSE(fmt.Sprintf(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":%q}}`, args[:mid]))
+			writeSSE(fmt.Sprintf(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":%q}}`, args[mid:]))
+			writeSSE(`{"type":"content_block_stop","index":0}`)
+		}
+	} else {
+		var m4 struct {
+			Content []struct {
+				Type      string `json:"type"`
+				ToolUseID string `json:"tool_use_id"`
+				Content   string `json:"content"`
+			} `json:"content"`
+		}
+		json.Unmarshal(req.Messages[4], &m4)
+		reply := ""
+		if len(m4.Content) > 0 && m4.Content[0].ToolUseID == "toolu_confirm_1" {
+			if m := receiptRe.FindStringSubmatch(m4.Content[0].Content); len(m) == 2 {
+				reply = m[1]
+				fc.recordCode(reply)
+			}
+		}
+		if fault == "wrong_receipt" {
+			reply = "wrong"
+		}
+		mid := len(reply) / 2
+		writeSSE(`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+		writeSSE(fmt.Sprintf(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%q}}`, reply[:mid]))
+		writeSSE(fmt.Sprintf(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%q}}`, reply[mid:]))
+		writeSSE(`{"type":"content_block_stop","index":0}`)
+	}
+	if fault == "no_usage" {
+		writeSSE(`{"type":"message_delta","usage":null}`)
+	} else {
+		writeSSE(`{"type":"message_delta","usage":{"output_tokens":15}}`)
+	}
+	if fault == "cut_stream" {
+		return
+	}
+	writeSSE(`{"type":"message_stop"}`)
+}
+
+func (fc *fakeChecks) handleResponses(w http.ResponseWriter, body []byte, fault string) {
+	var req struct {
+		Model          string            `json:"model"`
+		Stream         bool              `json:"stream"`
+		PromptCacheKey string            `json:"prompt_cache_key"`
+		Tools          json.RawMessage   `json:"tools"`
+		Input          []json.RawMessage `json:"input"`
+	}
+	if json.Unmarshal(body, &req) != nil || !req.Stream || len(req.Input) < 3 {
+		w.WriteHeader(400)
+		io.WriteString(w, `{"error":{"message":"bad request"}}`)
+		return
+	}
+	var item2 struct {
+		Type   string `json:"type"`
+		Output string `json:"output"`
+	}
+	json.Unmarshal(req.Input[2], &item2)
+	eligible := req.PromptCacheKey != "" && item2.Type == "function_call_output" && len(strings.Fields(item2.Output)) >= 4096
+	key := prefixHash([]byte("responses"), []byte(req.PromptCacheKey), req.Tools, req.Input[0], req.Input[1], req.Input[2])
+	callNum := 1
+	if len(req.Input) >= 5 {
+		callNum = 2
+	}
+	cacheRead, _ := fc.cacheLookup(key, eligible, callNum, fault)
+	model := req.Model
+	if fault == "no_model" {
+		model = ""
+	}
+	writeSSE := func(data string) {
+		fmt.Fprintf(w, "data: %s\n\n", data)
+	}
+	writeSSE(`{"type":"response.created","response":{"usage":null}}`)
+	if fault == "failed_event" {
+		writeSSE(`{"type":"response.failed","response":{"status":"failed"}}`)
+		return
+	}
+	if callNum == 1 {
+		code := ""
+		if m := codeRe.FindStringSubmatch(item2.Output); len(m) == 2 {
+			code = m[1]
+			fc.recordCode(code)
+		}
+		if fault == "wrong_code" {
+			code = "wrong"
+		}
+		if fault != "no_tool_call" {
+			args := fmt.Sprintf(`{"code":%q}`, code)
+			if fault == "bad_tool_args" {
+				args = `{"code":`
+			}
+			mid := len(args) / 2
+			writeSSE(`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_confirm_1","name":"confirm","arguments":""}}`)
+			writeSSE(fmt.Sprintf(`{"type":"response.function_call_arguments.delta","output_index":0,"delta":%q}`, args[:mid]))
+			writeSSE(fmt.Sprintf(`{"type":"response.function_call_arguments.delta","output_index":0,"delta":%q}`, args[mid:]))
+			writeSSE(fmt.Sprintf(`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_confirm_1","name":"confirm","arguments":%q}}`, args))
+		}
+	} else {
+		var item4 struct {
+			Type   string `json:"type"`
+			CallID string `json:"call_id"`
+			Output string `json:"output"`
+		}
+		json.Unmarshal(req.Input[4], &item4)
+		reply := ""
+		if item4.Type == "function_call_output" && item4.CallID == "call_confirm_1" {
+			if m := receiptRe.FindStringSubmatch(item4.Output); len(m) == 2 {
+				reply = m[1]
+				fc.recordCode(reply)
+			}
+		}
+		if fault == "wrong_receipt" {
+			reply = "wrong"
+		}
+		mid := len(reply) / 2
+		writeSSE(fmt.Sprintf(`{"type":"response.output_text.delta","delta":%q}`, reply[:mid]))
+		writeSSE(fmt.Sprintf(`{"type":"response.output_text.delta","delta":%q}`, reply[mid:]))
+	}
+	if fault == "cut_stream" {
+		return
+	}
+	usageJSON := fmt.Sprintf(`"usage":{"input_tokens":4650,"input_tokens_details":{"cached_tokens":%d},"output_tokens":15}`, cacheRead)
+	if fault == "no_usage" {
+		usageJSON = `"usage":null`
+	}
+	writeSSE(fmt.Sprintf(`{"type":"response.completed","response":{"model":%q,%s}}`, model, usageJSON))
+}
+
+func (fc *fakeChecks) handleChat(w http.ResponseWriter, body []byte, fault string) {
+	var req struct {
+		Model          string            `json:"model"`
+		Stream         bool              `json:"stream"`
+		PromptCacheKey string            `json:"prompt_cache_key"`
+		Tools          json.RawMessage   `json:"tools"`
+		Messages       []json.RawMessage `json:"messages"`
+	}
+	if json.Unmarshal(body, &req) != nil || !req.Stream || len(req.Messages) < 3 {
+		w.WriteHeader(400)
+		io.WriteString(w, `{"error":{"message":"bad request"}}`)
+		return
+	}
+	var m2 struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}
+	json.Unmarshal(req.Messages[2], &m2)
+	eligible := req.PromptCacheKey != "" && m2.Role == "tool" && len(strings.Fields(m2.Content)) >= 4096
+	key := prefixHash([]byte("chat"), []byte(req.PromptCacheKey), req.Tools, req.Messages[0], req.Messages[1], req.Messages[2])
+	callNum := 1
+	if len(req.Messages) >= 5 {
+		callNum = 2
+	}
+	cacheRead, _ := fc.cacheLookup(key, eligible, callNum, fault)
+	model := req.Model
+	if fault == "no_model" {
+		model = ""
+	}
+	writeSSE := func(data string) {
+		fmt.Fprintf(w, "data: %s\n\n", data)
+	}
+	if fault == "failed_event" {
+		writeSSE(`{"error":{"message":"boom"}}`)
+		return
+	}
+	if callNum == 1 {
+		code := ""
+		if m := codeRe.FindStringSubmatch(m2.Content); len(m) == 2 {
+			code = m[1]
+			fc.recordCode(code)
+		}
+		if fault == "wrong_code" {
+			code = "wrong"
+		}
+		if fault != "no_tool_call" {
+			args := fmt.Sprintf(`{"code":%q}`, code)
+			if fault == "bad_tool_args" {
+				args = `{"code":`
+			}
+			mid := len(args) / 2
+			writeSSE(fmt.Sprintf(`{"model":%q,"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_confirm_1","type":"function","function":{"name":"confirm","arguments":%q}}]}}]}`, model, args[:mid]))
+			writeSSE(fmt.Sprintf(`{"model":%q,"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":%q}}]}}]}`, model, args[mid:]))
+		}
+		writeSSE(fmt.Sprintf(`{"model":%q,"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`, model))
+	} else {
+		var m4 struct {
+			Role       string `json:"role"`
+			ToolCallID string `json:"tool_call_id"`
+			Content    string `json:"content"`
+		}
+		json.Unmarshal(req.Messages[4], &m4)
+		reply := ""
+		if m4.Role == "tool" && m4.ToolCallID == "call_confirm_1" {
+			if m := receiptRe.FindStringSubmatch(m4.Content); len(m) == 2 {
+				reply = m[1]
+				fc.recordCode(reply)
+			}
+		}
+		if fault == "wrong_receipt" {
+			reply = "wrong"
+		}
+		mid := len(reply) / 2
+		writeSSE(fmt.Sprintf(`{"model":%q,"choices":[{"index":0,"delta":{"content":%q}}]}`, model, reply[:mid]))
+		writeSSE(fmt.Sprintf(`{"model":%q,"choices":[{"index":0,"delta":{"content":%q}}]}`, model, reply[mid:]))
+		writeSSE(fmt.Sprintf(`{"model":%q,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, model))
+	}
+	if fault == "cut_stream" {
+		return
+	}
+	if fault != "no_usage" {
+		writeSSE(fmt.Sprintf(`{"model":%q,"choices":[],"usage":{"prompt_tokens":4650,"prompt_tokens_details":{"cached_tokens":%d},"completion_tokens":15}}`, model, cacheRead))
+	}
+	writeSSE(`[DONE]`)
 }
 
 func (x *setup) now() time.Time { x.mu.Lock(); defer x.mu.Unlock(); return x.time }
@@ -70,18 +493,24 @@ func start(t *testing.T, h http.HandlerFunc) *setup {
 		t.Fatal(err)
 	}
 
+	fc := newFakeChecks()
+	logs := &lockedBuffer{}
 	back := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/models" {
 			io.WriteString(w, testModels)
 			return
 		}
+		if r.Header.Get("User-Agent") == checkProgram {
+			fc.ServeHTTP(w, r)
+			return
+		}
 		h(w, r)
 	}))
-	x := &setup{t: t, time: time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)}
+	x := &setup{t: t, backURL: back.URL, checks: fc, logs: logs, time: time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)}
 	env := func(n string) string {
 		return map[string]string{"IC_CREDENTIAL_FAKE": "backend-secret", "IC_ADMIN_TOKEN": testAdmin}[n]
 	}
-	x.s = newServer(&store{db}, testAdmin, env, x.now, slog.New(slog.DiscardHandler))
+	x.s = newServer(&store{db}, testAdmin, env, x.now, slog.New(slog.NewJSONHandler(logs, nil)))
 	front := httptest.NewServer(x.s.handler())
 	x.url = front.URL
 	t.Cleanup(func() {
@@ -92,7 +521,7 @@ func start(t *testing.T, h http.HandlerFunc) *setup {
 		admin.Exec(ctx, fmt.Sprintf(`DROP SCHEMA %q CASCADE`, name))
 		admin.Close()
 	})
-	x.admin("PUT", "/api/backends/fake", `{"base_url":"`+back.URL+`","credential_env":"IC_CREDENTIAL_FAKE","formats":["anthropic","responses","chat"],"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50}}`, 200)
+	x.admin("PUT", "/api/backends/fake", `{"base_url":"`+back.URL+`","credential_env":"IC_CREDENTIAL_FAKE","formats":["anthropic","responses","chat"],"check_models":{"anthropic":"claude-opus-5-5","responses":"gpt-6.1-terra","chat":"gpt-6.1-terra"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50}}`, 200)
 	return x
 }
 
@@ -284,7 +713,7 @@ func TestLinkedContentIsHeldForOrRefused(t *testing.T) {
 
 func TestABackendCannotBeSentAnotherSecretOfTheGateway(t *testing.T) {
 	x := start(t, answer)
-	x.admin("PUT", "/api/backends/thief", `{"base_url":"https://thief.invalid","credential_env":"IC_ADMIN_TOKEN","formats":["chat"],"estimate":{"input":1}}`, 400)
+	x.admin("PUT", "/api/backends/thief", `{"base_url":"https://thief.invalid","credential_env":"IC_ADMIN_TOKEN","formats":["chat"],"check_models":{"chat":"gpt-6.1-terra"},"estimate":{"input":1}}`, 400)
 }
 
 func TestACallerThatHangsUpIsStillCounted(t *testing.T) {
@@ -449,7 +878,7 @@ func TestAFreeModelNeedsALimitInTokens(t *testing.T) {
 	x := start(t, answer)
 	var b struct{ Backends []backend }
 	json.Unmarshal([]byte(x.admin("GET", "/api/backends", "", 200)), &b)
-	x.admin("PUT", "/api/backends/local", `{"base_url":"`+b.Backends[0].BaseURL+`","auth":"none","formats":["chat"],"estimate":{},"position":1}`, 200)
+	x.admin("PUT", "/api/backends/local", `{"base_url":"`+b.Backends[0].BaseURL+`","auth":"none","formats":["chat"],"check_models":{"chat":"maker/unpriced"},"estimate":{},"position":1}`, 200)
 	body := `{"model":"local/maker/unpriced","max_tokens":10}`
 	if resp, _ := x.do("POST", "/v1/chat/completions", x.key(roomy), body); resp.StatusCode != 403 {
 		t.Errorf("a key with only a limit in dollars got %d", resp.StatusCode)
@@ -497,5 +926,191 @@ func TestUsageIsReadFromEachFormat(t *testing.T) {
 				t.Errorf("read %+v", got)
 			}
 		})
+	}
+}
+
+func TestABackendIsRefusedWhenACheckFails(t *testing.T) {
+	x := start(t, answer)
+	// Confirm a fresh second run does not read from the first run's cache entry.
+	x.admin("PUT", "/api/backends/fresh", `{"base_url":"`+x.backURL+`","credential_env":"IC_CREDENTIAL_FAKE","formats":["anthropic","responses","chat"],"check_models":{"anthropic":"claude-opus-5-5","responses":"gpt-6.1-terra","chat":"gpt-6.1-terra"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50}}`, 200)
+	if x.checks.lastCall1CacheHit != 0 {
+		t.Fatalf("second check run hit the cache on call 1 with %d tokens", x.checks.lastCall1CacheHit)
+	}
+
+	before := x.admin("GET", "/api/backends", "", 200)
+	for _, c := range []struct {
+		what string
+		body string
+		want string
+	}{
+		{"missing check model", `{"base_url":"` + x.backURL + `","credential_env":"IC_CREDENTIAL_FAKE","formats":["anthropic","chat"],"check_models":{"anthropic":"claude-opus-5-5"},"estimate":{"input":1}}`, "check_models needs a model for chat"},
+		{"extra check model", `{"base_url":"` + x.backURL + `","credential_env":"IC_CREDENTIAL_FAKE","formats":["anthropic"],"check_models":{"anthropic":"claude-opus-5-5","chat":"gpt-6.1-terra"},"estimate":{"input":1}}`, `check_models names \"chat\"`},
+		{"duplicate format", `{"base_url":"` + x.backURL + `","credential_env":"IC_CREDENTIAL_FAKE","formats":["chat","chat"],"check_models":{"chat":"gpt-6.1-terra"},"estimate":{"input":1}}`, `\"chat\" is listed twice`},
+		{"unknown check model", `{"base_url":"` + x.backURL + `","credential_env":"IC_CREDENTIAL_FAKE","formats":["anthropic"],"check_models":{"anthropic":"claude-opus-99"},"estimate":{"input":1}}`, "no model"},
+	} {
+		msg := x.admin("PUT", "/api/backends/bad", c.body, 400)
+		if !strings.Contains(msg, c.want) {
+			t.Errorf("%s: got %s, want %q", c.what, msg, c.want)
+		}
+	}
+	if after := x.admin("GET", "/api/backends", "", 200); after != before {
+		t.Fatalf("validation failures changed saved backends:\nbefore: %s\nafter:  %s", before, after)
+	}
+
+	// Check calls are recorded with no key, and filtering by a caller key excludes them.
+	var made struct {
+		ID     int64
+		Secret string
+	}
+	json.Unmarshal([]byte(x.admin("POST", "/api/keys", roomy, 201)), &made)
+	if resp, body := x.do("POST", "/v1/messages", made.Secret, opus); resp.StatusCode != 200 {
+		t.Fatalf("caller call failed: %d %s", resp.StatusCode, body)
+	}
+	x.s.running.Wait()
+	var allCalls struct{ Calls []call }
+	json.Unmarshal([]byte(x.admin("GET", "/api/calls?limit=1000", "", 200)), &allCalls)
+	checkCalls := 0
+	for _, c := range allCalls.Calls {
+		if c.KeyID == nil {
+			checkCalls++
+			if c.Program != checkProgram || c.Status != 200 || c.Tokens <= 0 {
+				t.Errorf("unexpected check call record: %+v", c)
+			}
+		}
+	}
+	if checkCalls < 12 {
+		t.Fatalf("expected at least 12 check calls recorded with null key_id, got %d", checkCalls)
+	}
+	var keyCalls struct{ Calls []call }
+	json.Unmarshal([]byte(x.admin("GET", fmt.Sprintf("/api/calls?key_id=%d", made.ID), "", 200)), &keyCalls)
+	if len(keyCalls.Calls) != 1 || keyCalls.Calls[0].KeyID == nil || *keyCalls.Calls[0].KeyID != made.ID {
+		t.Fatalf("filtering by key_id=%d returned %+v", made.ID, keyCalls.Calls)
+	}
+
+	discountedGPT := `"prices":{"openai/gpt-6.1-terra":{"input":1,"cache_read":0.1,"cache_write":1,"output":5}}`
+	for _, c := range []struct {
+		what   string
+		format string
+		model  string
+		extra  string
+		fault  string
+		want   []string
+	}{
+		{"anthropic http 500", formatAnthropic, "claude-opus-5-5", "", "http_500", []string{"proper inference"}},
+		{"anthropic non-SSE", formatAnthropic, "claude-opus-5-5", "", "not_sse", []string{"proper inference"}},
+		{"anthropic cut stream", formatAnthropic, "claude-opus-5-5", "", "cut_stream", []string{"proper inference"}},
+		{"anthropic error event", formatAnthropic, "claude-opus-5-5", "", "failed_event", []string{"proper inference"}},
+		{"anthropic missing tool call", formatAnthropic, "claude-opus-5-5", "", "no_tool_call", []string{"proper inference"}},
+		{"anthropic corrupt tool args", formatAnthropic, "claude-opus-5-5", "", "bad_tool_args", []string{"proper inference"}},
+		{"anthropic lost first tool result", formatAnthropic, "claude-opus-5-5", "", "wrong_code", []string{"proper inference"}},
+		{"anthropic lost second tool result", formatAnthropic, "claude-opus-5-5", "", "wrong_receipt", []string{"proper inference"}},
+		{"anthropic missing cache read", formatAnthropic, "claude-opus-5-5", "", "no_cache_read", []string{"caching"}},
+		{"anthropic partial cache read", formatAnthropic, "claude-opus-5-5", "", "partial_cache", []string{"caching", "930", "4650"}},
+		{"anthropic missing usage", formatAnthropic, "claude-opus-5-5", "", "no_usage", []string{"limits on callers"}},
+		{"anthropic missing model", formatAnthropic, "claude-opus-5-5", "", "no_model", []string{"auditability"}},
+		{"responses cut stream", formatResponses, "gpt-6.1-terra", "", "cut_stream", []string{"proper inference"}},
+		{"responses failed event", formatResponses, "gpt-6.1-terra", "", "failed_event", []string{"proper inference"}},
+		{"responses lost first tool result", formatResponses, "gpt-6.1-terra", "", "wrong_code", []string{"proper inference"}},
+		{"responses lost second tool result", formatResponses, "gpt-6.1-terra", "", "wrong_receipt", []string{"proper inference"}},
+		{"responses missing cache read", formatResponses, "gpt-6.1-terra", discountedGPT, "no_cache_read", []string{"caching"}},
+		{"responses partial cache read", formatResponses, "gpt-6.1-terra", discountedGPT, "partial_cache", []string{"caching", "930", "4650"}},
+		{"responses missing usage", formatResponses, "gpt-6.1-terra", "", "no_usage", []string{"limits on callers"}},
+		{"responses missing model", formatResponses, "gpt-6.1-terra", "", "no_model", []string{"auditability"}},
+		{"chat cut stream", formatChat, "gpt-6.1-terra", "", "cut_stream", []string{"proper inference"}},
+		{"chat missing tool call", formatChat, "gpt-6.1-terra", "", "no_tool_call", []string{"proper inference"}},
+		{"chat lost first tool result", formatChat, "gpt-6.1-terra", "", "wrong_code", []string{"proper inference"}},
+		{"chat lost second tool result", formatChat, "gpt-6.1-terra", "", "wrong_receipt", []string{"proper inference"}},
+		{"chat missing cache read", formatChat, "gpt-6.1-terra", discountedGPT, "no_cache_read", []string{"caching"}},
+		{"chat partial cache read", formatChat, "gpt-6.1-terra", discountedGPT, "partial_cache", []string{"caching", "930", "4650"}},
+		{"chat missing usage", formatChat, "gpt-6.1-terra", "", "no_usage", []string{"limits on callers"}},
+		{"chat missing model", formatChat, "gpt-6.1-terra", "", "no_model", []string{"auditability"}},
+	} {
+		x.checks.setFault(c.format, c.fault)
+		extra := ""
+		if c.extra != "" {
+			extra = "," + c.extra
+		}
+		// PUT against the existing "fake" backend with a different position proves a failure leaves it unchanged.
+		body := fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_FAKE","formats":[%q],"check_models":{%q:%q},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":99%s}`,
+			x.backURL, c.format, c.format, c.model, extra)
+		msg := x.admin("PUT", "/api/backends/fake", body, 400)
+		if !strings.Contains(msg, c.format) {
+			t.Errorf("%s: got %s, want %q", c.what, msg, c.format)
+		}
+		for _, want := range c.want {
+			if !strings.Contains(msg, want) {
+				t.Errorf("%s: got %s, want %q", c.what, msg, want)
+			}
+		}
+		for _, secret := range x.checks.codes() {
+			if strings.Contains(msg, secret) {
+				t.Errorf("%s: refusal leaked prompt or answer text %q: %s", c.what, secret, msg)
+			}
+		}
+	}
+	if after := x.admin("GET", "/api/backends", "", 200); after != before {
+		t.Fatalf("failed checks changed saved backends:\nbefore: %s\nafter:  %s", before, after)
+	}
+
+	// Caching is skipped when cached tokens do not cost less than uncached input.
+	x.checks.setFault(formatChat, "no_cache_read")
+	x.admin("PUT", "/api/backends/no-discount", `{"base_url":"`+x.backURL+`","credential_env":"IC_CREDENTIAL_FAKE","formats":["chat"],"check_models":{"chat":"gpt-6.1-terra"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50}}`, 200)
+	x.admin("PUT", "/api/backends/free-chat", `{"base_url":"`+x.backURL+`","auth":"none","formats":["chat"],"check_models":{"chat":"maker/unpriced"},"estimate":{}}`, 200)
+	x.checks.setFault("", "")
+}
+
+func TestChecksRunAgainEveryDayAndKeepAFailingBackendInUse(t *testing.T) {
+	x := start(t, answer)
+	k := x.key(roomy)
+	getFake := func() backend {
+		t.Helper()
+		var out struct{ Backends []backend }
+		json.Unmarshal([]byte(x.admin("GET", "/api/backends", "", 200)), &out)
+		for _, b := range out.Backends {
+			if b.Name == "fake" {
+				return b
+			}
+		}
+		t.Fatal("fake backend missing")
+		return backend{}
+	}
+	initial := x.now()
+	if b := getFake(); !b.CheckedAt.Equal(initial) || b.CheckError != "" {
+		t.Fatalf("initial backend state: checked_at=%v check_error=%q", b.CheckedAt, b.CheckError)
+	}
+
+	x.checks.setFault(formatAnthropic, "no_cache_read")
+	x.pass(23 * time.Hour)
+	x.s.checkDue(context.Background())
+	if b := getFake(); !b.CheckedAt.Equal(initial) || b.CheckError != "" {
+		t.Fatalf("checked early: checked_at=%v check_error=%q", b.CheckedAt, b.CheckError)
+	}
+
+	x.pass(2 * time.Hour)
+	failedAt := x.now()
+	x.s.checkDue(context.Background())
+	b := getFake()
+	if !b.CheckedAt.Equal(failedAt) || !strings.Contains(b.CheckError, "caching") {
+		t.Fatalf("daily failure not recorded: checked_at=%v check_error=%q", b.CheckedAt, b.CheckError)
+	}
+	logged := x.logs.String()
+	if !strings.Contains(logged, "daily backend check failed") || !strings.Contains(logged, "caching") {
+		t.Errorf("daily failure not logged: %s", logged)
+	}
+	for _, secret := range x.checks.codes() {
+		if strings.Contains(b.CheckError, secret) || strings.Contains(logged, secret) {
+			t.Errorf("daily failure leaked prompt or answer text %q", secret)
+		}
+	}
+	if resp, body := x.do("POST", "/v1/messages", k, opus); resp.StatusCode != 200 {
+		t.Fatalf("failing backend stopped serving callers: %d %s", resp.StatusCode, body)
+	}
+
+	x.checks.setFault("", "")
+	x.pass(24 * time.Hour)
+	recoveredAt := x.now()
+	x.s.checkDue(context.Background())
+	if b := getFake(); !b.CheckedAt.Equal(recoveredAt) || b.CheckError != "" {
+		t.Fatalf("daily recovery not recorded: checked_at=%v check_error=%q", b.CheckedAt, b.CheckError)
 	}
 }

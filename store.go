@@ -114,30 +114,40 @@ func (s *store) setLimits(ctx context.Context, id int64, l []limit) (bool, error
 
 // backend is a service that answers calls.
 type backend struct {
-	Name          string           `json:"name"`
-	BaseURL       string           `json:"base_url"`
-	CredentialEnv string           `json:"credential_env"` // the environment variable that holds the credential
-	Auth          string           `json:"auth"`           // bearer, x-api-key or none
-	Formats       []string         `json:"formats"`
-	Estimate      *price           `json:"estimate"` // for a model with no price of its own
-	Prices        map[string]price `json:"prices"`   // by the backend's name for the model
-	Position      int              `json:"position"` // the lowest is asked first
+	Name          string            `json:"name"`
+	BaseURL       string            `json:"base_url"`
+	CredentialEnv string            `json:"credential_env"` // the environment variable that holds the credential
+	Auth          string            `json:"auth"`           // bearer, x-api-key or none
+	Formats       []string          `json:"formats"`
+	CheckModels   map[string]string `json:"check_models"` // format -> model to run the live checks with
+	Estimate      *price            `json:"estimate"`     // for a model with no price of its own
+	Prices        map[string]price  `json:"prices"`       // by the backend's name for the model
+	Position      int               `json:"position"`     // the lowest is asked first
+	CheckedAt     time.Time         `json:"checked_at"`
+	CheckError    string            `json:"check_error,omitempty"`
 }
 
 func (s *store) putBackend(ctx context.Context, b backend) error {
-	_, err := s.db.Exec(ctx, `INSERT INTO backends (name, base_url, credential_env, auth, formats, estimate, prices, position)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		ON CONFLICT (name) DO UPDATE SET base_url = $2, credential_env = $3, auth = $4, formats = $5, estimate = $6, prices = $7, position = $8`,
-		b.Name, b.BaseURL, b.CredentialEnv, b.Auth, b.Formats, b.Estimate, b.Prices, b.Position)
+	_, err := s.db.Exec(ctx, `INSERT INTO backends (name, base_url, credential_env, auth, formats, check_models, estimate, prices, position, checked_at, check_error)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		ON CONFLICT (name) DO UPDATE SET base_url = $2, credential_env = $3, auth = $4, formats = $5, check_models = $6, estimate = $7, prices = $8, position = $9, checked_at = $10, check_error = $11`,
+		b.Name, b.BaseURL, b.CredentialEnv, b.Auth, b.Formats, b.CheckModels, b.Estimate, b.Prices, b.Position, b.CheckedAt, b.CheckError)
 	return err
 }
 
 func (s *store) backends(ctx context.Context) ([]backend, error) {
-	rows, _ := s.db.Query(ctx, "SELECT name, base_url, credential_env, auth, formats, estimate, prices, position FROM backends ORDER BY position, name")
+	rows, _ := s.db.Query(ctx, "SELECT name, base_url, credential_env, auth, formats, check_models, estimate, prices, position, checked_at, check_error FROM backends ORDER BY position, name")
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (b backend, err error) {
-		err = row.Scan(&b.Name, &b.BaseURL, &b.CredentialEnv, &b.Auth, &b.Formats, &b.Estimate, &b.Prices, &b.Position)
+		err = row.Scan(&b.Name, &b.BaseURL, &b.CredentialEnv, &b.Auth, &b.Formats, &b.CheckModels, &b.Estimate, &b.Prices, &b.Position, &b.CheckedAt, &b.CheckError)
 		return
 	})
+}
+
+// recordCheck stores the outcome of a daily check unless the backend was replaced in the meantime.
+func (s *store) recordCheck(ctx context.Context, name string, prevCheckedAt, checkedAt time.Time, checkErr string) error {
+	_, err := s.db.Exec(ctx, `UPDATE backends SET checked_at = $2, check_error = $3 WHERE name = $1 AND checked_at = $4`,
+		name, checkedAt, checkErr, prevCheckedAt)
+	return err
 }
 
 func (s *store) deleteBackend(ctx context.Context, name string) (bool, error) {
@@ -148,7 +158,7 @@ func (s *store) deleteBackend(ctx context.Context, name string) (bool, error) {
 // call is the record of one call. It holds no text of the request or the answer.
 type call struct {
 	ID            int64      `json:"id"`
-	KeyID         int64      `json:"key_id"`
+	KeyID         *int64     `json:"key_id"`
 	StartedAt     time.Time  `json:"started_at"`
 	EndedAt       *time.Time `json:"ended_at"`
 	Format        string     `json:"format"`
@@ -194,7 +204,7 @@ func (s *store) hold(ctx context.Context, c call, now time.Time) (int64, error) 
 		return 0, err
 	}
 	defer tx.Rollback(ctx)
-	rows, _ := tx.Query(ctx, "SELECT "+keyColumns+" FROM keys WHERE id = $1 FOR UPDATE", c.KeyID)
+	rows, _ := tx.Query(ctx, "SELECT "+keyColumns+" FROM keys WHERE id = $1 FOR UPDATE", *c.KeyID)
 	k, err := pgx.CollectExactlyOneRow(rows, scanKey)
 	if err != nil {
 		return 0, err
@@ -223,10 +233,19 @@ func (s *store) hold(ctx context.Context, c call, now time.Time) (int64, error) 
 	var id int64
 	if err := tx.QueryRow(ctx, `INSERT INTO calls (key_id, started_at, format, model_asked, model_sent, backend, program, tokens, cost_nano, cost_source)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
-		c.KeyID, now, c.Format, c.ModelAsked, c.ModelSent, c.Backend, c.Program, c.Tokens, int64(c.Cost), costHeld).Scan(&id); err != nil {
+		*c.KeyID, now, c.Format, c.ModelAsked, c.ModelSent, c.Backend, c.Program, c.Tokens, int64(c.Cost), costHeld).Scan(&id); err != nil {
 		return 0, err
 	}
 	return id, tx.Commit(ctx)
+}
+
+// startCall begins the record of a call that has no caller key, such as a backend check.
+func (s *store) startCall(ctx context.Context, c call, now time.Time) (int64, error) {
+	var id int64
+	err := s.db.QueryRow(ctx, `INSERT INTO calls (started_at, format, model_asked, model_sent, backend, program, tokens, cost_nano, cost_source)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+		now, c.Format, c.ModelAsked, c.ModelSent, c.Backend, c.Program, c.Tokens, int64(c.Cost), costHeld).Scan(&id)
+	return id, err
 }
 
 func (k key) usable(now time.Time) error {

@@ -5,9 +5,12 @@ CREATE TABLE IF NOT EXISTS backends (
     credential_env text NOT NULL,
     auth           text NOT NULL,
     formats        text[] NOT NULL,
+    check_models   jsonb NOT NULL,
     estimate       jsonb NOT NULL,
     prices         jsonb NOT NULL,
-    position       int NOT NULL
+    position       int NOT NULL,
+    checked_at     timestamptz NOT NULL,
+    check_error    text NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS keys (
@@ -27,7 +30,7 @@ CREATE TABLE IF NOT EXISTS keys (
 -- what it was expected to use.
 CREATE TABLE IF NOT EXISTS calls (
     id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    key_id       bigint NOT NULL REFERENCES keys,
+    key_id       bigint REFERENCES keys,
     started_at   timestamptz NOT NULL,
     ended_at     timestamptz,
     format       text NOT NULL,

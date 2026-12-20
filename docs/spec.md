@@ -83,12 +83,13 @@ It changes nothing else in the body.
 ## Checks on a backend
 
 The gateway runs these against the live backend, once for each format, before the backend can be used.
-They cost a few cents on a paid backend.
+The administrator names the model to check each format with, because the checks cost a few cents on a
+paid backend.
 
 | Protects | Check | Refused when |
 |---|---|---|
 | Proper inference | A streamed conversation with a tool call and its result | The stream breaks, or the tool call or its result is lost |
-| Caching | The same conversation, one turn longer | The backend prices cached input, and the second call does not read the first from the cache |
+| Caching | The same conversation, one turn longer | A cached token costs less than another input token, and the second call does not read most of the first from the cache |
 | Limits on callers | The reported usage | The backend reports no token usage, because then no limit can hold |
 | Auditability | The record of both calls | A field below is missing |
 
@@ -134,6 +135,7 @@ and the program that sent it.
 
 Key, time, format, model asked for, model that answered, backend, status, uncached, cached and output
 tokens, cost, the source of the cost, and the program that made the call. It holds no prompt or answer text.
+A check call has no key.
 
 ## Reporting
 
