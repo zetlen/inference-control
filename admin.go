@@ -22,19 +22,23 @@ func bad(format string, a ...any) error {
 
 var missing = refusal{404, "not_found_error", "There is no such thing here."}
 
+func (s *server) isAdmin(r *http.Request) bool {
+	got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return ok && subtle.ConstantTimeCompare(hashOf(got), hashOf(s.adminToken)) == 1
+}
+
 // adminRoutes are the calls that control the gateway. Each needs the administrator's token.
 func (s *server) adminRoutes(mux *http.ServeMux) {
 	route := func(pattern string, h func(r *http.Request) (int, any, error)) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if subtle.ConstantTimeCompare(hashOf(got), hashOf(s.adminToken)) != 1 {
-				s.refuse(w, refusal{401, "authentication_error", "Send the administrator's token as \"Authorization: Bearer TOKEN\"."})
+			if !s.isAdmin(r) {
+				s.writeRefusal(w, refusal{401, "authentication_error", "Send the administrator's token as \"Authorization: Bearer TOKEN\"."})
 				return
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 			status, v, err := h(r)
 			if err != nil {
-				s.refuse(w, err)
+				s.writeRefusal(w, err)
 				return
 			}
 			writeJSON(w, status, v)

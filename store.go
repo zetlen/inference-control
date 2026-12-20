@@ -311,4 +311,41 @@ func (s *store) calls(ctx context.Context, keyID, before int64, n int) ([]call, 
 	})
 }
 
+type callMetricRow struct {
+	Backend      string
+	Format       string
+	Key          string
+	Status       int
+	CostSource   string
+	Calls        int64
+	Input        int64
+	CacheRead    int64
+	CacheWrite   int64
+	CacheWrite1h int64
+	Output       int64
+	CostNano     int64
+}
+
+func (s *store) callMetrics(ctx context.Context) ([]callMetricRow, error) {
+	rows, err := s.db.Query(ctx, `SELECT c.backend, c.format, coalesce(k.name, ''), c.status, c.cost_source,
+		count(*)::bigint,
+		coalesce(sum(c.input_tokens), 0)::bigint,
+		coalesce(sum(c.cache_read_tokens), 0)::bigint,
+		coalesce(sum(c.cache_write_tokens), 0)::bigint,
+		coalesce(sum(c.cache_write_1h_tokens), 0)::bigint,
+		coalesce(sum(c.output_tokens), 0)::bigint,
+		coalesce(sum(c.cost_nano), 0)::bigint
+		FROM calls c LEFT JOIN keys k ON k.id = c.key_id
+		WHERE c.ended_at IS NOT NULL
+		GROUP BY c.backend, c.format, coalesce(k.name, ''), c.status, c.cost_source`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (r callMetricRow, err error) {
+		err = row.Scan(&r.Backend, &r.Format, &r.Key, &r.Status, &r.CostSource,
+			&r.Calls, &r.Input, &r.CacheRead, &r.CacheWrite, &r.CacheWrite1h, &r.Output, &r.CostNano)
+		return
+	})
+}
+
 func notFound(err error) bool { return errors.Is(err, pgx.ErrNoRows) }
