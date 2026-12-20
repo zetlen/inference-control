@@ -40,6 +40,7 @@ func newFakeGoogle(t *testing.T, onCall func(w http.ResponseWriter, r *http.Requ
 			`{"models":[` +
 				`{"name":"models/gemini-3.1-pro-preview","outputTokenLimit":65536,"supportedGenerationMethods":["generateContent","countTokens"]},` +
 				`{"name":"models/gemini-3.1-flash-lite","outputTokenLimit":65536,"supportedGenerationMethods":["generateContent","countTokens"]},` +
+				`{"name":"models/gemini-helium","outputTokenLimit":65536,"supportedGenerationMethods":["generateContent","countTokens"]},` +
 				`{"name":"models/embedding-001","outputTokenLimit":0,"supportedGenerationMethods":["embedContent"]}` +
 				`],"nextPageToken":"page2"}`,
 			`{"models":[` +
@@ -298,6 +299,7 @@ const openRouterGeminiModels = `{"data":[
 	{"id":"openai/gpt-6-luna","pricing":{"prompt":"0.000001","completion":"0.000005"}},
 	{"id":"google/gemini-3.1-pro-preview","pricing":{"prompt":"0.000002","completion":"0.000012","image":"0.000002","audio":"0.000002","input_audio_cache":"0.0000002","input_cache_read":"0.0000002","internal_reasoning":"0.000012","web_search":"0.014","overrides":[{"min_prompt_tokens":200000,"prompt":"0.000004","completion":"0.000018","input_cache_read":"0.0000004"}]}},
 	{"id":"google/gemini-3.1-flash-lite","pricing":{"prompt":"0.00000025","audio":"0.0000005","input_audio_cache":"0.00000005","image":"0.00000025","completion":"0.0000015","audio_output":"0.000009","input_cache_read":"0.000000025","internal_reasoning":"0.0000015","web_search":"0.014"}},
+	{"id":"google/gemini-helium","pricing":{"prompt":"0.000002","completion":"0.000012","image":"0.000002","audio":"0.000002","input_audio_cache":"0.0000002","input_cache_read":"0.0000002","internal_reasoning":"0.000012","web_search":"0.014","overrides":[{"min_prompt_tokens":200000,"prompt":"0.000004","completion":"0.000018","input_cache_read":"0.0000004"}]}},
 	{"id":"google/gemini-3-pro-image","pricing":{"prompt":"0.000002","completion":"0.000012","image":"0.000002","image_output":"0.00012","audio":"0.000002","input_audio_cache":"0.0000002","web_search":"0.014","internal_reasoning":"0.000012","input_cache_read":"0.0000002","input_cache_write":"0.000000375"}},
 	{"id":"google/gemini-2.5-flash","pricing":{"prompt":"0.0000003","image":"0.000001","audio":"0.000001","input_audio_cache":"0.0000001","completion":"0.0000025","input_cache_read":"0.00000003"}},
 	{"id":"google/gemini-brand-new-7","pricing":{"prompt":"-1","completion":"-1"}},
@@ -376,7 +378,7 @@ func TestGeminiModelsChecksAuthAndBodyPassthrough(t *testing.T) {
 	putGoogle := func(want int) string {
 		t.Helper()
 		return x.admin("PUT", "/api/backends/google", fmt.Sprintf(
-			`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-3.1-pro-preview"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":0}`,
+			`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":0}`,
 			fg.server.URL), want)
 	}
 
@@ -457,7 +459,7 @@ func TestGeminiModelsChecksAuthAndBodyPassthrough(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("GET /v1beta/models: %d %s", resp.StatusCode, listBody)
 	}
-	for _, want := range []string{`"models/gemini-3.1-pro-preview"`, `"models/gemini-3.1-flash-lite"`, `"models/gemini-2.5-flash"`} {
+	for _, want := range []string{`"models/gemini-helium"`, `"models/gemini-3.1-pro-preview"`, `"models/gemini-3.1-flash-lite"`, `"models/gemini-2.5-flash"`} {
 		if !strings.Contains(listBody, want) {
 			t.Errorf("GET /v1beta/models missing %s: %s", want, listBody)
 		}
@@ -550,7 +552,7 @@ func TestGeminiEndpointsPathSafetyAndCountTokens(t *testing.T) {
 	})
 	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
 	x.admin("PUT", "/api/backends/google", fmt.Sprintf(
-		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-3.1-pro-preview"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":0}`,
+		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":0}`,
 		fg.server.URL), 200)
 
 	k := x.key(roomy)
@@ -661,7 +663,7 @@ func TestGeminiUsageStreamingPricingHoldsAndRefusals(t *testing.T) {
 	})
 	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
 	x.admin("PUT", "/api/backends/google", fmt.Sprintf(
-		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-3.1-pro-preview"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":0}`,
+		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":0}`,
 		fg.server.URL), 200)
 
 	k := x.key(roomy)
@@ -868,7 +870,7 @@ func TestGeminiZeroPriceRequiresTokenLimit(t *testing.T) {
 	fg := newFakeGoogle(t, nil)
 	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
 	x.admin("PUT", "/api/backends/google", fmt.Sprintf(
-		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-3.1-pro-preview"},"estimate":{"input":0,"cache_read":0,"cache_write":0,"output":0},"position":0}`,
+		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":0,"cache_read":0,"cache_write":0,"output":0},"position":0}`,
 		fg.server.URL), 200)
 
 	usdOnly := x.key(`{"name":"usd-only","limits":[{"period":"day","usd":10}]}`)
@@ -899,7 +901,7 @@ func TestGeminiHeaderAllowlistTotalTokenCountAndImagePricing(t *testing.T) {
 	})
 	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
 	x.admin("PUT", "/api/backends/google", fmt.Sprintf(
-		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-3.1-pro-preview"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":0}`,
+		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":0}`,
 		fg.server.URL), 200)
 
 	k := x.key(roomy)
@@ -972,5 +974,87 @@ func TestGeminiHeaderAllowlistTotalTokenCountAndImagePricing(t *testing.T) {
 	// 400 * $0.30/MTok + 600 * $1/MTok + 100 * $2.50/MTok = $0.00012 + $0.0006 + $0.00025 = $0.00097.
 	if c := x.calls()[0]; c.Cost.String() != "0.000970000" {
 		t.Errorf("gemini-2.5-flash image input cost recorded %+v, want 0.000970000", c)
+	}
+}
+
+func TestGeminiUpstreamErrorsAndStreamError(t *testing.T) {
+	x := start(t, answer)
+	x.admin("DELETE", "/api/backends/fake", "", 200)
+	addGeminiOpenRouter(t, x)
+	var nextStatus int
+	var nextCT string
+	var nextResp string
+	fg := newFakeGoogle(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		ct := nextCT
+		if ct == "" {
+			ct = "application/json"
+		}
+		w.Header().Set("Content-Type", ct)
+		st := nextStatus
+		if st == 0 {
+			st = 200
+		}
+		w.WriteHeader(st)
+		io.WriteString(w, nextResp)
+	})
+	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
+	x.admin("PUT", "/api/backends/google", fmt.Sprintf(
+		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":0}`,
+		fg.server.URL), 200)
+
+	// Key limit ($0.10) allows one 5000-output-token hold ($0.09) at a time; repeated 400/429/503 must cost nothing and never drain the key.
+	k := x.key(`{"name":"err-budget","limits":[{"period":"total","usd":0.10}]}`)
+	hdr := map[string]string{"x-goog-api-key": k, "Content-Type": "application/json"}
+	reqBody := `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":5000}}`
+
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{400, `{"error":{"code":400,"message":"bad argument","status":"INVALID_ARGUMENT"}}`},
+		{429, `{"error":{"code":429,"message":"rate limited","status":"RESOURCE_EXHAUSTED"}}`},
+		{503, `{"error":{"code":503,"message":"unavailable","status":"UNAVAILABLE"}}`},
+	} {
+		nextStatus = tc.status
+		nextCT = "application/json"
+		nextResp = tc.body
+		resp, body := x.doRaw("POST", "/v1beta/models/gemini-helium:generateContent", hdr, reqBody)
+		if resp.StatusCode != tc.status || body != tc.body {
+			t.Fatalf("status %d got %d %s", tc.status, resp.StatusCode, body)
+		}
+		if c := x.calls()[0]; c.Status != tc.status || c.Cost != 0 || c.Tokens != 0 || c.CostSource != costNone {
+			t.Errorf("upstream %d recorded %+v, want cost=0 tokens=0 source=%s", tc.status, c, costNone)
+		}
+	}
+
+	// Key still has its full $0.10 left, so a normal call succeeds.
+	nextStatus = 200
+	nextCT = "application/json"
+	nextResp = `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":50,"totalTokenCount":150,"serviceTier":"standard"},"modelVersion":"gemini-helium"}`
+	if resp, body := x.doRaw("POST", "/v1beta/models/gemini-helium:generateContent", hdr, `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":1000}}`); resp.StatusCode != 200 {
+		t.Fatalf("post-error call failed (key drained?): %d %s", resp.StatusCode, body)
+	}
+
+	// An error inside a stream that began with HTTP 200 stays unknown usage and charges the held maximum.
+	kStream := x.key(roomy)
+	hdrStream := map[string]string{"x-goog-api-key": kStream, "Content-Type": "application/json"}
+	for _, sc := range []struct {
+		path string
+		ct   string
+		resp string
+	}{
+		{"/v1beta/models/gemini-helium:streamGenerateContent?alt=sse", "text/event-stream", `data: {"error":{"code":500,"message":"stream failed","status":"INTERNAL"}}` + "\r\n\r\n"},
+		{"/v1beta/models/gemini-helium:streamGenerateContent", "application/json", `[{"error":{"code":500,"message":"stream failed","status":"INTERNAL"}}]`},
+	} {
+		nextStatus = 200
+		nextCT = sc.ct
+		nextResp = sc.resp
+		if resp, _ := x.doRaw("POST", sc.path, hdrStream, reqBody); resp.StatusCode != 200 {
+			t.Fatalf("%s got %d", sc.path, resp.StatusCode)
+		}
+		if c := x.calls()[0]; c.CostSource != costHeld || c.Tokens < 5000 {
+			t.Errorf("%s stream error recorded %+v, want %s >=5000", sc.path, c, costHeld)
+		}
 	}
 }

@@ -473,7 +473,7 @@ func (s *server) sendCheck(ctx context.Context, format, asked string, body []byt
 
 	ct := resp.Header.Get("Content-Type")
 	isStream := strings.HasPrefix(ct, "text/event-stream")
-	read := &reader{format: format, stream: isStream}
+	read := &reader{format: format, stream: isStream, status: resp.StatusCode}
 	sc := &streamCheck{format: format}
 	limited := io.LimitReader(resp.Body, checkMaxBytes)
 	buf := make([]byte, 32<<10)

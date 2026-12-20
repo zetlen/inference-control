@@ -83,7 +83,7 @@ curl -X PUT localhost:8080/api/backends/google -H "Authorization: Bearer $IC_ADM
   "credential_env": "IC_CREDENTIAL_GOOGLE",
   "auth": "x-goog-api-key",
   "formats": ["gemini"],
-  "check_models": {"gemini": "gemini-3.8-flash"},
+  "check_models": {"gemini": "gemini-helium"},
   "estimate": {"input": 4, "cache_read": 0.4, "cache_write": 4, "output": 20, "web_search": 0.035},
   "position": 0
 }'
@@ -112,8 +112,10 @@ curl localhost:8080/api/keys -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
 
 Claude Code: set `ANTHROPIC_BASE_URL=http://localhost:8080` and `ANTHROPIC_API_KEY` to a key. Codex: use
 `http://localhost:8080/v1` as the `base_url` of a model provider with `wire_api = "responses"`. `agy`
-(Antigravity CLI): set `{"modelProvider":"gemini"}` in `~/.gemini/antigravity-cli/settings.json`,
-`GOOGLE_GEMINI_BASE_URL=http://localhost:8080`, and `GEMINI_API_KEY` to a key.
+(Antigravity CLI): set
+`{"modelProvider":"gemini","customModelsConfig":{"customModels":{"helium":{"modelName":"gemini-api://gemini-helium","label":"Gemini Helium"}}}}`
+in `~/.gemini/antigravity-cli/settings.json`, `GOOGLE_GEMINI_BASE_URL=http://localhost:8080`, and
+`GEMINI_API_KEY` to a key, then run `agy --model helium`.
 
 A model can be named as its maker does, `claude-opus-5-5`, or with its backend,
 `anthropic/claude-opus-5-5` or `openrouter/claude-opus-5-5`. `GET /v1/models` lists the ones the key may

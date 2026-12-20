@@ -383,7 +383,7 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 	w.Header().Set("X-Inference-Model", to.model)
 	w.WriteHeader(resp.StatusCode)
 
-	read := &reader{format: c.Format, stream: strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")}
+	read := &reader{format: c.Format, stream: strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream"), status: resp.StatusCode}
 	flush := http.NewResponseController(w)
 	gone := false
 	broke := false

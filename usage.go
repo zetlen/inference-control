@@ -55,6 +55,7 @@ type reported struct {
 type reader struct {
 	format              string
 	stream              bool
+	status              int
 	buf                 []byte
 	got                 reported
 	raw                 rawUsage
@@ -525,7 +526,9 @@ func (r *reader) geminiEvent(b []byte) {
 		return
 	}
 	if len(e.Error) > 0 && string(bytes.TrimSpace(e.Error)) != "null" {
-		r.got.corruptUsage = true
+		if r.status < 300 {
+			r.got.corruptUsage = true
+		}
 		return
 	}
 	if e.ModelVersion != "" {
