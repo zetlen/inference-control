@@ -21,8 +21,13 @@ const (
 	checkTimeout   = time.Minute
 	// checkWordCount exceeds the 4,096-token minimum caching threshold across BPE tokenizers.
 	checkWordCount = 4600
-	checkProgram   = "inference-control/check"
+	// geminiCheckWordCount targets ~20,000 tokens so Google's ~2,050-token uncached tail still leaves ~90% cached.
+	geminiCheckWordCount = 19800
+	checkProgram         = "inference-control/check"
 )
+
+// geminiCacheRetryWait pauses between opportunistic Gemini implicit-cache retry attempts.
+var geminiCacheRetryWait = time.Second
 
 var checkWords = [64]string{
 	"oak", "elm", "ash", "fir", "pine", "birch", "maple", "cedar",
@@ -53,7 +58,11 @@ func randomHex(n int) (string, error) {
 }
 
 // newCheckPrompt builds a fresh prompt per run so a check cannot hit a cache entry from an earlier run.
-func newCheckPrompt() (checkPrompt, error) {
+func newCheckPrompt(format string) (checkPrompt, error) {
+	words := checkWordCount
+	if format == formatGemini {
+		words = geminiCheckWordCount
+	}
 	nonce, err := randomHex(16)
 	if err != nil {
 		return checkPrompt{}, err
@@ -66,12 +75,12 @@ func newCheckPrompt() (checkPrompt, error) {
 	if err != nil {
 		return checkPrompt{}, err
 	}
-	pick := make([]byte, checkWordCount)
+	pick := make([]byte, words)
 	if _, err := rand.Read(pick); err != nil {
 		return checkPrompt{}, err
 	}
 	var notes strings.Builder
-	notes.Grow(checkWordCount * 6)
+	notes.Grow(words * 6)
 	for i, b := range pick {
 		if i > 0 {
 			notes.WriteByte(' ')
@@ -128,13 +137,13 @@ type checkResult struct {
 }
 
 func (s *server) checkFormat(ctx context.Context, format, asked string, to route) error {
-	prompt, err := newCheckPrompt()
+	prompt, err := newCheckPrompt(format)
 	if err != nil {
 		return err
 	}
 	prefix := checkPrefix(format, prompt)
 	body1 := marshalCheckBody(format, prompt.cacheKey, asked, prefix)
-	r1, err := s.sendCheck(ctx, format, body1, to, 1)
+	r1, err := s.sendCheck(ctx, format, asked, body1, to, 1)
 	if err != nil {
 		return err
 	}
@@ -148,7 +157,7 @@ func (s *server) checkFormat(ctx context.Context, format, asked string, to route
 	if !ok {
 		return fmt.Errorf("proper inference: call 1 made no confirm tool call")
 	}
-	if tc.id == "" {
+	if format != formatGemini && tc.id == "" {
 		return fmt.Errorf("proper inference: call 1 tool call had no id")
 	}
 	var args struct {
@@ -162,26 +171,45 @@ func (s *server) checkFormat(ctx context.Context, format, asked string, to route
 		return fmt.Errorf("proper inference: call 1 tool call did not carry the code from the tool result")
 	}
 
-	items2 := append(append([]json.RawMessage{}, prefix...), checkFollowUp(format, tc.id, argsRaw, prompt.receipt)...)
+	items2 := append(append([]json.RawMessage{}, prefix...), checkFollowUp(format, tc, argsRaw, prompt.receipt)...)
 	body2 := marshalCheckBody(format, prompt.cacheKey, asked, items2)
-	r2, err := s.sendCheck(ctx, format, body2, to, 2)
-	if err != nil {
-		return err
+	attempts := 1
+	if format == formatGemini && to.price.CacheRead < to.price.Input {
+		// Google's implicit caching is opportunistic across replicas; retry up to 3 follow-ups on the
+		// same prefix, requiring at least 80% cached tokens on one of them.
+		attempts = 3
 	}
-	if !strings.Contains(r2.stream.text(), prompt.code2) {
-		return fmt.Errorf("proper inference: call 2 answer did not carry the receipt from the second tool result")
+	var lastIn1, lastCacheRead int64
+	for i := range attempts {
+		if i > 0 && geminiCacheRetryWait > 0 {
+			t := time.NewTimer(geminiCacheRetryWait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+			}
+		}
+		r2, err := s.sendCheck(ctx, format, asked, body2, to, 2)
+		if err != nil {
+			return err
+		}
+		if !strings.Contains(r2.stream.text(), prompt.code2) {
+			return fmt.Errorf("proper inference: call 2 answer did not carry the receipt from the second tool result")
+		}
+		if err := checkUsage(r2.outcome, 2); err != nil {
+			return err
+		}
+		if r2.call.ModelAnswered == "" {
+			return fmt.Errorf("auditability: call 2 did not report which model answered")
+		}
+		in1 := r1.outcome.Input + r1.outcome.CacheRead + r1.outcome.CacheWrite
+		lastIn1, lastCacheRead = in1, r2.outcome.CacheRead
+		if to.price.CacheRead >= to.price.Input || r2.outcome.CacheRead*5 >= in1*4 {
+			return nil
+		}
 	}
-	if err := checkUsage(r2.outcome, 2); err != nil {
-		return err
-	}
-	if r2.call.ModelAnswered == "" {
-		return fmt.Errorf("auditability: call 2 did not report which model answered")
-	}
-	in1 := r1.outcome.Input + r1.outcome.CacheRead + r1.outcome.CacheWrite
-	if to.price.CacheRead < to.price.Input && r2.outcome.CacheRead*5 < in1*4 {
-		return fmt.Errorf("caching: call 2 read %d cached tokens out of %d input tokens in call 1", r2.outcome.CacheRead, in1)
-	}
-	return nil
+	return fmt.Errorf("caching: call 2 read %d cached tokens out of %d input tokens in call 1", lastCacheRead, lastIn1)
 }
 
 func checkUsage(o outcome, n int) error {
@@ -244,10 +272,34 @@ type (
 	}
 )
 
+type (
+	geminiCheckPart struct {
+		Text             string              `json:"text,omitempty"`
+		ThoughtSignature string              `json:"thoughtSignature,omitempty"`
+		FunctionCall     *geminiFunctionCall `json:"functionCall,omitempty"`
+		FunctionResponse *geminiFunctionResp `json:"functionResponse,omitempty"`
+	}
+	geminiFunctionCall struct {
+		ID   string          `json:"id,omitempty"`
+		Name string          `json:"name"`
+		Args json.RawMessage `json:"args,omitempty"`
+	}
+	geminiFunctionResp struct {
+		ID       string            `json:"id,omitempty"`
+		Name     string            `json:"name"`
+		Response map[string]string `json:"response"`
+	}
+	geminiCheckContent struct {
+		Role  string            `json:"role"`
+		Parts []geminiCheckPart `json:"parts"`
+	}
+)
+
 var (
 	checkAnthropicTools = json.RawMessage(`[{"name":"read_packet","description":"Read the packet.","input_schema":{"type":"object","properties":{}}},{"name":"confirm","description":"Confirm the code from the packet.","input_schema":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}]`)
 	checkResponsesTools = json.RawMessage(`[{"type":"function","name":"read_packet","description":"Read the packet.","parameters":{"type":"object","properties":{}}},{"type":"function","name":"confirm","description":"Confirm the code from the packet.","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}]`)
 	checkChatTools      = json.RawMessage(`[{"type":"function","function":{"name":"read_packet","description":"Read the packet.","parameters":{"type":"object","properties":{}}}},{"type":"function","function":{"name":"confirm","description":"Confirm the code from the packet.","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}}]`)
+	checkGeminiTools    = json.RawMessage(`[{"functionDeclarations":[{"name":"read_packet","description":"Read the packet.","parameters":{"type":"object","properties":{}}},{"name":"confirm","description":"Confirm the code from the packet.","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}]}]`)
 )
 
 // checkPrefix returns the first three conversation items as pre-marshaled JSON so call 2 shares the exact prefix bytes.
@@ -272,27 +324,38 @@ func checkPrefix(format string, p checkPrompt) []json.RawMessage {
 			mustMarshal(chatMsg{Role: "assistant", ToolCalls: []chatToolCall{{ID: "call_check_1", Type: "function", Function: chatFunctionCall{Name: "read_packet", Arguments: "{}"}}}}),
 			mustMarshal(chatMsg{Role: "tool", ToolCallID: "call_check_1", Content: p.packet}),
 		}
+	case formatGemini:
+		return []json.RawMessage{
+			mustMarshal(geminiCheckContent{Role: "user", Parts: []geminiCheckPart{{Text: p.user}}}),
+			mustMarshal(geminiCheckContent{Role: "model", Parts: []geminiCheckPart{{ThoughtSignature: "skip_thought_signature_validator", FunctionCall: &geminiFunctionCall{ID: "call_check_1", Name: "read_packet", Args: json.RawMessage(`{}`)}}}}),
+			mustMarshal(geminiCheckContent{Role: "user", Parts: []geminiCheckPart{{FunctionResponse: &geminiFunctionResp{ID: "call_check_1", Name: "read_packet", Response: map[string]string{"result": p.packet}}}}}),
+		}
 	default:
 		panic("unsupported format " + format)
 	}
 }
 
-func checkFollowUp(format, callID string, args json.RawMessage, receipt string) []json.RawMessage {
+func checkFollowUp(format string, tc streamedToolCall, args json.RawMessage, receipt string) []json.RawMessage {
 	switch format {
 	case formatAnthropic:
 		return []json.RawMessage{
-			mustMarshal(anthropicMsg{Role: "assistant", Content: []anthropicBlock{{Type: "tool_use", ID: callID, Name: "confirm", Input: args}}}),
-			mustMarshal(anthropicMsg{Role: "user", Content: []anthropicBlock{{Type: "tool_result", ToolUseID: callID, Content: receipt}}}),
+			mustMarshal(anthropicMsg{Role: "assistant", Content: []anthropicBlock{{Type: "tool_use", ID: tc.id, Name: "confirm", Input: args}}}),
+			mustMarshal(anthropicMsg{Role: "user", Content: []anthropicBlock{{Type: "tool_result", ToolUseID: tc.id, Content: receipt}}}),
 		}
 	case formatResponses:
 		return []json.RawMessage{
-			mustMarshal(responsesCall{Type: "function_call", CallID: callID, Name: "confirm", Arguments: string(args)}),
-			mustMarshal(responsesOutput{Type: "function_call_output", CallID: callID, Output: receipt}),
+			mustMarshal(responsesCall{Type: "function_call", CallID: tc.id, Name: "confirm", Arguments: string(args)}),
+			mustMarshal(responsesOutput{Type: "function_call_output", CallID: tc.id, Output: receipt}),
 		}
 	case formatChat:
 		return []json.RawMessage{
-			mustMarshal(chatMsg{Role: "assistant", ToolCalls: []chatToolCall{{ID: callID, Type: "function", Function: chatFunctionCall{Name: "confirm", Arguments: string(args)}}}}),
-			mustMarshal(chatMsg{Role: "tool", ToolCallID: callID, Content: receipt}),
+			mustMarshal(chatMsg{Role: "assistant", ToolCalls: []chatToolCall{{ID: tc.id, Type: "function", Function: chatFunctionCall{Name: "confirm", Arguments: string(args)}}}}),
+			mustMarshal(chatMsg{Role: "tool", ToolCallID: tc.id, Content: receipt}),
+		}
+	case formatGemini:
+		return []json.RawMessage{
+			mustMarshal(geminiCheckContent{Role: "model", Parts: []geminiCheckPart{{ThoughtSignature: tc.thoughtSignature, FunctionCall: &geminiFunctionCall{ID: tc.id, Name: "confirm", Args: args}}}}),
+			mustMarshal(geminiCheckContent{Role: "user", Parts: []geminiCheckPart{{FunctionResponse: &geminiFunctionResp{ID: tc.id, Name: "confirm", Response: map[string]string{"result": receipt}}}}}),
 		}
 	default:
 		panic("unsupported format " + format)
@@ -327,23 +390,44 @@ func marshalCheckBody(format, cacheKey, model string, items []json.RawMessage) [
 			Tools               json.RawMessage   `json:"tools"`
 			Messages            []json.RawMessage `json:"messages"`
 		}{Model: model, MaxCompletionTokens: checkMaxOutput, Stream: true, PromptCacheKey: cacheKey, Tools: checkChatTools, Messages: items})
+	case formatGemini:
+		return mustMarshal(struct {
+			GenerationConfig struct {
+				MaxOutputTokens int `json:"maxOutputTokens"`
+			} `json:"generationConfig"`
+			Tools    json.RawMessage   `json:"tools"`
+			Contents []json.RawMessage `json:"contents"`
+		}{
+			GenerationConfig: struct {
+				MaxOutputTokens int `json:"maxOutputTokens"`
+			}{MaxOutputTokens: checkMaxOutput},
+			Tools:    checkGeminiTools,
+			Contents: items,
+		})
 	default:
 		panic("unsupported format " + format)
 	}
 }
 
-func (s *server) sendCheck(ctx context.Context, format string, body []byte, to route, n int) (checkResult, error) {
+func (s *server) sendCheck(ctx context.Context, format, asked string, body []byte, to route, n int) (checkResult, error) {
 	q, err := readRequest(format, body)
 	if err != nil {
 		return checkResult{}, fmt.Errorf("proper inference: call %d request could not be read: %w", n, err)
 	}
+	if q.model == "" {
+		q.model = asked
+	}
 	send := q.body
-	if to.model != q.model {
+	if format != formatGemini && to.model != q.model {
 		send = q.modelAt.replace(send, to.model)
 	}
 	cctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(cctx, "POST", to.backend.BaseURL+formatPaths[format], bytes.NewReader(send))
+	targetURL := to.backend.BaseURL + formatPaths[format]
+	if format == formatGemini {
+		targetURL = to.backend.BaseURL + "/v1beta/models/" + to.model + ":streamGenerateContent?alt=sse"
+	}
+	req, err := http.NewRequestWithContext(cctx, "POST", targetURL, bytes.NewReader(send))
 	if err != nil {
 		return checkResult{}, fmt.Errorf("proper inference: call %d could not build request", n)
 	}
@@ -389,7 +473,7 @@ func (s *server) sendCheck(ctx context.Context, format string, body []byte, to r
 
 	ct := resp.Header.Get("Content-Type")
 	isStream := strings.HasPrefix(ct, "text/event-stream")
-	read := &reader{format: format, stream: isStream}
+	read := &reader{format: format, stream: isStream, status: resp.StatusCode}
 	sc := &streamCheck{format: format}
 	limited := io.LimitReader(resp.Body, checkMaxBytes)
 	buf := make([]byte, 32<<10)
@@ -435,10 +519,11 @@ func (s *server) sendCheck(ctx context.Context, format string, body []byte, to r
 }
 
 type streamedToolCall struct {
-	id        string
-	name      string
-	args      string
-	hasDeltas bool
+	id               string
+	name             string
+	args             string
+	thoughtSignature string
+	hasDeltas        bool
 }
 
 // streamCheck reads SSE data lines to verify completion, tool calls, and text output for a backend check.
@@ -522,6 +607,8 @@ func (sc *streamCheck) line(l []byte) {
 		sc.responsesEvent(d)
 	case formatChat:
 		sc.chatEvent(d)
+	case formatGemini:
+		sc.geminiEvent(d)
 	}
 }
 
@@ -682,6 +769,64 @@ func (sc *streamCheck) chatEvent(d []byte) {
 				tc.name += dt.Function.Name
 			}
 			tc.args += dt.Function.Arguments
+		}
+	}
+}
+
+func (sc *streamCheck) geminiEvent(d []byte) {
+	var e struct {
+		Error      json.RawMessage `json:"error"`
+		Candidates []struct {
+			FinishReason string `json:"finishReason"`
+			Content      struct {
+				Parts []struct {
+					Text             string              `json:"text"`
+					Thought          bool                `json:"thought"`
+					ThoughtSignature string              `json:"thoughtSignature"`
+					FunctionCall     *geminiFunctionCall `json:"functionCall"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	if json.Unmarshal(d, &e) != nil {
+		return
+	}
+	if raw := bytes.TrimSpace(e.Error); len(raw) > 0 && string(raw) != "null" {
+		sc.failed = "stream reported an error"
+		return
+	}
+	for _, cand := range e.Candidates {
+		for _, p := range cand.Content.Parts {
+			if p.Text != "" && !p.Thought {
+				sc.textBuf.WriteString(p.Text)
+			}
+			if fc := p.FunctionCall; fc != nil {
+				idx := len(sc.tools)
+				if fc.Name != "" {
+					for i, existing := range sc.tools {
+						if existing.name == fc.Name && existing.id == fc.ID {
+							idx = i
+							break
+						}
+					}
+				}
+				tc := sc.ensureTool(idx)
+				if fc.ID != "" {
+					tc.id = fc.ID
+				}
+				if fc.Name != "" {
+					tc.name = fc.Name
+				}
+				if p.ThoughtSignature != "" {
+					tc.thoughtSignature = p.ThoughtSignature
+				}
+				if len(bytes.TrimSpace(fc.Args)) > 0 {
+					tc.args = string(fc.Args)
+				}
+			}
+		}
+		if cand.FinishReason != "" && cand.FinishReason != "FINISH_REASON_UNSPECIFIED" {
+			sc.done = true
 		}
 	}
 }

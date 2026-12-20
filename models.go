@@ -16,8 +16,10 @@ import (
 
 // listed is a model a backend says it has.
 type listed struct {
-	ID    string
-	price *price // nil when the list gives none
+	ID               string
+	price            *price // nil when the list gives none
+	outputTokenLimit int64  // Gemini Model.outputTokenLimit when reported
+	geminiRaw        json.RawMessage
 }
 
 type modelList struct {
@@ -36,11 +38,16 @@ const maxModelPages = 100
 // listModels asks the backend for its models, following cursor pagination until the last page.
 // A partial or cut-short list is returned as an error.
 func (s *server) listModels(ctx context.Context, b backend) ([]listed, error) {
+	if contains(b.Formats, formatGemini) {
+		return s.listGeminiModels(ctx, b)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	type rawOverride struct {
 		MinPromptTokens *float64 `json:"min_prompt_tokens"`
 		Prompt          string   `json:"prompt"`
+		Audio           string   `json:"audio"`
+		AudioCache      string   `json:"input_audio_cache"`
 		Completion      string   `json:"completion"`
 		Read            string   `json:"input_cache_read"`
 		Write           string   `json:"input_cache_write"`
@@ -50,13 +57,18 @@ func (s *server) listModels(ctx context.Context, b backend) ([]listed, error) {
 		Data []struct {
 			ID      string `json:"id"`
 			Pricing *struct {
-				Prompt     string        `json:"prompt"`
-				Completion string        `json:"completion"`
-				Read       string        `json:"input_cache_read"`
-				Write      string        `json:"input_cache_write"`
-				Write1h    string        `json:"input_cache_write_1h"`
-				WebSearch  string        `json:"web_search"`
-				Overrides  []rawOverride `json:"overrides"`
+				Prompt      string        `json:"prompt"`
+				Audio       string        `json:"audio"`
+				AudioCache  string        `json:"input_audio_cache"`
+				Image       string        `json:"image"`
+				Completion  string        `json:"completion"`
+				AudioOutput string        `json:"audio_output"`
+				ImageOutput string        `json:"image_output"`
+				Read        string        `json:"input_cache_read"`
+				Write       string        `json:"input_cache_write"`
+				Write1h     string        `json:"input_cache_write_1h"`
+				WebSearch   string        `json:"web_search"`
+				Overrides   []rawOverride `json:"overrides"`
 			} `json:"pricing"`
 		} `json:"data"`
 		HasMore bool   `json:"has_more"`
@@ -108,6 +120,22 @@ func (s *server) listModels(ctx context.Context, b backend) ([]listed, error) {
 				if ok1 && ok2 {
 					pr := &price{Input: in, Output: out, CacheRead: in, CacheWrite: in}
 					// With no cache price listed, a cached token is taken to cost as much as any other.
+					if v, ok := perMillion(p.Audio); ok {
+						pr.AudioInput = v
+						pr.AudioCacheRead = v
+					}
+					if v, ok := perMillion(p.AudioCache); ok {
+						pr.AudioCacheRead = v
+					}
+					if v, ok := perMillion(p.Image); ok {
+						pr.ImageInput = v
+					}
+					if v, ok := perMillion(p.AudioOutput); ok {
+						pr.AudioOutput = v
+					}
+					if v, ok := perMillion(p.ImageOutput); ok {
+						pr.ImageOutput = v
+					}
 					if v, ok := perMillion(p.Read); ok {
 						pr.CacheRead = v
 					}
@@ -133,6 +161,12 @@ func (s *server) listModels(ctx context.Context, b backend) ([]listed, error) {
 						if v, ok := perMillion(ov.Prompt); ok {
 							po.Input = &v
 						}
+						if v, ok := perMillion(ov.Audio); ok {
+							po.AudioInput = &v
+						}
+						if v, ok := perMillion(ov.AudioCache); ok {
+							po.AudioCacheRead = &v
+						}
 						if v, ok := perMillion(ov.Completion); ok {
 							po.Output = &v
 						}
@@ -145,7 +179,7 @@ func (s *server) listModels(ctx context.Context, b backend) ([]listed, error) {
 						if v, ok := perMillion(ov.Write1h); ok {
 							po.CacheWrite1h = &v
 						}
-						if po.Input != nil || po.Output != nil || po.CacheRead != nil || po.CacheWrite != nil || po.CacheWrite1h != nil {
+						if po.Input != nil || po.AudioInput != nil || po.AudioCacheRead != nil || po.Output != nil || po.CacheRead != nil || po.CacheWrite != nil || po.CacheWrite1h != nil {
 							pr.Overrides = append(pr.Overrides, po)
 						}
 					}
@@ -164,6 +198,103 @@ func (s *server) listModels(ctx context.Context, b backend) ([]listed, error) {
 		afterID = list.LastID
 	}
 	return nil, fmt.Errorf("the list of models exceeded %d pages", maxModelPages)
+}
+
+// listGeminiModels fetches all pages of GET /v1beta/models from a Gemini backend.
+// Only models supporting generateContent with safe model IDs are exposed.
+func (s *server) listGeminiModels(ctx context.Context, b backend) ([]listed, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	type geminiModel struct {
+		Name                       string   `json:"name"`
+		OutputTokenLimit           int64    `json:"outputTokenLimit"`
+		SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+	}
+	type geminiPage struct {
+		Models        []json.RawMessage `json:"models"`
+		NextPageToken string            `json:"nextPageToken"`
+	}
+	var models []listed
+	seenTokens := map[string]bool{}
+	pageToken := ""
+	for page := range maxModelPages {
+		u := b.BaseURL + "/v1beta/models?pageSize=1000"
+		if pageToken != "" {
+			u += "&pageToken=" + url.QueryEscape(pageToken)
+		}
+		req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.authorize(req.Header, b); err != nil {
+			return nil, err
+		}
+		resp, err := s.client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		var lp geminiPage
+		status := resp.StatusCode
+		statusText := resp.Status
+		var decodeErr error
+		if status == 200 {
+			decodeErr = json.NewDecoder(resp.Body).Decode(&lp)
+		}
+		resp.Body.Close()
+		if status != 200 {
+			return nil, fmt.Errorf("the list of models answered %s", statusText)
+		}
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		for _, raw := range lp.Models {
+			var m geminiModel
+			if err := json.Unmarshal(raw, &m); err != nil {
+				return nil, err
+			}
+			id := strings.TrimPrefix(m.Name, "models/")
+			if !validGeminiModelID(id) {
+				continue
+			}
+			if len(m.SupportedGenerationMethods) > 0 && !contains(m.SupportedGenerationMethods, "generateContent") {
+				continue
+			}
+			models = append(models, listed{
+				ID:               id,
+				outputTokenLimit: m.OutputTokenLimit,
+				geminiRaw:        raw,
+			})
+		}
+		if lp.NextPageToken == "" {
+			return models, nil
+		}
+		if seenTokens[lp.NextPageToken] {
+			return nil, fmt.Errorf("the list of models repeated page token at page %d", page+1)
+		}
+		seenTokens[lp.NextPageToken] = true
+		pageToken = lp.NextPageToken
+	}
+	return nil, fmt.Errorf("the list of models exceeded %d pages", maxModelPages)
+}
+
+// validGeminiModelID reports whether id is a safe single path segment for /v1beta/models/{id}:action.
+// It forbids slashes, percent signs, colons, query/fragment delimiters, whitespace, and dot-dot segments.
+func validGeminiModelID(id string) bool {
+	if id == "" || len(id) > 200 || strings.Contains(id, "..") {
+		return false
+	}
+	for i := range len(id) {
+		c := id[i]
+		alnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		punct := c == '.' || c == '-' || c == '_'
+		if !alnum && !punct {
+			return false
+		}
+		if (i == 0 || i == len(id)-1) && !alnum {
+			return false
+		}
+	}
+	return true
 }
 
 // perMillion turns a price for one token into a price for a million.
@@ -206,6 +337,7 @@ type route struct {
 	price            price
 	source           string // where the price is from
 	backendHasPrices bool   // true when the backend's model list carries prices (such as OpenRouter)
+	outputTokenLimit int64  // model's own output limit when listed by the backend (Gemini)
 }
 
 // find matches a name with the backend's models. An exact match wins over a shared common name.
@@ -253,11 +385,13 @@ func listHasPrices(models []listed) bool {
 
 // routeTo builds the route to a listed model using the highest-priority price on b itself.
 func (b backend) routeTo(m listed) route {
-	r := route{backend: b, model: m.ID, price: *b.Estimate, source: costBackend}
+	r := route{backend: b, model: m.ID, price: *b.Estimate, source: costBackend, outputTokenLimit: m.outputTokenLimit}
 	if m.price != nil {
 		r.price, r.source = *m.price, costListed
 	}
 	if p, ok := b.Prices[m.ID]; ok {
+		r.price, r.source = p, costSet
+	} else if p, ok := b.Prices["models/"+m.ID]; ok {
 		r.price, r.source = p, costSet
 	}
 	return r
@@ -311,16 +445,21 @@ func (s *server) priceForModel(ctx context.Context, to route, modelID string) (p
 	if p, ok := b.Prices[modelID]; ok {
 		return p, costSet
 	}
+	if p, ok := b.Prices["models/"+modelID]; ok {
+		return p, costSet
+	}
 	if models, err := s.modelsOf(ctx, b, time.Hour); err == nil {
 		for _, name := range []string{modelID, stripDate(modelID)} {
 			if m, ok, err := find(models, name); err == nil && ok {
 				if p, ok := b.Prices[m.ID]; ok {
 					return p, costSet
 				}
+				if p, ok := b.Prices["models/"+m.ID]; ok {
+					return p, costSet
+				}
 				if m.price != nil {
 					return *m.price, costListed
 				}
-				break
 			}
 		}
 	}

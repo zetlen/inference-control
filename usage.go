@@ -3,21 +3,29 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 )
 
 // usage is the tokens and billable tool use of a call. Input leaves out tokens read from or written to the
 // cache. CacheWrite holds total cache write tokens; CacheWrite1h is the subset with a 1-hour TTL.
 type usage struct {
-	Input        int64
-	CacheRead    int64
-	CacheWrite   int64
-	CacheWrite1h int64
-	Output       int64
-	WebSearches  int64
-	Fast         bool
-	USGeo        bool
-	Speed        string
-	InferenceGeo string
+	Input          int64
+	AudioInput     int64
+	AudioCacheRead int64
+	ImageInput     int64
+	CacheRead      int64
+	CacheWrite     int64
+	CacheWrite1h   int64
+	Output         int64
+	AudioOutput    int64
+	ImageOutput    int64
+	WebSearches    int64
+	Fast           bool
+	Flex           bool
+	USGeo          bool
+	Speed          string
+	InferenceGeo   string
+	GeminiSearch   bool
 }
 
 func (u usage) promptTokens() int64 { return u.Input + u.CacheRead + u.CacheWrite }
@@ -45,11 +53,18 @@ type reported struct {
 
 // reader collects the usage out of an answer as it passes through, for a plain answer and a stream.
 type reader struct {
-	format string
-	stream bool
-	buf    []byte
-	got    reported
-	raw    rawUsage
+	format              string
+	stream              bool
+	status              int
+	buf                 []byte
+	got                 reported
+	raw                 rawUsage
+	gem                 geminiUsage
+	geminiFinished      bool
+	geminiBlocked       bool
+	geminiGrounded      bool
+	geminiSearchQueries map[string]bool
+	jsonArrayMode       int // 0=init, 1=single object, 2=in JSON array, 3=array done
 }
 
 // rawUsage has the names the three formats use. Each is nil until the backend states it.
@@ -167,6 +182,8 @@ func (r *reader) Write(p []byte) (int, error) {
 			r.line(r.buf[:i])
 			r.buf = r.buf[i+1:]
 		}
+	} else if r.format == formatGemini {
+		r.scanGeminiArray()
 	}
 	return len(p), nil
 }
@@ -175,6 +192,14 @@ func (r *reader) Write(p []byte) (int, error) {
 func (r *reader) done() reported {
 	if r.stream {
 		r.line(r.buf)
+	} else if r.format == formatGemini {
+		r.scanGeminiArray()
+		if r.jsonArrayMode == 1 {
+			r.geminiEvent(r.buf)
+			r.got.finished = true
+		} else if r.jsonArrayMode == 3 {
+			r.got.finished = r.geminiFinished
+		}
 	} else {
 		r.event(r.buf)
 		r.got.finished = true
@@ -270,6 +295,8 @@ func (r *reader) done() reported {
 			g.CacheWrite, g.CacheWrite1h = splitCacheWrite(v(u.CacheWrite), u.CacheCreation)
 			g.hasUsage = u.InputTokens != nil && u.OutputTokens != nil
 		}
+	} else if r.format == formatGemini {
+		r.finishGemini(g)
 	} else {
 		d := details{}
 		for _, x := range []*details{u.InputDetails, u.PromptDetails} {
@@ -292,6 +319,10 @@ func (r *reader) done() reported {
 
 func (r *reader) line(l []byte) {
 	if d, ok := bytes.CutPrefix(bytes.TrimSpace(l), []byte("data:")); ok {
+		if r.format == formatGemini {
+			r.geminiEvent(d)
+			return
+		}
 		r.event(d)
 	}
 }
@@ -335,4 +366,327 @@ func (r *reader) event(b []byte) {
 	case "message_stop", "response.completed", "response.incomplete", "response.failed":
 		r.got.finished = true
 	}
+}
+
+type geminiModalityCount struct {
+	Modality   string `json:"modality"`
+	TokenCount *int64 `json:"tokenCount"`
+}
+
+type geminiUsage struct {
+	PromptTokenCount           *int64                `json:"promptTokenCount"`
+	CachedContentTokenCount    *int64                `json:"cachedContentTokenCount"`
+	CandidatesTokenCount       *int64                `json:"candidatesTokenCount"`
+	ToolUsePromptTokenCount    *int64                `json:"toolUsePromptTokenCount"`
+	ThoughtsTokenCount         *int64                `json:"thoughtsTokenCount"`
+	TotalTokenCount            *int64                `json:"totalTokenCount"`
+	ServiceTier                string                `json:"serviceTier"`
+	PromptTokensDetails        []geminiModalityCount `json:"promptTokensDetails"`
+	CacheTokensDetails         []geminiModalityCount `json:"cacheTokensDetails"`
+	CandidatesTokensDetails    []geminiModalityCount `json:"candidatesTokensDetails"`
+	ToolUsePromptTokensDetails []geminiModalityCount `json:"toolUsePromptTokensDetails"`
+}
+
+func (dst *geminiUsage) merge(next geminiUsage) {
+	if next.PromptTokenCount != nil {
+		dst.PromptTokenCount = next.PromptTokenCount
+	}
+	if next.CachedContentTokenCount != nil {
+		dst.CachedContentTokenCount = next.CachedContentTokenCount
+	}
+	if next.CandidatesTokenCount != nil {
+		dst.CandidatesTokenCount = next.CandidatesTokenCount
+	}
+	if next.ToolUsePromptTokenCount != nil {
+		dst.ToolUsePromptTokenCount = next.ToolUsePromptTokenCount
+	}
+	if next.ThoughtsTokenCount != nil {
+		dst.ThoughtsTokenCount = next.ThoughtsTokenCount
+	}
+	if next.TotalTokenCount != nil {
+		dst.TotalTokenCount = next.TotalTokenCount
+	}
+	if next.ServiceTier != "" {
+		dst.ServiceTier = next.ServiceTier
+	}
+	if next.PromptTokensDetails != nil {
+		dst.PromptTokensDetails = next.PromptTokensDetails
+	}
+	if next.CacheTokensDetails != nil {
+		dst.CacheTokensDetails = next.CacheTokensDetails
+	}
+	if next.CandidatesTokensDetails != nil {
+		dst.CandidatesTokensDetails = next.CandidatesTokensDetails
+	}
+	if next.ToolUsePromptTokensDetails != nil {
+		dst.ToolUsePromptTokensDetails = next.ToolUsePromptTokensDetails
+	}
+}
+
+// scanGeminiArray incrementally extracts elements from a streamGenerateContent JSON array ([{...},{...}])
+// without buffering already-processed chunks indefinitely.
+func (r *reader) scanGeminiArray() {
+	for {
+		if r.jsonArrayMode == 0 {
+			trimmed := bytes.TrimLeft(r.buf, " \t\r\n")
+			if len(trimmed) == 0 {
+				r.buf = r.buf[:0]
+				return
+			}
+			switch trimmed[0] {
+			case '[':
+				r.buf = trimmed[1:]
+				r.jsonArrayMode = 2
+			default:
+				r.jsonArrayMode = 1
+				return
+			}
+		}
+		if r.jsonArrayMode != 2 {
+			return
+		}
+		r.buf = bytes.TrimLeft(r.buf, " \t\r\n,")
+		if len(r.buf) == 0 {
+			return
+		}
+		if r.buf[0] == ']' {
+			r.buf = r.buf[1:]
+			r.jsonArrayMode = 3
+			return
+		}
+		if r.buf[0] != '{' {
+			r.got.corruptUsage = true
+			r.jsonArrayMode = 3
+			return
+		}
+		depth := 0
+		inStr := false
+		escaped := false
+		end := -1
+		for i, c := range r.buf {
+			if inStr {
+				if escaped {
+					escaped = false
+				} else if c == '\\' {
+					escaped = true
+				} else if c == '"' {
+					inStr = false
+				}
+				continue
+			}
+			switch c {
+			case '"':
+				inStr = true
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					end = i + 1
+				}
+			}
+			if end > 0 {
+				break
+			}
+		}
+		if end < 0 {
+			return
+		}
+		r.geminiEvent(r.buf[:end])
+		r.buf = r.buf[end:]
+	}
+}
+
+func (r *reader) geminiEvent(b []byte) {
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 {
+		return
+	}
+	var e struct {
+		Error          json.RawMessage `json:"error"`
+		ModelVersion   string          `json:"modelVersion"`
+		UsageMetadata  json.RawMessage `json:"usageMetadata"`
+		PromptFeedback *struct {
+			BlockReason string `json:"blockReason"`
+		} `json:"promptFeedback"`
+		Candidates []struct {
+			FinishReason      string `json:"finishReason"`
+			GroundingMetadata *struct {
+				WebSearchQueries   []string          `json:"webSearchQueries"`
+				ImageSearchQueries []string          `json:"imageSearchQueries"`
+				GroundingChunks    []json.RawMessage `json:"groundingChunks"`
+				GroundingSupports  []json.RawMessage `json:"groundingSupports"`
+			} `json:"groundingMetadata"`
+		} `json:"candidates"`
+	}
+	if json.Unmarshal(b, &e) != nil {
+		if bytes.Contains(b, []byte(`"usageMetadata"`)) {
+			r.got.corruptUsage = true
+		}
+		return
+	}
+	if len(e.Error) > 0 && string(bytes.TrimSpace(e.Error)) != "null" {
+		if r.status < 300 {
+			r.got.corruptUsage = true
+		}
+		return
+	}
+	if e.ModelVersion != "" {
+		r.got.model = e.ModelVersion
+	}
+	if e.PromptFeedback != nil && e.PromptFeedback.BlockReason != "" && e.PromptFeedback.BlockReason != "BLOCK_REASON_UNSPECIFIED" {
+		r.geminiBlocked = true
+		r.geminiFinished = true
+	}
+	for _, cand := range e.Candidates {
+		if cand.FinishReason != "" && cand.FinishReason != "FINISH_REASON_UNSPECIFIED" {
+			r.geminiFinished = true
+		}
+		if gm := cand.GroundingMetadata; gm != nil {
+			for _, q := range gm.WebSearchQueries {
+				if q = strings.TrimSpace(q); q != "" {
+					if r.geminiSearchQueries == nil {
+						r.geminiSearchQueries = map[string]bool{}
+					}
+					r.geminiSearchQueries[q] = true
+				}
+			}
+			for _, q := range gm.ImageSearchQueries {
+				if q = strings.TrimSpace(q); q != "" {
+					if r.geminiSearchQueries == nil {
+						r.geminiSearchQueries = map[string]bool{}
+					}
+					r.geminiSearchQueries[q] = true
+				}
+			}
+			if len(gm.GroundingChunks) > 0 || len(gm.GroundingSupports) > 0 {
+				r.geminiGrounded = true
+			}
+			for _, chunk := range gm.GroundingChunks {
+				if bytes.Contains(chunk, []byte(`"maps"`)) {
+					r.got.unknownToolFee = true
+				}
+			}
+		}
+	}
+	if len(e.UsageMetadata) > 0 && string(bytes.TrimSpace(e.UsageMetadata)) != "null" {
+		var next geminiUsage
+		if json.Unmarshal(e.UsageMetadata, &next) != nil {
+			r.got.corruptUsage = true
+			return
+		}
+		for _, p := range []*int64{next.PromptTokenCount, next.CachedContentTokenCount, next.CandidatesTokenCount, next.ToolUsePromptTokenCount, next.ThoughtsTokenCount, next.TotalTokenCount} {
+			if p != nil && *p < 0 {
+				r.got.corruptUsage = true
+				return
+			}
+		}
+		for _, list := range [][]geminiModalityCount{next.PromptTokensDetails, next.CacheTokensDetails, next.CandidatesTokensDetails, next.ToolUsePromptTokensDetails} {
+			for _, item := range list {
+				if item.TokenCount == nil || *item.TokenCount < 0 {
+					r.got.corruptUsage = true
+					return
+				}
+			}
+		}
+		r.gem.merge(next)
+	}
+	if r.stream {
+		r.got.finished = r.geminiFinished
+	}
+}
+
+func (r *reader) finishGemini(g *reported) {
+	g.GeminiSearch = true
+	if len(r.geminiSearchQueries) > 0 {
+		g.WebSearches = int64(len(r.geminiSearchQueries))
+	} else if r.geminiGrounded {
+		g.WebSearches = 1
+	}
+	u := r.gem
+	if u.PromptTokenCount == nil || (u.CandidatesTokenCount == nil && u.ThoughtsTokenCount == nil && !r.geminiBlocked) {
+		g.hasUsage = false
+		return
+	}
+	promptTotal := *u.PromptTokenCount
+	if u.ToolUsePromptTokenCount != nil {
+		promptTotal += *u.ToolUsePromptTokenCount
+	}
+	var cached int64
+	if u.CachedContentTokenCount != nil {
+		cached = *u.CachedContentTokenCount
+	}
+	if cached > promptTotal {
+		g.corruptUsage = true
+		g.hasUsage = false
+		return
+	}
+	g.CacheRead = cached
+	g.Input = promptTotal - cached
+	if u.CandidatesTokenCount != nil {
+		g.Output += *u.CandidatesTokenCount
+	}
+	if u.ThoughtsTokenCount != nil {
+		g.Output += *u.ThoughtsTokenCount
+	}
+	if u.TotalTokenCount == nil || *u.TotalTokenCount > promptTotal+g.Output {
+		g.corruptUsage = true
+		g.hasUsage = false
+		return
+	}
+	if u.ServiceTier != "" {
+		switch u.ServiceTier {
+		case "standard", "unspecified", "STANDARD", "UNSPECIFIED":
+			g.Speed = "standard"
+			g.Fast = false
+			g.Flex = false
+		case "flex", "FLEX":
+			g.Speed = "flex"
+			g.Fast = false
+			g.Flex = true
+		case "priority", "PRIORITY":
+			g.Speed = "priority"
+			g.Fast = true
+			g.Flex = false
+		default:
+			g.corruptUsage = true
+			g.hasUsage = false
+			return
+		}
+	}
+	sumMods := func(lists ...[]geminiModalityCount) (audio, image int64, bad bool) {
+		for _, list := range lists {
+			for _, m := range list {
+				if m.TokenCount == nil || *m.TokenCount < 0 {
+					return 0, 0, true
+				}
+				switch m.Modality {
+				case "", "MODALITY_UNSPECIFIED", "TEXT", "VIDEO":
+				case "AUDIO":
+					audio += *m.TokenCount
+				case "IMAGE", "DOCUMENT":
+					image += *m.TokenCount
+				default:
+					if *m.TokenCount > 0 {
+						return 0, 0, true
+					}
+				}
+			}
+		}
+		return audio, image, false
+	}
+	audioPrompt, imagePrompt, badIn := sumMods(u.PromptTokensDetails, u.ToolUsePromptTokensDetails)
+	audioCache, imageCache, badCache := sumMods(u.CacheTokensDetails)
+	audioOut, imageOut, badOut := sumMods(u.CandidatesTokensDetails)
+	if badIn || badCache || badOut {
+		g.corruptUsage = true
+		g.hasUsage = false
+		return
+	}
+	g.AudioCacheRead = min(audioCache, g.CacheRead)
+	g.AudioInput = min(max(audioPrompt-g.AudioCacheRead, 0), g.Input)
+	g.ImageInput = min(max(imagePrompt-imageCache, 0), g.Input-g.AudioInput)
+	g.AudioOutput = min(audioOut, g.Output)
+	g.ImageOutput = min(imageOut, g.Output-g.AudioOutput)
+	g.hasUsage = true
 }

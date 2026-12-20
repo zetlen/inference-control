@@ -6,13 +6,13 @@ work as they do without it.
 
 [docs/spec.md](docs/spec.md) says what it is meant to do. It does this much of it now:
 
-- takes calls in the formats of Anthropic Messages, OpenAI Responses and OpenAI Chat Completions
+- takes calls in the formats of Anthropic Messages, OpenAI Responses, OpenAI Chat Completions and Gemini (`/v1beta/models`: `generateContent`, `streamGenerateContent` with or without `alt=sse`, `countTokens`, and model listing)
 - sends each to a backend that has the model and speaks the format
 - checks each backend for streamed tool calls, caching, token usage and complete call records before saving it, and again every day
 - makes keys with limits in dollars and tokens, an expiry date, and the backends and models they may use
 - records what each call used and cost
 
-Fallback chains, Gemini's format and `/metrics` are not built.
+Fallback chains and `/metrics` are not built.
 
 ## Run it
 
@@ -69,6 +69,26 @@ curl -X PUT localhost:8080/api/backends/anthropic -H "Authorization: Bearer $IC_
 }'
 ```
 
+Add Google Gemini. It uses `x-goog-api-key` authentication (never in the URL) and lists models across
+pages without prices, so its calls follow the same price order as Anthropic: admin-set `prices`, then
+another backend's listed price (such as OpenRouter, including `audio_input`, `audio_cache_read`,
+`image_input`, `audio_output`, `image_output` and `web_search`), then `estimate`. Because Google's
+implicit caching is opportunistic across replicas and leaves roughly the last 2,000 tokens uncached,
+the live Gemini check sends a ~20,000-token prompt and retries follow-up calls on the same prefix up to
+three times, passing if at least one reads 80% or more from the cache.
+
+```sh
+curl -X PUT localhost:8080/api/backends/google -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
+  "base_url": "https://generativelanguage.googleapis.com",
+  "credential_env": "IC_CREDENTIAL_GOOGLE",
+  "auth": "x-goog-api-key",
+  "formats": ["gemini"],
+  "check_models": {"gemini": "gemini-helium"},
+  "estimate": {"input": 4, "cache_read": 0.4, "cache_write": 4, "output": 20, "web_search": 0.035},
+  "position": 0
+}'
+```
+
 Make a key. The answer's `secret` is shown once.
 
 ```sh
@@ -91,20 +111,32 @@ curl localhost:8080/api/keys -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
 ## Call it
 
 Claude Code: set `ANTHROPIC_BASE_URL=http://localhost:8080` and `ANTHROPIC_API_KEY` to a key. Codex: use
-`http://localhost:8080/v1` as the `base_url` of a model provider with `wire_api = "responses"`.
+`http://localhost:8080/v1` as the `base_url` of a model provider with `wire_api = "responses"`. `agy`
+(Antigravity CLI): set
+`{"modelProvider":"gemini","customModelsConfig":{"customModels":{"helium":{"modelName":"gemini-api://gemini-helium","label":"Gemini Helium"}}}}`
+in `~/.gemini/antigravity-cli/settings.json`, `GOOGLE_GEMINI_BASE_URL=http://localhost:8080`, and
+`GEMINI_API_KEY` to a key, then run `agy --model helium`.
 
 A model can be named as its maker does, `claude-opus-5-5`, or with its backend,
 `anthropic/claude-opus-5-5` or `openrouter/claude-opus-5-5`. `GET /v1/models` lists the ones the key may
-use.
+use; `GET /v1beta/models` lists Gemini-format models in Google's shape. Caller keys for `/v1beta` are
+accepted in `x-goog-api-key` or the `key` query parameter (neither is forwarded upstream or logged).
 
 A call is refused when it could cost more than the key has left. That hold covers the request body,
-the longest answer it allows, the one-hour cache write price, any prompt-size price tier, and billed
-server tool fees. On Anthropic (where the backend does not report costs), `web_fetch` and
-`code_execution` are refused because their token or container costs cannot be bounded; `web_search`
-requires `max_uses` and holds the per-search fee plus `1 + max_uses` output turns, though search result
-input tokens cannot be bounded ahead of time and can overshoot the hold until the call settles. Calls
-whose cost is estimated (including all Anthropic calls) are marked with `cost_estimated: true` and their
-`cost_source` in `GET /api/calls`.
+the longest answer it allows (or the model's `outputTokenLimit` on Gemini when `maxOutputTokens` is
+omitted), the one-hour cache write price, any prompt-size price tier, `candidateCount`, audio/image rates,
+service tiers, and billed server tool fees. On Anthropic (where the backend does not report costs),
+`web_fetch` and `code_execution` are refused because their token or container costs cannot be bounded;
+`web_search` requires `max_uses` and holds the per-search fee plus `1 + max_uses` output turns, though
+search result input tokens cannot be bounded ahead of time and can overshoot the hold until the call
+settles. On Gemini, `cachedContent`, `fileData`, inline video, and unbounded server tools (`codeExecution`,
+`urlContext`, `googleMaps`, `fileSearch`, `computerUse`, `mcpServers`) are refused; `googleSearch` is
+allowed and holds for 5 search queries per call before settling for the number reported in the answer, so
+a call that executes more than 5 search queries can overshoot the hold until it settles. Inline PDFs are
+held as one image (5,000 tokens plus byte size) rather than Google's 1,000-page maximum, so a multi-page
+PDF can overshoot the hold until it settles. `countTokens` is free but still requires a valid key and an
+allowed model. Calls whose cost is estimated (including all Anthropic and Gemini calls) are marked with
+`cost_estimated: true` and their `cost_source` in `GET /api/calls`.
 
 ## License
 

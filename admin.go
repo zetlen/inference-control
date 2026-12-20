@@ -171,16 +171,16 @@ func (s *server) putBackend(r *http.Request) (int, any, error) {
 		return 0, nil, bad("A backend's name has lowercase letters, digits and hyphens.")
 	case err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil:
 		return 0, nil, bad("base_url is not an http or https address.")
-	case !contains([]string{"bearer", "x-api-key", "none"}, b.Auth):
-		return 0, nil, bad("auth is bearer, x-api-key or none.")
+	case !contains([]string{"bearer", "x-api-key", "x-goog-api-key", "none"}, b.Auth):
+		return 0, nil, bad("auth is bearer, x-api-key, x-goog-api-key or none.")
 	case b.Estimate == nil:
 		return 0, nil, bad("A backend needs an estimate, for models with no price of their own. It can be zero.")
 	case len(b.Formats) == 0:
 		return 0, nil, bad("A backend needs at least one format.")
 	}
 	for i, f := range b.Formats {
-		if !contains([]string{formatAnthropic, formatResponses, formatChat}, f) {
-			return 0, nil, bad("%q is not a format. Use anthropic, responses or chat.", f)
+		if !contains([]string{formatAnthropic, formatResponses, formatChat, formatGemini}, f) {
+			return 0, nil, bad("%q is not a format. Use anthropic, responses, chat or gemini.", f)
 		}
 		if slices.Index(b.Formats, f) != i {
 			return 0, nil, bad("%q is listed twice in formats.", f)
