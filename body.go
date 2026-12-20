@@ -79,19 +79,27 @@ func (f field) count() (int64, bool) {
 
 // request is what the program reads of a call before it passes the call on.
 type request struct {
-	body         []byte
-	model        string
-	modelAt      field
-	maxOutput    int64
-	images       int64 // tokens to hold for images the body links to
-	webSearches  int64 // maximum billed web searches allowed by the request
-	fast         bool  // speed: "fast" (2x token pricing)
-	usGeo        bool  // inference_geo: "us" (1.1x token pricing)
-	speed        string
-	inferenceGeo string
-	hasFallbacks bool   // request asked for server-side fallback models
-	picks        string // what can bring in another model, if anything
-	strictErr    error  // violation of the strict Anthropic allowlist (enforced when backend does not report costs)
+	body           []byte
+	model          string
+	bodyModel      string
+	modelAt        field
+	maxOutput      int64
+	hasMaxOutput   bool
+	candidateCount int64
+	thinkingBudget int64
+	images         int64 // tokens to hold for images/media the body links or embeds
+	webSearches    int64 // maximum billed web searches held for the request
+	fast           bool  // speed: "fast" or Gemini serviceTier "priority" (up to 2x token pricing)
+	flex           bool  // Gemini serviceTier "flex"
+	usGeo          bool  // inference_geo: "us" (1.1x token pricing)
+	speed          string
+	inferenceGeo   string
+	geminiSearch   bool
+	wantsImageOut  bool
+	wantsAudioOut  bool
+	hasFallbacks   bool   // request asked for server-side fallback models
+	picks          string // what can bring in another model, if anything
+	strictErr      error  // violation of the strict Anthropic allowlist (enforced when backend does not report costs)
 }
 
 // defaultMaxOutput is held back for a call that does not say how long its answer may be.
@@ -106,15 +114,17 @@ var outputFields = map[string][]string{
 }
 
 func readRequest(format string, body []byte) (request, error) {
+	if format == formatGemini {
+		return readGeminiRequest(body)
+	}
 	fields, err := topFields(body)
 	if err != nil {
 		return request{}, err
 	}
-	r := request{body: body, modelAt: fields["model"], maxOutput: defaultMaxOutput}
+	r := request{body: body, modelAt: fields["model"], maxOutput: defaultMaxOutput, candidateCount: 1}
 	if json.Unmarshal(r.modelAt.raw, &r.model) != nil || r.model == "" {
 		return request{}, fmt.Errorf("the body names no model")
 	}
-	// A backend would pick another model from this list by itself, outside the key's models.
 	if _, ok := fields["models"]; ok {
 		return request{}, fmt.Errorf("the body has a list of models; name one in \"model\"")
 	}
@@ -176,12 +186,14 @@ func readRequest(format string, body []byte) (request, error) {
 	}
 	if bound > 0 {
 		r.maxOutput = bound
+		r.hasMaxOutput = true
 	}
 	if f, ok := fields["n"]; ok && string(f.raw) != "null" {
 		n, ok := f.count()
 		if !ok || n < 1 || n > 128 {
 			return request{}, fmt.Errorf("n is not a whole number from 1 to 128")
 		}
+		r.candidateCount = n
 		r.maxOutput *= n
 	}
 	return r, nil
@@ -191,11 +203,19 @@ func readRequest(format string, body []byte) (request, error) {
 // Dense text can use up to three times more. The calls running at that moment can then take a key past
 // its limit, and they are counted in full for what the backend reports.
 func (r request) expected() usage {
-	// On Anthropic, max_tokens bounds each sampling iteration; web_search can run up to 1+max_uses iterations.
-	return usage{Input: int64(len(r.body))/3 + 1 + r.images, Output: r.maxOutput * (1 + r.webSearches), WebSearches: r.webSearches, Fast: r.fast, USGeo: r.usGeo, Speed: r.speed, InferenceGeo: r.inferenceGeo}
+	out := r.maxOutput
+	if !r.geminiSearch {
+		// On Anthropic, max_tokens bounds each sampling iteration; web_search can run up to 1+max_uses iterations.
+		out *= 1 + r.webSearches
+	}
+	return usage{Input: int64(len(r.body))/3 + 1 + r.images, Output: out, WebSearches: r.webSearches, Fast: r.fast, Flex: r.flex, USGeo: r.usGeo, Speed: r.speed, InferenceGeo: r.inferenceGeo, GeminiSearch: r.geminiSearch}
 }
 
 // most is counted when the backend does not say what the call used. No text has more tokens than bytes.
 func (r request) most() usage {
-	return usage{Input: int64(len(r.body)) + r.images, Output: r.maxOutput * (1 + r.webSearches), WebSearches: r.webSearches, Fast: r.fast, USGeo: r.usGeo, Speed: r.speed, InferenceGeo: r.inferenceGeo}
+	out := r.maxOutput
+	if !r.geminiSearch {
+		out *= 1 + r.webSearches
+	}
+	return usage{Input: int64(len(r.body)) + r.images, Output: out, WebSearches: r.webSearches, Fast: r.fast, Flex: r.flex, USGeo: r.usGeo, Speed: r.speed, InferenceGeo: r.inferenceGeo, GeminiSearch: r.geminiSearch}
 }

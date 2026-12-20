@@ -19,6 +19,7 @@ const (
 	formatAnthropic = "anthropic"
 	formatResponses = "responses"
 	formatChat      = "chat"
+	formatGemini    = "gemini"
 )
 
 // callPaths are the paths a call can have, which are the same on this server and on a backend.
@@ -68,7 +69,15 @@ func (s *server) handler() http.Handler {
 	}
 	mux.HandleFunc("GET /v1/models", s.serveModels)
 	s.adminRoutes(mux)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Handle /v1beta before ServeMux so dot-segments and percent-encoded slashes are refused rather
+		// than normalized into a redirect or rewritten into another endpoint.
+		if strings.HasPrefix(r.URL.Path, "/v1beta") || strings.Contains(r.RequestURI, "/v1beta") {
+			s.serveGemini(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // refuse answers in a shape both makers' clients read: Anthropic's reads type and error, OpenAI's reads error.message.
@@ -80,6 +89,44 @@ func (s *server) refuse(w http.ResponseWriter, err error) {
 	writeJSON(w, r.status, map[string]any{"type": "error", "error": map[string]string{"type": r.kind, "message": r.msg}})
 }
 
+// refuseGemini answers in Google's error shape (error.code, error.message, error.status).
+func (s *server) refuseGemini(w http.ResponseWriter, err error) {
+	r := refusal{500, "api_error", "The gateway failed. Its log says why."}
+	if !errors.As(err, &r) {
+		s.log.Error("request failed", "error", err)
+	}
+	writeJSON(w, r.status, map[string]any{
+		"error": map[string]any{
+			"code":    r.status,
+			"message": r.msg,
+			"status":  geminiErrorStatus(r.status),
+		},
+	})
+}
+
+func geminiErrorStatus(code int) string {
+	switch code {
+	case 400, 415:
+		return "INVALID_ARGUMENT"
+	case 401:
+		return "UNAUTHENTICATED"
+	case 402, 429:
+		return "RESOURCE_EXHAUSTED"
+	case 403:
+		return "PERMISSION_DENIED"
+	case 404:
+		return "NOT_FOUND"
+	case 405:
+		return "METHOD_NOT_ALLOWED"
+	case 502, 503:
+		return "UNAVAILABLE"
+	case 504:
+		return "DEADLINE_EXCEEDED"
+	default:
+		return "INTERNAL"
+	}
+}
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -88,11 +135,31 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 // caller returns the key a request carries.
 func (s *server) caller(r *http.Request) (key, error) {
-	secret := r.Header.Get("X-Api-Key")
+	return s.callerFrom(r, false)
+}
+
+func (s *server) callerFrom(r *http.Request, allowGoogle bool) (key, error) {
+	secret := ""
+	if allowGoogle {
+		if qk := r.URL.Query()["key"]; len(qk) > 1 {
+			return key{}, refusal{400, "invalid_request_error", "Send only one key query parameter."}
+		} else if len(qk) == 1 {
+			secret = qk[0]
+		}
+		if h := r.Header.Get("X-Goog-Api-Key"); h != "" {
+			secret = h
+		}
+	}
+	if h := r.Header.Get("X-Api-Key"); h != "" {
+		secret = h
+	}
 	if b, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
 		secret = b
 	}
 	if secret == "" {
+		if allowGoogle {
+			return key{}, refusal{401, "authentication_error", "Send a key in x-goog-api-key or the key query parameter."}
+		}
 		return key{}, refusal{401, "authentication_error", "Send a key as \"Authorization: Bearer KEY\" or \"x-api-key: KEY\"."}
 	}
 	k, err := s.store.keyBySecret(r.Context(), secret)
@@ -124,9 +191,12 @@ func (s *server) authorize(h http.Header, b backend) error {
 	if secret == "" {
 		return fmt.Errorf("the variable %s is not set", b.CredentialEnv)
 	}
-	if b.Auth == "x-api-key" {
+	switch b.Auth {
+	case "x-api-key":
 		h.Set("X-Api-Key", secret)
-	} else {
+	case "x-goog-api-key":
+		h.Set("X-Goog-Api-Key", secret)
+	default:
 		h.Set("Authorization", "Bearer "+secret)
 	}
 	return nil
@@ -135,7 +205,7 @@ func (s *server) authorize(h http.Header, b backend) error {
 // notForwarded are the headers that belong to one connection, the caller's credentials, and
 // Accept-Encoding: the transport asks for compression itself, so the answer arrives here readable.
 var notForwarded = []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
-	"Authorization", "X-Api-Key", "Cookie", "Accept-Encoding", "Content-Length"}
+	"Authorization", "X-Api-Key", "X-Goog-Api-Key", "Cookie", "Accept-Encoding", "Content-Length"}
 
 func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string) {
 	k, err := s.caller(r)
@@ -228,15 +298,24 @@ type outcome struct {
 }
 
 func (s *server) forward(ctx context.Context, w http.ResponseWriter, r *http.Request, q request, c call, to route) outcome {
+	return s.forwardAt(ctx, w, r, q, c, to, "")
+}
+
+func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.Request, q request, c call, to route, upstreamSuffix string) outcome {
 	body := q.body
-	if to.model != q.model {
+	if c.Format != formatGemini && to.model != q.model {
 		body = q.modelAt.replace(body, to.model)
 	}
-	url := to.backend.BaseURL + r.URL.Path
-	if r.URL.RawQuery != "" {
-		url += "?" + r.URL.RawQuery
+	var targetURL string
+	if c.Format == formatGemini {
+		targetURL = to.backend.BaseURL + upstreamSuffix
+	} else {
+		targetURL = to.backend.BaseURL + r.URL.Path
+		if r.URL.RawQuery != "" {
+			targetURL += "?" + r.URL.RawQuery
+		}
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err == nil {
 		req.Header = r.Header.Clone()
 		for _, conn := range req.Header.Values("Connection") {
@@ -255,13 +334,22 @@ func (s *server) forward(ctx context.Context, w http.ResponseWriter, r *http.Req
 		err = s.authorize(req.Header, to.backend)
 	}
 	if err != nil {
-		s.refuse(w, err)
+		if c.Format == formatGemini {
+			s.refuseGemini(w, err)
+		} else {
+			s.refuse(w, err)
+		}
 		return outcome{notRun: true}
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
 		s.log.Warn("the backend did not answer", "call", c.ID, "backend", to.backend.Name, "error", err)
-		s.refuse(w, refusal{502, "api_error", to.backend.Name + " did not answer."})
+		apiErr := refusal{502, "api_error", to.backend.Name + " did not answer."}
+		if c.Format == formatGemini {
+			s.refuseGemini(w, apiErr)
+		} else {
+			s.refuse(w, apiErr)
+		}
 		// When the connection was never made, the backend did nothing. After that, it may have.
 		var op *net.OpError
 		return outcome{notRun: errors.As(err, &op) && op.Op == "dial"}
@@ -444,4 +532,255 @@ func (s *server) watchBackends(ctx context.Context, every time.Duration) {
 			s.checkDue(ctx)
 		}
 	}
+}
+
+// rawRequestPath returns the raw path portion before any query string so ServeMux/URL cleaning cannot
+// disguise dot-segments or percent-encoded slashes.
+func rawRequestPath(r *http.Request) string {
+	if r.RequestURI != "" && strings.HasPrefix(r.RequestURI, "/") {
+		p, _, _ := strings.Cut(r.RequestURI, "?")
+		return p
+	}
+	if r.URL.RawPath != "" {
+		return r.URL.RawPath
+	}
+	return r.URL.Path
+}
+
+func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
+	rawPath := rawRequestPath(r)
+	if strings.Contains(rawPath, "%") {
+		s.refuseGemini(w, refusal{400, "invalid_request_error", "Percent-encoded characters are not allowed in Gemini paths."})
+		return
+	}
+	if rawPath == "/v1beta/models" {
+		if r.Method != "GET" {
+			s.refuseGemini(w, refusal{405, "invalid_request_error", "GET is required for /v1beta/models."})
+			return
+		}
+		for param := range r.URL.Query() {
+			switch param {
+			case "key", "pageSize", "pageToken":
+			default:
+				s.refuseGemini(w, refusal{400, "invalid_request_error", fmt.Sprintf("Query parameter %q is not supported.", param)})
+				return
+			}
+		}
+		s.serveGeminiModels(w, r)
+		return
+	}
+	rest, ok := strings.CutPrefix(rawPath, "/v1beta/models/")
+	if !ok {
+		s.refuseGemini(w, refusal{404, "not_found_error", "This Gemini endpoint is not supported."})
+		return
+	}
+	modelPart, action, hasColon := strings.Cut(rest, ":")
+	if !hasColon || !validGeminiModelID(modelPart) {
+		s.refuseGemini(w, refusal{404, "not_found_error", "This Gemini endpoint is not supported."})
+		return
+	}
+	if action != "generateContent" && action != "streamGenerateContent" && action != "countTokens" {
+		s.refuseGemini(w, refusal{404, "not_found_error", "This Gemini method is not supported."})
+		return
+	}
+	if r.Method != "POST" {
+		s.refuseGemini(w, refusal{405, "invalid_request_error", "POST is required for " + action + "."})
+		return
+	}
+	upstreamSuffix := "/v1beta/models/"
+	altSSE := false
+	for param, vals := range r.URL.Query() {
+		switch param {
+		case "key":
+		case "alt":
+			if action != "streamGenerateContent" || len(vals) != 1 || vals[0] != "sse" {
+				s.refuseGemini(w, refusal{400, "invalid_request_error", "Only alt=sse is supported on streamGenerateContent."})
+				return
+			}
+			altSSE = true
+		default:
+			s.refuseGemini(w, refusal{400, "invalid_request_error", fmt.Sprintf("Query parameter %q is not supported.", param)})
+			return
+		}
+	}
+
+	k, err := s.callerFrom(r, true)
+	if err != nil {
+		s.refuseGemini(w, err)
+		return
+	}
+	if e := r.Header.Get("Content-Encoding"); e != "" {
+		s.refuseGemini(w, refusal{415, "invalid_request_error", "Send the body without " + e + " compression."})
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		s.refuseGemini(w, refusal{400, "invalid_request_error", "Cannot read the body: " + err.Error()})
+		return
+	}
+	if action == "countTokens" {
+		s.serveGeminiCountTokens(w, r, k, modelPart, body)
+		return
+	}
+
+	q, err := readRequest(formatGemini, body)
+	if err != nil {
+		s.refuseGemini(w, refusal{400, "invalid_request_error", err.Error()})
+		return
+	}
+	q.model = modelPart
+	if q.bodyModel != "" && !sameModel(strings.TrimPrefix(q.bodyModel, "models/"), modelPart) {
+		s.refuseGemini(w, refusal{400, "invalid_request_error", "The model in the body does not match the model in the URL path."})
+		return
+	}
+	to, err := s.route(r.Context(), k, formatGemini, modelPart)
+	if err != nil {
+		s.refuseGemini(w, err)
+		return
+	}
+	if !validGeminiModelID(to.model) {
+		s.refuseGemini(w, refusal{500, "api_error", "The routed model name is not valid."})
+		return
+	}
+	if len(k.Models) > 0 && q.picks != "" {
+		s.refuseGemini(w, refusal{403, "permission_error", "This key is limited to certain models, so it cannot use " + q.picks + "."})
+		return
+	}
+	if to.price.free() && !k.limitsTokens() {
+		s.refuseGemini(w, refusal{403, "permission_error", to.model + " costs nothing, so a limit in dollars never stops it. This key needs a limit in tokens to use it."})
+		return
+	}
+	if !q.hasMaxOutput {
+		if to.outputTokenLimit <= 0 {
+			s.refuseGemini(w, refusal{400, "invalid_request_error", "The request sets no maxOutputTokens and the model lists no outputTokenLimit, so its output cannot be bounded."})
+			return
+		}
+		q.maxOutput = max(to.outputTokenLimit, q.thinkingBudget) * q.candidateCount
+	}
+	if q.wantsImageOut {
+		q.maxOutput = max(q.maxOutput, geminiImageTokens*q.candidateCount)
+	}
+
+	upstreamSuffix += to.model + ":" + action
+	if altSSE {
+		upstreamSuffix += "?alt=sse"
+	}
+	dearest := to.price.dearest()
+	expected := q.expected()
+	kid := k.ID
+	c := call{KeyID: &kid, Format: formatGemini, ModelAsked: modelPart, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
+	if c.ID, err = s.store.hold(r.Context(), c, s.now()); err != nil {
+		s.refuseGemini(w, err)
+		return
+	}
+	s.running.Add(1)
+	defer s.running.Done()
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), maxCall)
+	defer cancel()
+	o := s.forwardAt(ctx, w, r, q, c, to, upstreamSuffix)
+	if q.fast && !o.Fast && o.Speed == "" {
+		o.Fast = true
+		o.Speed = q.speed
+	}
+	c.Tokens, c.Cost = q.most().total(), dearest.cost(q.most())
+	s.finish(ctx, c, to, o)
+}
+
+func (s *server) serveGeminiCountTokens(w http.ResponseWriter, r *http.Request, k key, modelPart string, body []byte) {
+	fields, err := geminiFields(body)
+	if err != nil {
+		s.refuseGemini(w, refusal{400, "invalid_request_error", err.Error()})
+		return
+	}
+	if f, ok := fields["cachedContent"]; ok && !isNullRaw(f.raw) {
+		s.refuseGemini(w, refusal{400, "invalid_request_error", "cachedContent is not supported."})
+		return
+	}
+	to, err := s.route(r.Context(), k, formatGemini, modelPart)
+	if err != nil {
+		s.refuseGemini(w, err)
+		return
+	}
+	if !validGeminiModelID(to.model) {
+		s.refuseGemini(w, refusal{500, "api_error", "The routed model name is not valid."})
+		return
+	}
+	targetURL := to.backend.BaseURL + "/v1beta/models/" + to.model + ":countTokens"
+	req, err := http.NewRequestWithContext(r.Context(), "POST", targetURL, bytes.NewReader(body))
+	if err == nil {
+		req.Header = r.Header.Clone()
+		for _, conn := range req.Header.Values("Connection") {
+			for h := range strings.SplitSeq(conn, ",") {
+				if h = strings.TrimSpace(h); h != "" {
+					req.Header.Del(h)
+				}
+			}
+		}
+		for _, h := range notForwarded {
+			req.Header.Del(h)
+		}
+		err = s.authorize(req.Header, to.backend)
+	}
+	if err != nil {
+		s.refuseGemini(w, err)
+		return
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		s.log.Warn("the backend did not answer", "backend", to.backend.Name, "error", err)
+		s.refuseGemini(w, refusal{502, "api_error", to.backend.Name + " did not answer."})
+		return
+	}
+	defer resp.Body.Close()
+	for n, v := range resp.Header {
+		w.Header()[n] = v
+	}
+	for _, h := range []string{"Connection", "Keep-Alive", "Transfer-Encoding", "Set-Cookie"} {
+		w.Header().Del(h)
+	}
+	w.Header().Set("X-Inference-Backend", to.backend.Name)
+	w.Header().Set("X-Inference-Model", to.model)
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(w, resp.Body)
+}
+
+func (s *server) serveGeminiModels(w http.ResponseWriter, r *http.Request) {
+	k, err := s.callerFrom(r, true)
+	if err != nil {
+		s.refuseGemini(w, err)
+		return
+	}
+	backends, err := s.store.backends(r.Context())
+	if err != nil {
+		s.refuseGemini(w, err)
+		return
+	}
+	var out []json.RawMessage
+	seen := map[string]bool{}
+	for _, b := range backends {
+		if !contains(b.Formats, formatGemini) || (len(k.Backends) > 0 && !contains(k.Backends, b.Name)) {
+			continue
+		}
+		models, err := s.modelsOf(r.Context(), b, time.Hour)
+		if err != nil {
+			continue
+		}
+		for _, m := range models {
+			if !k.allows(m.ID) || seen[m.ID] {
+				continue
+			}
+			seen[m.ID] = true
+			if len(m.geminiRaw) > 0 {
+				out = append(out, m.geminiRaw)
+			} else {
+				b, _ := json.Marshal(map[string]any{"name": "models/" + m.ID})
+				out = append(out, b)
+			}
+		}
+	}
+	if out == nil {
+		out = []json.RawMessage{}
+	}
+	writeJSON(w, 200, map[string]any{"models": out})
 }

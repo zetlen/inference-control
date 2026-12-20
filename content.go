@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 )
@@ -483,4 +484,471 @@ func anthropicTool(raw json.RawMessage) (int64, error) {
 	default:
 		return 0, fmt.Errorf("tool type %q is not supported on this backend because its cost cannot be bounded", kind)
 	}
+}
+
+// geminiSearchHold is the number of Google Search grounding queries held per call when googleSearch
+// is enabled, because Gemini's request has no max_uses cap.
+const geminiSearchHold = 5
+
+// geminiImageTokens is the token count of an 8K generated image (the largest documented Gemini image output).
+const geminiImageTokens = 11_340
+
+// geminiKeyMap maps snake_case Gemini REST JSON keys to their canonical camelCase names so both
+// spellings are validated identically and duplicate mixed-case keys are refused.
+var geminiKeyMap = map[string]string{
+	"system_instruction":                   "systemInstruction",
+	"tool_config":                          "toolConfig",
+	"safety_settings":                      "safetySettings",
+	"generation_config":                    "generationConfig",
+	"cached_content":                       "cachedContent",
+	"service_tier":                         "serviceTier",
+	"continuation_token":                   "continuationToken",
+	"cache_control":                        "cacheControl",
+	"include_server_side_tool_invocations": "includeServerSideToolInvocations",
+	"max_output_tokens":                    "maxOutputTokens",
+	"candidate_count":                      "candidateCount",
+	"stop_sequences":                       "stopSequences",
+	"top_p":                                "topP",
+	"top_k":                                "topK",
+	"response_mime_type":                   "responseMimeType",
+	"response_schema":                      "responseSchema",
+	"response_json_schema":                 "responseJsonSchema",
+	"presence_penalty":                     "presencePenalty",
+	"frequency_penalty":                    "frequencyPenalty",
+	"response_logprobs":                    "responseLogprobs",
+	"enable_enhanced_civic_answers":        "enableEnhancedCivicAnswers",
+	"response_modalities":                  "responseModalities",
+	"speech_config":                        "speechConfig",
+	"thinking_config":                      "thinkingConfig",
+	"image_config":                         "imageConfig",
+	"media_resolution":                     "mediaResolution",
+	"enable_affective_dialog":              "enableAffectiveDialog",
+	"response_format":                      "responseFormat",
+	"translation_config":                   "translationConfig",
+	"audio_transcription_config":           "audioTranscriptionConfig",
+	"property_ordering":                    "propertyOrdering",
+	"include_thoughts":                     "includeThoughts",
+	"thinking_budget":                      "thinkingBudget",
+	"thinking_level":                       "thinkingLevel",
+	"function_declarations":                "functionDeclarations",
+	"google_search":                        "googleSearch",
+	"google_search_retrieval":              "googleSearchRetrieval",
+	"code_execution":                       "codeExecution",
+	"computer_use":                         "computerUse",
+	"url_context":                          "urlContext",
+	"file_search":                          "fileSearch",
+	"mcp_servers":                          "mcpServers",
+	"google_maps":                          "googleMaps",
+	"inline_data":                          "inlineData",
+	"file_data":                            "fileData",
+	"function_call":                        "functionCall",
+	"function_response":                    "functionResponse",
+	"executable_code":                      "executableCode",
+	"code_execution_result":                "codeExecutionResult",
+	"thought_signature":                    "thoughtSignature",
+	"mime_type":                            "mimeType",
+	"file_uri":                             "fileUri",
+	"parameters_json_schema":               "parametersJsonSchema",
+	"response_json_schema_ref":             "responseJsonSchemaRef",
+}
+
+// geminiFields parses a JSON object without modifying any byte, canonicalizing snake_case keys and
+// rejecting duplicate keys (including camelCase/snake_case or case-variant collisions).
+func geminiFields(raw json.RawMessage) (map[string]field, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil, fmt.Errorf("the body is not a JSON object")
+	}
+	fields := map[string]field{}
+	lower := map[string]string{}
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("the body is not valid JSON: %w", err)
+		}
+		name := t.(string)
+		canon := name
+		if mapped, ok := geminiKeyMap[name]; ok {
+			canon = mapped
+		}
+		if _, twice := fields[canon]; twice {
+			return nil, fmt.Errorf("the body has %q twice", name)
+		}
+		lk := strings.ToLower(canon)
+		if prev, clash := lower[lk]; clash && prev != canon {
+			return nil, fmt.Errorf("the body has %q; spell it %q", name, prev)
+		}
+		lower[lk] = canon
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, fmt.Errorf("the body is not valid JSON: %w", err)
+		}
+		end := int(dec.InputOffset())
+		fields[canon] = field{val, end - len(val), end}
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, fmt.Errorf("the body is not valid JSON: %w", err)
+	}
+	if dec.More() {
+		return nil, fmt.Errorf("the body has more than one JSON value")
+	}
+	return fields, nil
+}
+
+var geminiTopFields = map[string]bool{
+	"model":             true,
+	"contents":          true,
+	"systemInstruction": true,
+	"tools":             true,
+	"toolConfig":        true,
+	"safetySettings":    true,
+	"generationConfig":  true,
+	"serviceTier":       true,
+	"cacheControl":      true,
+	"labels":            true,
+	"store":             true,
+}
+
+var geminiGenConfigFields = map[string]bool{
+	"stopSequences":              true,
+	"maxOutputTokens":            true,
+	"candidateCount":             true,
+	"temperature":                true,
+	"topP":                       true,
+	"topK":                       true,
+	"seed":                       true,
+	"responseMimeType":           true,
+	"responseSchema":             true,
+	"responseJsonSchema":         true,
+	"presencePenalty":            true,
+	"frequencyPenalty":           true,
+	"responseLogprobs":           true,
+	"logprobs":                   true,
+	"enableEnhancedCivicAnswers": true,
+	"responseModalities":         true,
+	"speechConfig":               true,
+	"thinkingConfig":             true,
+	"imageConfig":                true,
+	"mediaResolution":            true,
+	"propertyOrdering":           true,
+}
+
+func isNullRaw(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || string(trimmed) == "null"
+}
+
+func readGeminiRequest(body []byte) (request, error) {
+	fields, err := geminiFields(body)
+	if err != nil {
+		return request{}, err
+	}
+	r := request{body: body, candidateCount: 1, geminiSearch: true}
+	if f, ok := fields["cachedContent"]; ok && !isNullRaw(f.raw) {
+		return request{}, fmt.Errorf("cachedContent is not supported; send the full prompt so implicit caching can apply")
+	}
+	for name, f := range fields {
+		if isNullRaw(f.raw) {
+			continue
+		}
+		if !geminiTopFields[name] {
+			return request{}, fmt.Errorf("field %q is not supported because its cost cannot be bounded", name)
+		}
+	}
+	if f, ok := fields["model"]; ok && !isNullRaw(f.raw) {
+		var m string
+		if json.Unmarshal(f.raw, &m) != nil {
+			return request{}, fmt.Errorf("model must be a string")
+		}
+		r.bodyModel = m
+	}
+	if f, ok := fields["serviceTier"]; ok && !isNullRaw(f.raw) {
+		var tier string
+		if json.Unmarshal(f.raw, &tier) != nil {
+			return request{}, fmt.Errorf("serviceTier must be a string")
+		}
+		switch strings.ToLower(tier) {
+		case "", "unspecified", "standard":
+			r.speed = "standard"
+		case "flex":
+			r.speed = "flex"
+			r.flex = true
+		case "priority":
+			r.speed = "priority"
+			r.fast = true
+		default:
+			return request{}, fmt.Errorf("serviceTier %q is not supported; use standard, flex or priority", tier)
+		}
+	}
+	if f, ok := fields["contents"]; ok && !isNullRaw(f.raw) {
+		mediaTokens, err := geminiContentsMedia(f.raw)
+		if err != nil {
+			return request{}, err
+		}
+		r.images += mediaTokens
+	}
+	if f, ok := fields["systemInstruction"]; ok && !isNullRaw(f.raw) {
+		mediaTokens, err := geminiContentMedia(f.raw)
+		if err != nil {
+			return request{}, err
+		}
+		r.images += mediaTokens
+	}
+	if f, ok := fields["tools"]; ok && !isNullRaw(f.raw) {
+		searches, picks, err := geminiToolsCheck(f.raw)
+		if err != nil {
+			return request{}, err
+		}
+		r.webSearches = searches
+		r.picks = picks
+	}
+	if f, ok := fields["generationConfig"]; ok && !isNullRaw(f.raw) {
+		if err := parseGeminiGenConfig(f.raw, &r); err != nil {
+			return request{}, err
+		}
+	}
+	if r.picks == "" {
+		for _, name := range []string{"toolConfig", "safetySettings", "cacheControl", "labels"} {
+			if f, ok := fields[name]; ok && !isNullRaw(f.raw) && settingPicksModel(f.raw) {
+				r.picks = name
+				break
+			}
+		}
+	}
+	return r, nil
+}
+
+func parseGeminiGenConfig(raw json.RawMessage, r *request) error {
+	gc, err := geminiFields(raw)
+	if err != nil {
+		return fmt.Errorf("generationConfig cannot be read: %w", err)
+	}
+	for name, f := range gc {
+		if isNullRaw(f.raw) {
+			continue
+		}
+		if !geminiGenConfigFields[name] {
+			return fmt.Errorf("generationConfig.%s is not supported because its cost cannot be bounded", name)
+		}
+	}
+	if f, ok := gc["maxOutputTokens"]; ok && !isNullRaw(f.raw) {
+		n, ok := f.count()
+		if !ok || n < 1 {
+			return fmt.Errorf("maxOutputTokens must be a positive whole number")
+		}
+		r.maxOutput = n
+		r.hasMaxOutput = true
+	}
+	if f, ok := gc["candidateCount"]; ok && !isNullRaw(f.raw) {
+		n, ok := f.count()
+		if !ok || n < 1 || n > 8 {
+			return fmt.Errorf("candidateCount must be a whole number from 1 to 8")
+		}
+		r.candidateCount = n
+	}
+	if f, ok := gc["responseModalities"]; ok && !isNullRaw(f.raw) {
+		var mods []string
+		if first(f.raw) != '[' || json.Unmarshal(f.raw, &mods) != nil {
+			return fmt.Errorf("responseModalities must be an array of strings")
+		}
+		for _, m := range mods {
+			switch strings.ToUpper(m) {
+			case "", "MODALITY_UNSPECIFIED", "TEXT":
+			case "IMAGE":
+				r.wantsImageOut = true
+			case "AUDIO":
+				r.wantsAudioOut = true
+			default:
+				return fmt.Errorf("responseModality %q is not supported because its cost cannot be bounded", m)
+			}
+		}
+	}
+	if f, ok := gc["imageConfig"]; ok && !isNullRaw(f.raw) {
+		r.wantsImageOut = true
+	}
+	if f, ok := gc["speechConfig"]; ok && !isNullRaw(f.raw) {
+		r.wantsAudioOut = true
+	}
+	if f, ok := gc["thinkingConfig"]; ok && !isNullRaw(f.raw) {
+		tc, err := geminiFields(f.raw)
+		if err != nil {
+			return fmt.Errorf("thinkingConfig cannot be read: %w", err)
+		}
+		for name, tf := range tc {
+			if isNullRaw(tf.raw) {
+				continue
+			}
+			switch name {
+			case "includeThoughts":
+				var b bool
+				if json.Unmarshal(tf.raw, &b) != nil {
+					return fmt.Errorf("thinkingConfig.includeThoughts must be a boolean")
+				}
+			case "thinkingBudget":
+				var n float64
+				if json.Unmarshal(tf.raw, &n) != nil || n < -1 || n > 1e12 || n != math.Trunc(n) {
+					return fmt.Errorf("thinkingConfig.thinkingBudget must be a whole number >= -1")
+				}
+				if n > 0 {
+					r.thinkingBudget = int64(n)
+				}
+			case "thinkingLevel":
+				var lvl string
+				if json.Unmarshal(tf.raw, &lvl) != nil {
+					return fmt.Errorf("thinkingConfig.thinkingLevel must be a string")
+				}
+				switch strings.ToUpper(lvl) {
+				case "", "THINKING_LEVEL_UNSPECIFIED", "MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH":
+				default:
+					return fmt.Errorf("thinkingConfig.thinkingLevel %q is not supported", lvl)
+				}
+			default:
+				return fmt.Errorf("thinkingConfig.%s is not supported", name)
+			}
+		}
+	}
+	if r.hasMaxOutput {
+		r.maxOutput *= r.candidateCount
+	}
+	return nil
+}
+
+func geminiContentsMedia(raw json.RawMessage) (int64, error) {
+	var items []json.RawMessage
+	if first(raw) != '[' || json.Unmarshal(raw, &items) != nil {
+		return 0, fmt.Errorf("contents must be a JSON array")
+	}
+	var sum int64
+	for _, item := range items {
+		n, err := geminiContentMedia(item)
+		if err != nil {
+			return 0, err
+		}
+		sum += n
+	}
+	return sum, nil
+}
+
+func geminiContentMedia(raw json.RawMessage) (int64, error) {
+	c, err := geminiFields(raw)
+	if err != nil {
+		return 0, fmt.Errorf("content cannot be read: %w", err)
+	}
+	pf, ok := c["parts"]
+	if !ok || isNullRaw(pf.raw) {
+		return 0, nil
+	}
+	var parts []json.RawMessage
+	if first(pf.raw) != '[' || json.Unmarshal(pf.raw, &parts) != nil {
+		return 0, fmt.Errorf("content.parts must be a JSON array")
+	}
+	var sum int64
+	for _, p := range parts {
+		n, err := geminiPartMedia(p)
+		if err != nil {
+			return 0, err
+		}
+		sum += n
+	}
+	return sum, nil
+}
+
+func geminiPartMedia(raw json.RawMessage) (int64, error) {
+	pf, err := geminiFields(raw)
+	if err != nil {
+		return 0, fmt.Errorf("a content part cannot be read: %w", err)
+	}
+	if f, ok := pf["fileData"]; ok && !isNullRaw(f.raw) {
+		return 0, fmt.Errorf("fileData references are not supported because their token count cannot be bounded; send inlineData instead")
+	}
+	var sum int64
+	if f, ok := pf["inlineData"]; ok && !isNullRaw(f.raw) {
+		in, err := geminiFields(f.raw)
+		if err != nil {
+			return 0, fmt.Errorf("inlineData cannot be read: %w", err)
+		}
+		mime := strings.ToLower(text(in["mimeType"].raw))
+		switch {
+		case strings.HasPrefix(mime, "video/"):
+			return 0, fmt.Errorf("inline video (%s) is not supported because video token count cannot be bounded from byte size", mime)
+		case strings.HasPrefix(mime, "audio/"):
+			// Audio tokenizes by duration, not compressed bytes; hold at least 1 token per base64 byte.
+			sum += int64(len(in["data"].raw))
+		case strings.HasPrefix(mime, "text/"):
+		default:
+			sum += imageTokens
+		}
+	}
+	if f, ok := pf["functionResponse"]; ok && !isNullRaw(f.raw) {
+		fr, err := geminiFields(f.raw)
+		if err != nil {
+			return 0, fmt.Errorf("functionResponse cannot be read: %w", err)
+		}
+		if rp, ok := fr["parts"]; ok && !isNullRaw(rp.raw) {
+			var sub []json.RawMessage
+			if first(rp.raw) != '[' || json.Unmarshal(rp.raw, &sub) != nil {
+				return 0, fmt.Errorf("functionResponse.parts must be a JSON array")
+			}
+			for _, sp := range sub {
+				n, err := geminiPartMedia(sp)
+				if err != nil {
+					return 0, err
+				}
+				sum += n
+			}
+		}
+	}
+	return sum, nil
+}
+
+func geminiToolsCheck(raw json.RawMessage) (int64, string, error) {
+	var tools []json.RawMessage
+	if first(raw) != '[' || json.Unmarshal(raw, &tools) != nil {
+		return 0, "", fmt.Errorf("tools must be a JSON array")
+	}
+	var searches int64
+	var picks string
+	for _, t := range tools {
+		tf, err := geminiFields(t)
+		if err != nil {
+			return 0, "", fmt.Errorf("a tool cannot be read: %w", err)
+		}
+		for name, f := range tf {
+			if isNullRaw(f.raw) {
+				continue
+			}
+			switch name {
+			case "functionDeclarations":
+				var decls []json.RawMessage
+				if first(f.raw) != '[' || json.Unmarshal(f.raw, &decls) != nil {
+					return 0, "", fmt.Errorf("functionDeclarations must be a JSON array")
+				}
+				for _, d := range decls {
+					df, err := geminiFields(d)
+					if err != nil {
+						return 0, "", fmt.Errorf("a function declaration cannot be read: %w", err)
+					}
+					for k, v := range df {
+						switch k {
+						case "parameters", "parametersJsonSchema", "response", "responseJsonSchema":
+						default:
+							if aboutModel(k) || settingPicksModel(v.raw) {
+								picks = "a tool with its own model"
+							}
+						}
+					}
+				}
+			case "googleSearch", "googleSearchRetrieval":
+				if searches == 0 {
+					searches = geminiSearchHold
+				}
+				if settingPicksModel(f.raw) {
+					picks = "a tool with its own model"
+				}
+			default:
+				return 0, "", fmt.Errorf("tool %q is not supported because its cost cannot be bounded", name)
+			}
+		}
+	}
+	return searches, picks, nil
 }

@@ -516,6 +516,7 @@ func start(t *testing.T, h http.HandlerFunc) *setup {
 			"IC_CREDENTIAL_FAKE":       "backend-secret",
 			"IC_CREDENTIAL_OPENROUTER": "openrouter-secret",
 			"IC_CREDENTIAL_ANTHROPIC":  "anthropic-secret",
+			"IC_CREDENTIAL_GOOGLE":     "google-secret",
 			"IC_ADMIN_TOKEN":           testAdmin,
 		}[n]
 	}

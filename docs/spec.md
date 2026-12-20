@@ -34,7 +34,7 @@ call the same API, and the server renders nothing.
 |---|---|---|
 | OpenRouter | Anthropic, Responses, Chat | Reported by OpenRouter |
 | Anthropic | Anthropic | Estimated from tokens |
-| Gemini | Gemini, Chat | Estimated from tokens |
+| Gemini | Gemini | Estimated from tokens |
 | Local | What the server speaks | Set by an administrator, zero allowed |
 
 OpenRouter publishes a price for each model it lists. The gateway uses that price as the estimate for
@@ -89,9 +89,8 @@ paid backend.
 | Protects | Check | Refused when |
 |---|---|---|
 | Proper inference | A streamed conversation with a tool call and its result | The stream breaks, or the tool call or its result is lost |
-| Caching | The same conversation, one turn longer | A cached token costs less than another input token, and the second call does not read most of the first from the cache |
+| Caching | The same conversation, one turn longer | A cached token costs less than another input token, and the second call does not read most of the first from the cache (Gemini retries up to three follow-up calls on the same prefix because its implicit cache is opportunistic) |
 | Limits on callers | The reported usage | The backend reports no token usage, because then no limit can hold |
-| Auditability | The record of both calls | A field below is missing |
 
 When several backends serve one model, an administrator puts the backends in order. The gateway never
 picks at random.
