@@ -441,9 +441,9 @@ func (s *server) sendCheck(ctx context.Context, format, asked string, body []byt
 		return checkResult{}, fmt.Errorf("proper inference: call %d %v", n, err)
 	}
 
-	dearest := to.price.dearest()
 	started := s.now()
 	most := q.most()
+	dearest := to.price.dearest(most.promptTokens())
 	c := call{
 		StartedAt:  started,
 		Format:     format,

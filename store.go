@@ -295,20 +295,101 @@ func (s *store) settle(ctx context.Context, c call) error {
 	return err
 }
 
+const callColumns = `id, key_id, started_at, ended_at, format, model_asked, model_sent, model_answered, backend, program, status,
+	input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, output_tokens, web_searches, speed, inference_geo,
+	tokens, cost_nano, cost_source`
+
+func scanCall(row pgx.CollectableRow) (c call, err error) {
+	var cost int64
+	err = row.Scan(&c.ID, &c.KeyID, &c.StartedAt, &c.EndedAt, &c.Format, &c.ModelAsked, &c.ModelSent, &c.ModelAnswered, &c.Backend, &c.Program, &c.Status,
+		&c.Input, &c.CacheRead, &c.CacheWrite, &c.CacheWrite1h, &c.Output, &c.WebSearches, &c.Speed, &c.InferenceGeo, &c.Tokens, &cost, &c.CostSource)
+	c.Cost = usd(cost)
+	c.CostEstimated = isEstimate(c.CostSource)
+	return
+}
+
 // calls returns the newest calls, before the id given when it is above zero.
 func (s *store) calls(ctx context.Context, keyID, before int64, n int) ([]call, error) {
-	rows, _ := s.db.Query(ctx, `SELECT id, key_id, started_at, ended_at, format, model_asked, model_sent, model_answered, backend, program, status,
-		input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, output_tokens, web_searches, speed, inference_geo,
-		tokens, cost_nano, cost_source FROM calls
+	rows, _ := s.db.Query(ctx, `SELECT `+callColumns+` FROM calls
 		WHERE ($1 = 0 OR key_id = $1) AND ($2 = 0 OR id < $2) ORDER BY id DESC LIMIT $3`, keyID, before, n)
-	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (c call, err error) {
-		var cost int64
-		err = row.Scan(&c.ID, &c.KeyID, &c.StartedAt, &c.EndedAt, &c.Format, &c.ModelAsked, &c.ModelSent, &c.ModelAnswered, &c.Backend, &c.Program, &c.Status,
-			&c.Input, &c.CacheRead, &c.CacheWrite, &c.CacheWrite1h, &c.Output, &c.WebSearches, &c.Speed, &c.InferenceGeo, &c.Tokens, &cost, &c.CostSource)
-		c.Cost = usd(cost)
-		c.CostEstimated = isEstimate(c.CostSource)
-		return
-	})
+	c, err := pgx.CollectRows(rows, scanCall)
+	if err == nil && c == nil {
+		c = []call{}
+	}
+	return c, err
+}
+
+// settledCall returns one settled call belonging to keyID.
+func (s *store) settledCall(ctx context.Context, keyID, id int64) (call, error) {
+	rows, _ := s.db.Query(ctx, `SELECT `+callColumns+` FROM calls
+		WHERE id = $1 AND key_id = $2 AND ended_at IS NOT NULL`, id, keyID)
+	return pgx.CollectExactlyOneRow(rows, scanCall)
+}
+
+type keyLimitStatus struct {
+	Period          string     `json:"period"`
+	USD             *usd       `json:"usd,omitempty"`
+	SpentUSD        *usd       `json:"spent_usd,omitempty"`
+	RemainingUSD    *usd       `json:"remaining_usd,omitempty"`
+	Tokens          *int64     `json:"tokens,omitempty"`
+	SpentTokens     *int64     `json:"spent_tokens,omitempty"`
+	RemainingTokens *int64     `json:"remaining_tokens,omitempty"`
+	ResetsAt        *time.Time `json:"resets_at,omitempty"`
+}
+
+type keyStatus struct {
+	ID           int64            `json:"id"`
+	Name         string           `json:"name"`
+	Limits       []keyLimitStatus `json:"limits"`
+	RemainingUSD *usd             `json:"remaining_usd"`
+}
+
+// keyStatus returns a key's limits with current spend (including in-flight holds) and remaining room.
+func (s *store) keyStatus(ctx context.Context, k key, now time.Time) (keyStatus, error) {
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return keyStatus{}, err
+	}
+	defer tx.Rollback(ctx)
+	out := keyStatus{
+		ID:     k.ID,
+		Name:   k.Name,
+		Limits: make([]keyLimitStatus, 0, len(k.Limits)),
+	}
+	for _, l := range k.Limits {
+		from, to := l.window(now)
+		var tokens, cost int64
+		if err := tx.QueryRow(ctx, "SELECT coalesce(sum(tokens), 0)::bigint, coalesce(sum(cost_nano), 0)::bigint FROM calls WHERE key_id = $1 AND started_at >= $2", k.ID, from).Scan(&tokens, &cost); err != nil {
+			return keyStatus{}, err
+		}
+		ls := keyLimitStatus{Period: l.Period}
+		if !to.IsZero() {
+			reset := to.UTC()
+			ls.ResetsAt = &reset
+		}
+		if l.USD != nil {
+			limitUSD := *l.USD
+			spent := usd(cost)
+			rem := max(limitUSD-spent, 0)
+			ls.USD = &limitUSD
+			ls.SpentUSD = &spent
+			ls.RemainingUSD = &rem
+			if out.RemainingUSD == nil || rem < *out.RemainingUSD {
+				v := rem
+				out.RemainingUSD = &v
+			}
+		}
+		if l.Tokens != nil {
+			limitTok := *l.Tokens
+			spentTok := tokens
+			remTok := max(limitTok-spentTok, 0)
+			ls.Tokens = &limitTok
+			ls.SpentTokens = &spentTok
+			ls.RemainingTokens = &remTok
+		}
+		out.Limits = append(out.Limits, ls)
+	}
+	return out, tx.Commit(ctx)
 }
 
 type callMetricRow struct {

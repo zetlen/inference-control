@@ -255,11 +255,15 @@ func (p price) forPrompt(promptTokens int64) price {
 }
 
 // dearest returns a single-tier price covering the highest token rate across base pricing, 1-hour cache
-// writes, and every pricing override, so a hold never underestimates what a call can cost.
-func (p price) dearest() price {
+// writes, and any pricing override reachable by a prompt of up to maxPromptTokens tokens, so a hold
+// never underestimates what a call can cost.
+func (p price) dearest(maxPromptTokens int64) price {
 	in := max(p.Input, p.AudioInput, p.AudioCacheRead, p.ImageInput, p.CacheRead, p.CacheWrite, p.write1h())
 	out := max(p.Output, p.AudioOutput, p.ImageOutput)
 	for _, ov := range p.Overrides {
+		if ov.MinPromptTokens == nil || maxPromptTokens <= *ov.MinPromptTokens {
+			continue
+		}
 		if ov.Input != nil {
 			in = max(in, *ov.Input)
 			if ov.CacheWrite1h == nil {

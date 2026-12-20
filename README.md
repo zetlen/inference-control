@@ -162,12 +162,23 @@ in `~/.gemini/antigravity-cli/settings.json`, `GOOGLE_GEMINI_BASE_URL=http://loc
 
 A model can be named as its maker does, `claude-opus-5-5`, or with its backend,
 `anthropic/claude-opus-5-5` or `openrouter/claude-opus-5-5`. `GET /v1/models` lists the ones the key may
-use; `GET /v1beta/models` lists Gemini-format models in Google's shape. Caller keys for `/v1beta` are
-accepted in `x-goog-api-key` or the `key` query parameter (neither is forwarded upstream or logged).
+use; `GET /v1beta/models` lists Gemini-format models in Google's shape. Caller keys are accepted in
+`Authorization: Bearer`, `x-api-key`, or `x-goog-api-key`; `/v1beta` also accepts the `key` query
+parameter (neither is forwarded upstream or logged).
+
+Callers can inspect their own key and calls with the same key:
+
+| Call | What it does |
+|---|---|
+| `GET /v1/key` | Returns the key's id, name, limits with spent/remaining amounts and reset times, and minimum `remaining_usd` (counting in-flight holds as spent) |
+| `GET /v1/calls?limit=&before=` | Lists the key's call records, newest first, in the same shape as `GET /api/calls` |
+| `GET /v1/calls/{id}` | Returns one settled call record belonging to the key, or 404 until the call has settled |
+
+Every answer to a model call carries `X-Inference-Control-Call: <id>`, set before the body starts.
 
 A call is refused when it could cost more than the key has left. That hold covers the request body,
 the longest answer it allows (or the model's `outputTokenLimit` on Gemini when `maxOutputTokens` is
-omitted), the one-hour cache write price, any prompt-size price tier, `candidateCount`, audio/image rates,
+omitted), the one-hour cache write price, any prompt-size price tier the request could reach, `candidateCount`, audio/image rates,
 service tiers, and billed server tool fees. On Anthropic (where the backend does not report costs),
 `web_fetch` and `code_execution` are refused because their token or container costs cannot be bounded;
 `web_search` requires `max_uses` and holds the per-search fee plus `1 + max_uses` output turns, though

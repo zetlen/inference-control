@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -71,6 +72,9 @@ func (s *server) handler() http.Handler {
 		mux.HandleFunc("POST "+p, func(w http.ResponseWriter, r *http.Request) { s.serveCall(w, r, format) })
 	}
 	mux.HandleFunc("GET /v1/models", s.serveModels)
+	mux.HandleFunc("GET /v1/key", s.serveKey)
+	mux.HandleFunc("GET /v1/calls", s.serveCalls)
+	mux.HandleFunc("GET /v1/calls/{id}", s.serveCallByID)
 	mux.HandleFunc("GET /healthz", s.serveHealth)
 	mux.HandleFunc("GET /metrics", s.serveMetrics)
 	s.adminRoutes(mux)
@@ -173,9 +177,9 @@ func (s *server) callerFrom(r *http.Request, allowGoogle bool) (key, error) {
 		} else if len(qk) == 1 {
 			secret = qk[0]
 		}
-		if h := r.Header.Get("X-Goog-Api-Key"); h != "" {
-			secret = h
-		}
+	}
+	if h := r.Header.Get("X-Goog-Api-Key"); h != "" {
+		secret = h
 	}
 	if h := r.Header.Get("X-Api-Key"); h != "" {
 		secret = h
@@ -187,7 +191,7 @@ func (s *server) callerFrom(r *http.Request, allowGoogle bool) (key, error) {
 		if allowGoogle {
 			return key{}, refusal{401, "authentication_error", "Send a key in x-goog-api-key or the key query parameter."}
 		}
-		return key{}, refusal{401, "authentication_error", "Send a key as \"Authorization: Bearer KEY\" or \"x-api-key: KEY\"."}
+		return key{}, refusal{401, "authentication_error", "Send a key as \"Authorization: Bearer KEY\", \"x-api-key: KEY\" or \"x-goog-api-key: KEY\"."}
 	}
 	k, err := s.store.keyBySecret(r.Context(), secret)
 	if notFound(err) {
@@ -284,9 +288,10 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		return
 	}
 
-	dearest := to.price.dearest()
+	most := q.most()
+	dearest := to.price.dearest(most.promptTokens())
 	if q.hasFallbacks && to.backend.Estimate != nil {
-		dearest = maxDearest(dearest, to.backend.Estimate.dearest())
+		dearest = maxDearest(dearest, to.backend.Estimate.dearest(most.promptTokens()))
 	}
 	expected := q.expected()
 	kid := k.ID
@@ -377,6 +382,7 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 		err = s.authorize(req.Header, to.backend)
 	}
 	if err != nil {
+		w.Header().Set("X-Inference-Control-Call", fmt.Sprint(c.ID))
 		if c.Format == formatGemini {
 			s.refuseGemini(w, keyName, err)
 		} else {
@@ -388,6 +394,7 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 	if err != nil {
 		s.log.Warn("the backend did not answer", "call", c.ID, "backend", to.backend.Name, "error", err)
 		apiErr := refusal{502, "api_error", to.backend.Name + " did not answer."}
+		w.Header().Set("X-Inference-Control-Call", fmt.Sprint(c.ID))
 		if c.Format == formatGemini {
 			s.refuseGemini(w, keyName, apiErr)
 		} else {
@@ -405,7 +412,7 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 	for _, h := range []string{"Connection", "Keep-Alive", "Transfer-Encoding", "Set-Cookie"} {
 		w.Header().Del(h)
 	}
-	w.Header().Set("X-Inference-Call", fmt.Sprint(c.ID))
+	w.Header().Set("X-Inference-Control-Call", fmt.Sprint(c.ID))
 	w.Header().Set("X-Inference-Backend", to.backend.Name)
 	w.Header().Set("X-Inference-Model", to.model)
 	w.WriteHeader(resp.StatusCode)
@@ -521,6 +528,67 @@ func (s *server) serveModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]any{"object": "list", "data": data, "has_more": false})
+}
+
+func parseCallsPagination(r *http.Request) (before int64, limit int) {
+	num := func(name string) int64 { n, _ := strconv.ParseInt(r.URL.Query().Get(name), 10, 64); return n }
+	n := num("limit")
+	if n < 1 || n > 1000 {
+		n = 100
+	}
+	return num("before"), int(n)
+}
+
+func (s *server) serveKey(w http.ResponseWriter, r *http.Request) {
+	k, err := s.caller(r)
+	if err != nil {
+		s.refuse(w, k.Name, err)
+		return
+	}
+	status, err := s.store.keyStatus(r.Context(), k, s.now())
+	if err != nil {
+		s.refuse(w, k.Name, err)
+		return
+	}
+	writeJSON(w, 200, status)
+}
+
+func (s *server) serveCalls(w http.ResponseWriter, r *http.Request) {
+	k, err := s.caller(r)
+	if err != nil {
+		s.refuse(w, k.Name, err)
+		return
+	}
+	before, n := parseCallsPagination(r)
+	c, err := s.store.calls(r.Context(), k.ID, before, n)
+	if err != nil {
+		s.refuse(w, k.Name, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"calls": c})
+}
+
+func (s *server) serveCallByID(w http.ResponseWriter, r *http.Request) {
+	k, err := s.caller(r)
+	if err != nil {
+		s.refuse(w, k.Name, err)
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		s.refuse(w, k.Name, missing)
+		return
+	}
+	c, err := s.store.settledCall(r.Context(), k.ID, id)
+	if notFound(err) {
+		s.refuse(w, k.Name, missing)
+		return
+	}
+	if err != nil {
+		s.refuse(w, k.Name, err)
+		return
+	}
+	writeJSON(w, 200, c)
 }
 
 const (
@@ -708,7 +776,7 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 	if altSSE {
 		upstreamSuffix += "?alt=sse"
 	}
-	dearest := to.price.dearest()
+	dearest := to.price.dearest(q.most().promptTokens())
 	expected := q.expected()
 	kid := k.ID
 	c := call{KeyID: &kid, Format: formatGemini, ModelAsked: modelPart, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}

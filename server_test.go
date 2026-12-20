@@ -1497,10 +1497,17 @@ func TestAnthropicPricingHoldsEstimatesCacheSplitOverridesAndToolFees(t *testing
 	}
 
 	// (b) prompt-size override price: Haiku 5.5 max_tokens=10000 costs $0.005 at base output ($0.50/MTok)
-	// but $0.025 at the >100k override output ($2.50/MTok). A $0.01 limit must refuse.
+	// but $0.025 at the >100k override output ($2.50/MTok). A short prompt uses the base tier ($0.01 allows it),
+	// while a prompt that could reach >100k tokens uses the override tier ($0.04 refuses it).
+	nextResp = `{"model":"claude-haiku-5-5","usage":{"input_tokens":10,"output_tokens":10}}`
 	kOv := x.key(`{"name":"hold-override","limits":[{"period":"total","usd":0.01}]}`)
-	if resp, b := x.do("POST", "/v1/messages", kOv, `{"model":"claude-haiku-5-5","max_tokens":10000,"messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 402 {
-		t.Fatalf("hold did not cover pricing.overrides: got %d %s, want 402", resp.StatusCode, b)
+	if resp, b := x.do("POST", "/v1/messages", kOv, `{"model":"claude-haiku-5-5","max_tokens":10000,"messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 200 {
+		t.Fatalf("short prompt refused at override tier: got %d %s, want 200", resp.StatusCode, b)
+	}
+	kOvBig := x.key(`{"name":"hold-override-big","limits":[{"period":"total","usd":0.04}]}`)
+	longOverridePrompt := strings.Repeat("a", 100_100)
+	if resp, b := x.do("POST", "/v1/messages", kOvBig, `{"model":"claude-haiku-5-5","max_tokens":10000,"messages":[{"role":"user","content":"`+longOverridePrompt+`"}]}`); resp.StatusCode != 402 {
+		t.Fatalf("hold did not cover reachable pricing.overrides: got %d %s, want 402", resp.StatusCode, b)
 	}
 
 	// (c) web_search tool fee outside tokens: max_uses=5 holds $0.05 on top of tokens. A $0.03 limit must refuse.
@@ -1778,4 +1785,317 @@ func TestVersionFlag(t *testing.T) {
 	if out.String() != "v1.2.3-test\n" {
 		t.Errorf("-version output: got %q, want %q", out.String(), "v1.2.3-test\n")
 	}
+}
+
+func TestCallerAPIKeyCallsAndCallHeader(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+
+	var streamNext bool
+	x := start(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		if streamNext {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(200)
+			switch r.URL.Path {
+			case "/v1/messages":
+				io.WriteString(w, "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5.5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n")
+				w.(http.Flusher).Flush()
+				close(entered)
+				<-release
+				io.WriteString(w, "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":20}}\n\ndata: {\"type\":\"message_stop\"}\n\n")
+			case "/v1/responses":
+				io.WriteString(w, "data: {\"type\":\"response.created\",\"response\":{}}\n\n")
+				w.(http.Flusher).Flush()
+				io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.1-terra\",\"usage\":{\"input_tokens\":10,\"output_tokens\":20,\"cost\":0.00011}}}\n\n")
+			case "/v1/chat/completions":
+				io.WriteString(w, "data: {\"model\":\"gpt-6.1-terra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n")
+				w.(http.Flusher).Flush()
+				io.WriteString(w, "data: {\"model\":\"gpt-6.1-terra\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20,\"cost\":0.00011}}\n\ndata: [DONE]\n\n")
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/responses":
+			io.WriteString(w, `{"model":"gpt-6.1-terra","usage":{"input_tokens":10,"output_tokens":20,"cost":0.00011}}`)
+		case "/v1/chat/completions":
+			io.WriteString(w, `{"model":"gpt-6.1-terra","usage":{"prompt_tokens":10,"completion_tokens":20,"cost":0.00011}}`)
+		default:
+			answer(w, r)
+		}
+	})
+
+	k1 := x.key(`{"name":"caller-one","limits":[{"period":"month","usd":300,"tokens":500000},{"period":"day","usd":10},{"period":"total","usd":500}]}`)
+	k2 := x.key(`{"name":"caller-two","limits":[{"period":"total","tokens":10000}]}`)
+
+	// Token-only key has remaining_usd: null.
+	resp, body := x.do("GET", "/v1/key", k2, "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("GET /v1/key (token-only): got %d %s", resp.StatusCode, body)
+	}
+	var tokKey struct {
+		ID           int64  `json:"id"`
+		Name         string `json:"name"`
+		RemainingUSD *usd   `json:"remaining_usd"`
+		Limits       []struct {
+			Period          string     `json:"period"`
+			USD             *usd       `json:"usd"`
+			SpentUSD        *usd       `json:"spent_usd"`
+			RemainingUSD    *usd       `json:"remaining_usd"`
+			Tokens          *int64     `json:"tokens"`
+			SpentTokens     *int64     `json:"spent_tokens"`
+			RemainingTokens *int64     `json:"remaining_tokens"`
+			ResetsAt        *time.Time `json:"resets_at"`
+		} `json:"limits"`
+	}
+	if err := json.Unmarshal([]byte(body), &tokKey); err != nil {
+		t.Fatalf("decode /v1/key: %v (%s)", err, body)
+	}
+	if tokKey.Name != "caller-two" || tokKey.RemainingUSD != nil || len(tokKey.Limits) != 1 {
+		t.Fatalf("unexpected token-only /v1/key: %+v (%s)", tokKey, body)
+	}
+	if tokKey.Limits[0].USD != nil || tokKey.Limits[0].ResetsAt != nil || *tokKey.Limits[0].Tokens != 10000 || *tokKey.Limits[0].RemainingTokens != 10000 {
+		t.Fatalf("unexpected token-only limit: %+v", tokKey.Limits[0])
+	}
+
+	// GET /v1/key and GET /v1/calls accept x-api-key and x-goog-api-key too.
+	for _, hdr := range []string{"X-Api-Key", "X-Goog-Api-Key"} {
+		req, _ := http.NewRequest("GET", x.url+"/v1/key", nil)
+		req.Header.Set(hdr, k1)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if r.StatusCode != 200 {
+			t.Fatalf("GET /v1/key with %s: got %d", hdr, r.StatusCode)
+		}
+	}
+
+	// Empty call list returns {"calls": []}.
+	resp, body = x.do("GET", "/v1/calls", k1, "")
+	if resp.StatusCode != 200 || strings.TrimSpace(body) != `{"calls":[]}` {
+		t.Fatalf("empty GET /v1/calls: got %d %s", resp.StatusCode, body)
+	}
+
+	// Non-streamed calls across Anthropic, Responses, and Chat carry X-Inference-Control-Call before body.
+	var k1CallIDs []int64
+	for _, tc := range []struct{ path, body string }{
+		{"/v1/messages", opus},
+		{"/v1/responses", `{"model":"gpt-6.1-terra","max_output_tokens":50,"input":"hi"}`},
+		{"/v1/chat/completions", `{"model":"gpt-6.1-terra","max_tokens":50,"messages":[{"role":"user","content":"hi"}]}`},
+	} {
+		resp, b := x.do("POST", tc.path, k1, tc.body)
+		if resp.StatusCode != 200 {
+			t.Fatalf("POST %s: %d %s", tc.path, resp.StatusCode, b)
+		}
+		h := resp.Header.Get("X-Inference-Control-Call")
+		if h == "" {
+			t.Fatalf("POST %s missing X-Inference-Control-Call header", tc.path)
+		}
+		if resp.Header.Get("X-Inference-Call") != "" {
+			t.Fatalf("POST %s still set legacy X-Inference-Call header", tc.path)
+		}
+		var id int64
+		if _, err := fmt.Sscan(h, &id); err != nil || id <= 0 {
+			t.Fatalf("POST %s bad X-Inference-Control-Call %q", tc.path, h)
+		}
+		k1CallIDs = append(k1CallIDs, id)
+	}
+
+	settledBefore := usd(0)
+	for _, id := range k1CallIDs {
+		c, err := x.s.store.settledCall(context.Background(), tokKeyID(t, x, k1), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		settledBefore += c.Cost
+	}
+
+	// Streamed calls across Anthropic, Responses, and Chat; pause Anthropic mid-stream to verify:
+	// 1. X-Inference-Control-Call arrives before the body completes,
+	// 2. GET /v1/calls/{id} returns 404 until the call settles,
+	// 3. GET /v1/key counts the in-flight hold as spent.
+	streamNext = true
+	type streamDone struct {
+		status int
+		callID string
+		err    error
+	}
+	gotHeader := make(chan string, 1)
+	done := make(chan streamDone, 1)
+	go func() {
+		req, _ := http.NewRequest("POST", x.url+"/v1/messages", strings.NewReader(`{"model":"claude-opus-5-5","max_tokens":1000,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+k1)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			gotHeader <- ""
+			done <- streamDone{err: err}
+			return
+		}
+		defer r.Body.Close()
+		hdrID := r.Header.Get("X-Inference-Control-Call")
+		gotHeader <- hdrID
+		io.Copy(io.Discard, r.Body)
+		done <- streamDone{status: r.StatusCode, callID: hdrID}
+	}()
+	defer unblock()
+	<-entered
+	streamHdrID := <-gotHeader
+
+	// Find the in-flight call ID via GET /v1/calls while the stream is still open.
+	resp, body = x.do("GET", "/v1/calls?limit=1", k1, "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("in-flight GET /v1/calls: %d %s", resp.StatusCode, body)
+	}
+	var listResp struct {
+		Calls []call `json:"calls"`
+	}
+	if err := json.Unmarshal([]byte(body), &listResp); err != nil || len(listResp.Calls) != 1 {
+		t.Fatalf("in-flight GET /v1/calls decode: %v %s", err, body)
+	}
+	inFlight := listResp.Calls[0]
+	if streamHdrID != fmt.Sprint(inFlight.ID) {
+		t.Fatalf("X-Inference-Control-Call before EOF = %q, want %d", streamHdrID, inFlight.ID)
+	}
+	if inFlight.EndedAt != nil || inFlight.CostSource != costHeld {
+		t.Fatalf("expected in-flight call with cost_source=%s, got %+v", costHeld, inFlight)
+	}
+	if resp, b := x.do("GET", fmt.Sprintf("/v1/calls/%d", inFlight.ID), k1, ""); resp.StatusCode != 404 {
+		t.Fatalf("in-flight GET /v1/calls/%d: got %d %s, want 404", inFlight.ID, resp.StatusCode, b)
+	}
+
+	// GET /v1/key counts in-flight holds in spent_usd / spent_tokens and reports min remaining_usd.
+	resp, body = x.do("GET", "/v1/key", k1, "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("in-flight GET /v1/key: %d %s", resp.StatusCode, body)
+	}
+	if err := json.Unmarshal([]byte(body), &tokKey); err != nil {
+		t.Fatalf("decode in-flight /v1/key: %v", err)
+	}
+	if tokKey.RemainingUSD == nil || *tokKey.Limits[1].SpentUSD != inFlight.Cost+settledBefore {
+		t.Fatalf("in-flight /v1/key did not include held cost: %s", body)
+	}
+	if *tokKey.RemainingUSD != *tokKey.Limits[1].RemainingUSD {
+		t.Fatalf("top-level remaining_usd %v != min day remaining_usd %v", *tokKey.RemainingUSD, *tokKey.Limits[1].RemainingUSD)
+	}
+	if tokKey.Limits[0].ResetsAt == nil || !tokKey.Limits[0].ResetsAt.Equal(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("month resets_at = %v, want 2026-04-01T00:00:00Z", tokKey.Limits[0].ResetsAt)
+	}
+	if tokKey.Limits[1].ResetsAt == nil || !tokKey.Limits[1].ResetsAt.Equal(time.Date(2026, 3, 11, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("day resets_at = %v, want 2026-03-11T00:00:00Z", tokKey.Limits[1].ResetsAt)
+	}
+
+	unblock()
+	sd := <-done
+	if sd.err != nil || sd.status != 200 || sd.callID != fmt.Sprint(inFlight.ID) {
+		t.Fatalf("streamed anthropic call got %+v, want status=200 id=%d", sd, inFlight.ID)
+	}
+	x.s.running.Wait()
+
+	// Once settled, GET /v1/calls/{id} returns 200 with the record.
+	resp, body = x.do("GET", fmt.Sprintf("/v1/calls/%d", inFlight.ID), k1, "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("settled GET /v1/calls/%d: %d %s", inFlight.ID, resp.StatusCode, body)
+	}
+	var gotCall call
+	if err := json.Unmarshal([]byte(body), &gotCall); err != nil {
+		t.Fatalf("decode /v1/calls/{id}: %v", err)
+	}
+	if gotCall.ID != inFlight.ID || gotCall.EndedAt == nil || gotCall.Output != 20 || gotCall.Status != 200 {
+		t.Fatalf("unexpected settled call: %+v", gotCall)
+	}
+
+	// Streamed Responses and Chat also carry X-Inference-Control-Call.
+	for _, tc := range []struct{ path, body string }{
+		{"/v1/responses", `{"model":"gpt-6.1-terra","max_output_tokens":50,"stream":true,"input":"hi"}`},
+		{"/v1/chat/completions", `{"model":"gpt-6.1-terra","max_tokens":50,"stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+	} {
+		resp, b := x.do("POST", tc.path, k1, tc.body)
+		if resp.StatusCode != 200 {
+			t.Fatalf("streamed POST %s: %d %s", tc.path, resp.StatusCode, b)
+		}
+		if resp.Header.Get("X-Inference-Control-Call") == "" {
+			t.Fatalf("streamed POST %s missing X-Inference-Control-Call", tc.path)
+		}
+	}
+
+	// Make a call with k2; verify key isolation and pagination on GET /v1/calls.
+	resp, body = x.do("POST", "/v1/chat/completions", k2, `{"model":"gpt-6.1-terra","max_tokens":50,"messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != 200 {
+		t.Fatalf("k2 call failed: %d %s", resp.StatusCode, body)
+	}
+	k2CallID := resp.Header.Get("X-Inference-Control-Call")
+
+	// k1 cannot see k2's call via GET /v1/calls/{id} or GET /v1/calls?key_id=...
+	if resp, b := x.do("GET", "/v1/calls/"+k2CallID, k1, ""); resp.StatusCode != 404 {
+		t.Fatalf("k1 read k2 call: got %d %s, want 404", resp.StatusCode, b)
+	}
+	if resp, b := x.do("GET", "/v1/calls/not-a-number", k1, ""); resp.StatusCode != 404 {
+		t.Fatalf("non-numeric call id: got %d %s, want 404", resp.StatusCode, b)
+	}
+	resp, body = x.do("GET", fmt.Sprintf("/v1/calls?key_id=%d&limit=2", tokKey.ID), k1, "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("paginated GET /v1/calls: %d %s", resp.StatusCode, body)
+	}
+	if err := json.Unmarshal([]byte(body), &listResp); err != nil || len(listResp.Calls) != 2 {
+		t.Fatalf("paginated GET /v1/calls len=%d: %v %s", len(listResp.Calls), err, body)
+	}
+	if listResp.Calls[0].ID <= listResp.Calls[1].ID {
+		t.Fatalf("calls not newest first: %+v", listResp.Calls)
+	}
+	for _, c := range listResp.Calls {
+		if fmt.Sprint(c.ID) == k2CallID {
+			t.Fatalf("k1 GET /v1/calls leaked k2 call %s", k2CallID)
+		}
+	}
+	resp, body = x.do("GET", fmt.Sprintf("/v1/calls?limit=2&before=%d", listResp.Calls[1].ID), k1, "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("before GET /v1/calls: %d %s", resp.StatusCode, body)
+	}
+	var page2 struct {
+		Calls []call `json:"calls"`
+	}
+	json.Unmarshal([]byte(body), &page2)
+	if len(page2.Calls) != 2 || page2.Calls[0].ID >= listResp.Calls[1].ID {
+		t.Fatalf("unexpected page2: %+v", page2.Calls)
+	}
+
+	// Revoked and expired keys get the same 401 refusal as on a model call.
+	var k1ID int64
+	json.Unmarshal([]byte(x.doBody("GET", "/v1/key", k1)), &struct{ ID *int64 }{&k1ID})
+	x.admin("DELETE", fmt.Sprintf("/api/keys/%d", k1ID), "", 200)
+	for _, p := range []string{"/v1/key", "/v1/calls", fmt.Sprintf("/v1/calls/%d", inFlight.ID)} {
+		resp, b := x.do("GET", p, k1, "")
+		if resp.StatusCode != 401 || !strings.Contains(b, "revoked") {
+			t.Errorf("revoked key on %s: got %d %s, want 401 revoked", p, resp.StatusCode, b)
+		}
+	}
+	exp := x.key(`{"name":"expiring","limits":[{"period":"total","usd":10}],"expires_at":"2026-03-10T13:00:00Z"}`)
+	x.pass(2 * time.Hour)
+	for _, p := range []string{"/v1/key", "/v1/calls", "/v1/calls/1"} {
+		resp, b := x.do("GET", p, exp, "")
+		if resp.StatusCode != 401 || !strings.Contains(b, "expired") {
+			t.Errorf("expired key on %s: got %d %s, want 401 expired", p, resp.StatusCode, b)
+		}
+	}
+}
+
+func (x *setup) doBody(method, path, token string) string {
+	x.t.Helper()
+	resp, b := x.do(method, path, token, "")
+	if resp.StatusCode != 200 {
+		x.t.Fatalf("%s %s: %d %s", method, path, resp.StatusCode, b)
+	}
+	return b
+}
+
+func tokKeyID(t *testing.T, x *setup, secret string) int64 {
+	t.Helper()
+	var k struct{ ID int64 }
+	json.Unmarshal([]byte(x.doBody("GET", "/v1/key", secret)), &k)
+	return k.ID
 }
