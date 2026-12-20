@@ -16,6 +16,7 @@ type reported struct {
 	cost     usd
 	hasCost  bool
 	hasUsage bool
+	finished bool // the backend said the answer was complete
 	model    string
 }
 
@@ -73,6 +74,7 @@ func (r *reader) done() reported {
 		r.line(r.buf)
 	} else {
 		r.event(r.buf)
+		r.got.finished = true
 	}
 	r.buf = nil
 	v := func(ps ...*int64) int64 {
@@ -119,8 +121,9 @@ func (r *reader) event(b []byte) {
 	}
 	var e struct {
 		box
-		Message  *box `json:"message"`
-		Response *box `json:"response"`
+		Type     string `json:"type"`
+		Message  *box   `json:"message"`
+		Response *box   `json:"response"`
 	}
 	if json.Unmarshal(b, &e) != nil {
 		return
@@ -136,6 +139,12 @@ func (r *reader) event(b []byte) {
 			// A later event replaces the counts it states and keeps the others: Anthropic states the input at
 			// the start of a stream and the output at its end.
 			json.Unmarshal(x.Usage, &r.raw)
+			// Chat Completions states the usage once, at the end.
+			r.got.finished = r.got.finished || r.format == formatChat
 		}
+	}
+	switch e.Type {
+	case "message_stop", "response.completed", "response.incomplete", "response.failed":
+		r.got.finished = true
 	}
 }

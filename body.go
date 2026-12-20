@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 )
 
 // field is a top-level value of a request, and where it sits in the body.
@@ -12,6 +13,10 @@ type field struct {
 	raw        json.RawMessage
 	start, end int
 }
+
+// watched are the fields this program acts on. Some JSON readers ignore case, so a backend could take
+// "Model" for the model while this program reads "model".
+var watched = []string{"model", "models", "background", "n", "max_tokens", "max_output_tokens", "max_completion_tokens", "previous_response_id", "conversation", "prompt", "messages", "input", "tools", "preset", "plugins", "route", "fallbacks"}
 
 // topFields finds the top-level values of a JSON object without changing a byte of it. A name that
 // appears twice is refused: this program and the backend could each read a different one, and a caller
@@ -30,6 +35,11 @@ func topFields(body []byte) (map[string]field, error) {
 		name := t.(string)
 		if _, twice := fields[name]; twice {
 			return nil, fmt.Errorf("the body has %q twice", name)
+		}
+		for _, w := range watched {
+			if name != w && strings.EqualFold(name, w) {
+				return nil, fmt.Errorf("the body has %q; spell it %q", name, w)
+			}
 		}
 		var raw json.RawMessage
 		if err := dec.Decode(&raw); err != nil {
@@ -68,6 +78,8 @@ type request struct {
 	model     string
 	modelAt   field
 	maxOutput int64
+	images    int64  // tokens to hold for images the body links to
+	picks     string // what can bring in another model, if anything
 }
 
 // defaultMaxOutput is held back for a call that does not say how long its answer may be.
@@ -98,6 +110,20 @@ func readRequest(format string, body []byte) (request, error) {
 	if string(fields["background"].raw) == "true" {
 		return request{}, fmt.Errorf("background calls are not supported, because their use cannot be counted")
 	}
+	// These name text the backend has kept. Its length is not known here, so no limit could hold it.
+	for _, name := range []string{"previous_response_id", "conversation", "prompt"} {
+		if f, ok := fields[name]; ok && string(f.raw) != "null" {
+			return request{}, fmt.Errorf("%s is not supported, because what it adds cannot be counted; send the whole conversation", name)
+		}
+	}
+	for _, name := range []string{"messages", "input"} {
+		n, err := linked(fields[name].raw)
+		if err != nil {
+			return request{}, err
+		}
+		r.images += n
+	}
+	r.picks = picksModel(fields)
 	var bound int64
 	for _, name := range outputFields[format] {
 		if f, ok := fields[name]; ok && string(f.raw) != "null" {
@@ -121,8 +147,14 @@ func readRequest(format string, body []byte) (request, error) {
 	return r, nil
 }
 
-// most is the most the call can use. A token is at least about three bytes of JSON in ordinary text.
-// ponytail: bytes/3 over-counts images and under-counts dense scripts; use each maker's counter if that matters.
+// expected is what is held for the call while it runs. Ordinary text has three bytes or more to a token.
+// Dense text can use up to three times more. The calls running at that moment can then take a key past
+// its limit, and they are counted in full for what the backend reports.
+func (r request) expected() usage {
+	return usage{Input: int64(len(r.body))/3 + 1 + r.images, Output: r.maxOutput}
+}
+
+// most is counted when the backend does not say what the call used. No text has more tokens than bytes.
 func (r request) most() usage {
-	return usage{Input: int64(len(r.body))/3 + 1, Output: r.maxOutput}
+	return usage{Input: int64(len(r.body)) + r.images, Output: r.maxOutput}
 }

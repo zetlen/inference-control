@@ -32,6 +32,8 @@ const (
 	maxBody = 64 << 20
 	// maxCall ends a call whose backend never finishes, and then the call counts the most it could use.
 	maxCall = 30 * time.Minute
+	// maxWrite is how long a caller may take to accept a piece of the answer.
+	maxWrite = time.Minute
 )
 
 type server struct {
@@ -97,14 +99,21 @@ func (s *server) caller(r *http.Request) (key, error) {
 	return k, k.usable(s.now())
 }
 
+const credentialPrefix = "IC_CREDENTIAL_"
+
 // authorize sets the backend's credential.
 func (s *server) authorize(h http.Header, b backend) error {
 	if b.Auth == "none" {
 		return nil
 	}
+	// Only variables meant for backends are sent to one, so that control of the backends is not a way to
+	// read the administrator's token, the database's password or anything else in the environment.
+	if !strings.HasPrefix(b.CredentialEnv, credentialPrefix) {
+		return fmt.Errorf("credential_env must start with %s", credentialPrefix)
+	}
 	secret := s.env(b.CredentialEnv)
 	if secret == "" {
-		return fmt.Errorf("the variable %s, with the credential of %s, is not set", b.CredentialEnv, b.Name)
+		return fmt.Errorf("the variable %s is not set", b.CredentialEnv)
 	}
 	if b.Auth == "x-api-key" {
 		h.Set("X-Api-Key", secret)
@@ -144,15 +153,20 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		s.refuse(w, err)
 		return
 	}
+	if len(k.Models) > 0 && q.picks != "" {
+		s.refuse(w, refusal{403, "permission_error", "This key is limited to certain models, so it cannot use " + q.picks + "."})
+		return
+	}
 	if to.price.free() && !k.limitsTokens() {
 		s.refuse(w, refusal{403, "permission_error", to.model + " costs nothing, so a limit in dollars never stops it. This key needs a limit in tokens to use it."})
 		return
 	}
 
-	most := q.most()
-	held := to.price
-	held.Input = held.highest()
-	c := call{KeyID: k.ID, Format: format, ModelAsked: q.model, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: most.total(), Cost: held.cost(most)}
+	// Any of the input could be written to the cache, which costs the most.
+	dearest := to.price
+	dearest.Input = dearest.highest()
+	expected := q.expected()
+	c := call{KeyID: k.ID, Format: format, ModelAsked: q.model, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
 	if c.ID, err = s.store.hold(r.Context(), c, s.now()); err != nil {
 		s.refuse(w, err)
 		return
@@ -163,7 +177,9 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 	// The call outlives the caller's connection, so hanging up does not hide what it used.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), maxCall)
 	defer cancel()
-	s.finish(ctx, c, to, s.forward(ctx, w, r, q, c, to))
+	o := s.forward(ctx, w, r, q, c, to)
+	c.Tokens, c.Cost = q.most().total(), dearest.cost(q.most())
+	s.finish(ctx, c, to, o)
 }
 
 // program names the caller's software, for the record.
@@ -225,6 +241,7 @@ func (s *server) forward(ctx context.Context, w http.ResponseWriter, r *http.Req
 	read := &reader{format: c.Format, stream: strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")}
 	flush := http.NewResponseController(w)
 	gone := false
+	broke := false
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := resp.Body.Read(buf)
@@ -232,23 +249,27 @@ func (s *server) forward(ctx context.Context, w http.ResponseWriter, r *http.Req
 			read.Write(buf[:n])
 			// A caller that has hung up gets nothing more, and the answer is still read to its end.
 			if !gone {
+				// A caller that stops reading must not hold up the answer, whose use is not known until its end.
+				flush.SetWriteDeadline(time.Now().Add(maxWrite))
 				_, werr := w.Write(buf[:n])
 				gone = werr != nil || flush.Flush() != nil
 			}
 		}
 		if err != nil {
-			if err != io.EOF {
+			if broke = err != io.EOF; broke {
 				s.log.Warn("the answer broke off", "call", c.ID, "backend", to.backend.Name, "error", err)
 			}
 			break
 		}
 	}
 	o := outcome{status: resp.StatusCode, reported: read.done()}
+	o.finished = o.finished && !broke
 	o.notRun = resp.StatusCode >= 300 && !o.hasUsage
 	return o
 }
 
-// finish records what the call used. With no usage from the backend, the call keeps what was held.
+// finish records what the call used. c comes with the most it could have used, which stands when the
+// backend did not say, or when its answer broke off before the final count.
 func (s *server) finish(ctx context.Context, c call, to route, o outcome) {
 	end := s.now()
 	c.EndedAt, c.Status, c.ModelAnswered = &end, o.status, o.model
@@ -256,7 +277,7 @@ func (s *server) finish(ctx context.Context, c call, to route, o outcome) {
 	switch {
 	case o.notRun:
 		c.Tokens, c.Cost, c.CostSource = 0, 0, costNone
-	case o.hasUsage:
+	case o.hasUsage && o.finished:
 		c.Input, c.CacheRead, c.CacheWrite, c.Output = o.Input, o.CacheRead, o.CacheWrite, o.Output
 		c.Tokens, c.Cost, c.CostSource = o.total(), to.price.cost(o.usage), to.source
 		if o.hasCost {

@@ -20,7 +20,7 @@ It needs Postgres and Go 1.27 or newer. It creates its tables at the first start
 ```sh
 export IC_DATABASE_URL=postgres://user:password@localhost/inference_control
 export IC_ADMIN_TOKEN=$(openssl rand -hex 32)
-export OPENROUTER_API_KEY=...
+export IC_CREDENTIAL_OPENROUTER=...
 go run .
 ```
 
@@ -30,13 +30,14 @@ go run .
 
 Every `/api` call needs `Authorization: Bearer $IC_ADMIN_TOKEN`.
 
-Add OpenRouter. `credential_env` names the variable that holds its key. `estimate` is the price, in
+Add OpenRouter. `credential_env` names the variable that holds its key, which must start with
+`IC_CREDENTIAL_`. `estimate` is the price, in
 dollars per million tokens, of a model that has no price of its own.
 
 ```sh
 curl -X PUT localhost:8080/api/backends/openrouter -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
   "base_url": "https://openrouter.ai/api",
-  "credential_env": "OPENROUTER_API_KEY",
+  "credential_env": "IC_CREDENTIAL_OPENROUTER",
   "formats": ["anthropic", "responses", "chat"],
   "estimate": {"input": 10, "cache_read": 10, "cache_write": 10, "output": 50}
 }'
@@ -69,7 +70,7 @@ Claude Code: set `ANTHROPIC_BASE_URL=http://localhost:8080` and `ANTHROPIC_API_K
 A model can be named as its maker does, `claude-opus-5-5`, or with its backend,
 `openrouter/claude-opus-5-5`. `GET /v1/models` lists the ones the key may use.
 
-A call is refused when the most it could cost is more than the key has left. That is the price of the
+A call is refused when it could cost more than the key has left. That is the price of the
 whole request and of the longest answer it allows, so the last part of a limit cannot be used by a
 program that asks for very long answers.
 

@@ -22,9 +22,9 @@ CREATE TABLE IF NOT EXISTS keys (
     revoked_at timestamptz
 );
 
--- One row per call. A row starts with what the call is allowed to use, and gets what it did use when the
+-- One row per call. A row starts with what the call is expected to use, and gets what it did use when the
 -- call ends. A call whose end is never seen, such as one running when the program stops, keeps counting
--- what it was allowed.
+-- what it was expected to use.
 CREATE TABLE IF NOT EXISTS calls (
     id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     key_id       bigint NOT NULL REFERENCES keys,

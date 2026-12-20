@@ -18,7 +18,7 @@ caller. `docs/spec.md` holds the rules it keeps and the reasons. Read it first.
 
 1. Change nothing in a request body but the model's name. Re-encoding the JSON changes bytes that the
    prompt cache is keyed on, and the caller pays full price with no error anywhere.
-2. Hold the most a call can use before it is sent, in the same transaction that locks the key. Otherwise
+2. Hold what a call is expected to use before it is sent, in the same transaction that locks the key. Otherwise
    calls sent at once each see the same room under the limit.
 3. Count a call whose use is unknown as the most it could use. Counting it as nothing lets a caller
    spend without limit by hanging up.

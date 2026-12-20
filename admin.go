@@ -173,8 +173,6 @@ func (s *server) putBackend(r *http.Request) (int, any, error) {
 		return 0, nil, bad("base_url is not an http or https address.")
 	case !contains([]string{"bearer", "x-api-key", "none"}, b.Auth):
 		return 0, nil, bad("auth is bearer, x-api-key or none.")
-	case b.Auth != "none" && s.env(b.CredentialEnv) == "":
-		return 0, nil, bad("credential_env names no variable that is set.")
 	case b.Estimate == nil:
 		return 0, nil, bad("A backend needs an estimate, for models with no price of their own. It can be zero.")
 	case len(b.Formats) == 0:
@@ -184,6 +182,9 @@ func (s *server) putBackend(r *http.Request) (int, any, error) {
 		if !contains([]string{formatAnthropic, formatResponses, formatChat}, f) {
 			return 0, nil, bad("%q is not a format. Use anthropic, responses or chat.", f)
 		}
+	}
+	if err := s.authorize(http.Header{}, b); err != nil {
+		return 0, nil, bad("%v.", err)
 	}
 	models, err := s.listModels(r.Context(), b)
 	if err != nil {

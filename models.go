@@ -25,9 +25,9 @@ type modelList struct {
 
 // commonName is the name that different spellings of a model share: no maker, and hyphens for dots.
 // anthropic/claude-opus-5.5 and claude-opus-5-5 are both claude-opus-5-5.
-func commonName(id string) string {
-	return strings.ReplaceAll(strings.ToLower(id[strings.LastIndex(id, "/")+1:]), ".", "-")
-}
+func commonName(id string) string { return spelling(id[strings.LastIndex(id, "/")+1:]) }
+
+func spelling(id string) string { return strings.ReplaceAll(strings.ToLower(id), ".", "-") }
 
 // listModels asks the backend for its models. The path is the same for every format it speaks.
 func (s *server) listModels(ctx context.Context, b backend) ([]listed, error) {
@@ -195,10 +195,16 @@ func (s *server) route(ctx context.Context, k key, format, asked string) (route,
 	return route{}, refusal{404, "not_found_error", fmt.Sprintf("No backend this key may use has %s in the %s format.", asked, format)}
 }
 
-// allows reports whether the key may use a model. A pattern such as claude-* is matched with the common name.
+// allows reports whether the key may use a model. A pattern such as claude-* is matched with the common
+// name. One that names a maker, such as openai/*, is matched with the backend's whole name, so that it
+// does not allow another maker's models.
 func (k key) allows(id string) bool {
 	return len(k.Models) == 0 || slices.ContainsFunc(k.Models, func(p string) bool {
-		ok, _ := path.Match(commonName(p), commonName(id))
+		name := commonName(id)
+		if strings.Contains(p, "/") {
+			name = spelling(id)
+		}
+		ok, _ := path.Match(spelling(p), name)
 		return ok
 	})
 }

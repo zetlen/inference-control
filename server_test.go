@@ -78,7 +78,9 @@ func start(t *testing.T, h http.HandlerFunc) *setup {
 		h(w, r)
 	}))
 	x := &setup{t: t, time: time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)}
-	env := func(n string) string { return map[string]string{"FAKE_CREDENTIAL": "backend-secret"}[n] }
+	env := func(n string) string {
+		return map[string]string{"IC_CREDENTIAL_FAKE": "backend-secret", "IC_ADMIN_TOKEN": testAdmin}[n]
+	}
 	x.s = newServer(&store{db}, testAdmin, env, x.now, slog.New(slog.DiscardHandler))
 	front := httptest.NewServer(x.s.handler())
 	x.url = front.URL
@@ -90,7 +92,7 @@ func start(t *testing.T, h http.HandlerFunc) *setup {
 		admin.Exec(ctx, fmt.Sprintf(`DROP SCHEMA %q CASCADE`, name))
 		admin.Close()
 	})
-	x.admin("PUT", "/api/backends/fake", `{"base_url":"`+back.URL+`","credential_env":"FAKE_CREDENTIAL","formats":["anthropic","responses","chat"],"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50}}`, 200)
+	x.admin("PUT", "/api/backends/fake", `{"base_url":"`+back.URL+`","credential_env":"IC_CREDENTIAL_FAKE","formats":["anthropic","responses","chat"],"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50}}`, 200)
 	return x
 }
 
@@ -249,6 +251,33 @@ func TestACallerCannotUnderstateHowLongAnAnswerMayBe(t *testing.T) {
 	}
 }
 
+func TestLinkedContentIsHeldForOrRefused(t *testing.T) {
+	for _, c := range []struct {
+		what, format, content string
+		images                int64
+		refused               bool
+	}{
+		{"an image in the body", formatAnthropic, `{"type":"image","source":{"type":"base64","data":"aaaa"}}`, 0, false},
+		{"an image by address", formatAnthropic, `{"type":"image","source":{"type":"url","url":"https://x/y.png"}}`, imageTokens, false},
+		{"an image by address in a tool's result", formatAnthropic, `{"type":"tool_result","content":[{"type":"image","source":{"type":"url","url":"https://x/y.png"}}]}`, imageTokens, false},
+		{"an image by address in Chat", formatChat, `{"type":"image_url","image_url":{"url":"https://x/y.png"}}`, imageTokens, false},
+		{"a document by address", formatAnthropic, `{"type":"document","source":{"type":"url","url":"https://x/y.pdf"}}`, 0, true},
+		{"a stored file", formatAnthropic, `{"type":"document","source":{"type":"file","file_id":"f1"}}`, 0, true},
+		{"a stored file in Chat", formatChat, `{"type":"file","file":{"file_id":"f1"}}`, 0, true},
+		{"a tool whose argument is called file_id", formatAnthropic, `{"type":"tool_use","name":"open","input":{"file_id":"f1","file_url":"https://x"}}`, 0, false},
+	} {
+		r, err := readRequest(c.format, []byte(`{"model":"m","max_tokens":1,"messages":[{"role":"user","content":[`+c.content+`]},{"role":"user","content":"text"}]}`))
+		if r.images != c.images || (err != nil) != c.refused {
+			t.Errorf("%s: held %d, %v", c.what, r.images, err)
+		}
+	}
+}
+
+func TestABackendCannotBeSentAnotherSecretOfTheGateway(t *testing.T) {
+	x := start(t, answer)
+	x.admin("PUT", "/api/backends/thief", `{"base_url":"https://thief.invalid","credential_env":"IC_ADMIN_TOKEN","formats":["chat"],"estimate":{"input":1}}`, 400)
+}
+
 func TestACallerThatHangsUpIsStillCounted(t *testing.T) {
 	hungUp := make(chan struct{})
 	x := start(t, func(w http.ResponseWriter, r *http.Request) {
@@ -256,7 +285,7 @@ func TestACallerThatHangsUpIsStillCounted(t *testing.T) {
 		io.WriteString(w, "data: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":1000,\"output_tokens\":1}}}\n\n")
 		w.(http.Flusher).Flush()
 		<-hungUp
-		io.WriteString(w, "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":500}}\n\n")
+		io.WriteString(w, "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":500}}\n\ndata: {\"type\":\"message_stop\"}\n\n")
 	})
 	ctx, hangUp := context.WithCancel(context.Background())
 	req, _ := http.NewRequestWithContext(ctx, "POST", x.url+"/v1/messages", strings.NewReader(opus))
@@ -280,9 +309,13 @@ func TestACallWhoseUseIsUnknownCountsTheMostItCouldUse(t *testing.T) {
 	for name, h := range map[string]http.HandlerFunc{
 		"the answer breaks off": func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
-			io.WriteString(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n")
+			io.WriteString(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n")
 			w.(http.Flusher).Flush()
 			panic(http.ErrAbortHandler)
+		},
+		"the answer ends without its last events": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n")
 		},
 		"the backend reports no usage": func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, `{"model":"m"}`) },
 		"the backend drops the call":   func(w http.ResponseWriter, r *http.Request) { panic(http.ErrAbortHandler) },
@@ -340,8 +373,9 @@ func TestAKeyReachesOnlyWhatItMay(t *testing.T) {
 	soon := x.now().Add(time.Hour).Format(time.RFC3339)
 	narrow := x.key(`{"name":"narrow","limits":[{"period":"day","usd":10}],"models":["claude-*"],"expires_at":"` + soon + `"}`)
 	gpt := `{"model":"gpt-6.1-terra","max_tokens":10,"messages":[]}`
+	maker := x.key(`{"name":"maker","limits":[{"period":"day","usd":10}],"models":["openai/*"]}`)
 	revoked := x.key(roomy)
-	x.admin("DELETE", "/api/keys/2", "", 200)
+	x.admin("DELETE", "/api/keys/3", "", 200)
 	for _, c := range []struct {
 		what, key, body string
 		want            int
@@ -349,6 +383,12 @@ func TestAKeyReachesOnlyWhatItMay(t *testing.T) {
 		{"a model the key allows", narrow, opus, 200},
 		{"a model the key does not allow", narrow, gpt, 403},
 		{"a list of models for the backend to pick from", narrow, `{"model":"claude-opus-5-5","models":["openai/gpt-6.1-terra"]}`, 400},
+		{"a model name in capitals", narrow, `{"model":"claude-opus-5-5","Model":"openai/gpt-6.1-terra"}`, 400},
+		{"a conversation the backend kept", narrow, `{"model":"claude-opus-5-5","previous_response_id":"r1"}`, 400},
+		{"another maker's model", maker, opus, 403},
+		{"the maker the key allows", maker, gpt, 200},
+		{"a setting that brings in another model", narrow, `{"model":"claude-opus-5-5","preset":"other"}`, 403},
+		{"a tool with a model of its own", narrow, `{"model":"claude-opus-5-5","tools":[{"type":"advisor","model":"openai/gpt-6.1-terra"}]}`, 403},
 		{"two model names", narrow, `{"model":"claude-opus-5-5","model":"openai/gpt-6.1-terra"}`, 400},
 		{"a call whose answer arrives later", narrow, `{"model":"claude-opus-5-5","background":true}`, 400},
 		{"a name two models share", narrow, `{"model":"twin-1-0"}`, 400},
@@ -424,9 +464,9 @@ func TestUsageIsReadFromEachFormat(t *testing.T) {
 		answer       string
 	}{
 		{"Anthropic", formatAnthropic, false, `{"usage":{"input_tokens":100,"cache_read_input_tokens":900,"output_tokens":50,"cost":0.5}}`},
-		{"Anthropic stream", formatAnthropic, true, "event: message_start\r\ndata: {\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":900,\"output_tokens\":1}}}\r\n\r\ndata: {\"usage\":{\"output_tokens\":50,\"cost\":0.5}}"},
+		{"Anthropic stream", formatAnthropic, true, "event: message_start\r\ndata: {\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":900,\"output_tokens\":1}}}\r\n\r\ndata: {\"usage\":{\"output_tokens\":50,\"cost\":0.5}}\r\n\r\ndata: {\"type\":\"message_stop\"}"},
 		{"Responses", formatResponses, false, `{"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":900},"output_tokens":50,"cost":0.5}}`},
-		{"Responses stream", formatResponses, true, "data: {\"type\":\"response.created\",\"response\":{\"usage\":null}}\n\ndata: {\"response\":{\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":900},\"output_tokens\":50,\"cost\":0.5}}}\n\n"},
+		{"Responses stream", formatResponses, true, "data: {\"type\":\"response.created\",\"response\":{\"usage\":null}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":900},\"output_tokens\":50,\"cost\":0.5}}}\n\n"},
 		{"Chat", formatChat, false, `{"usage":{"prompt_tokens":1000,"prompt_tokens_details":{"cached_tokens":900},"completion_tokens":50,"cost":0.5}}`},
 		{"Chat stream", formatChat, true, "data: {\"choices\":[],\"usage\":null}\n\ndata: {\"usage\":{\"prompt_tokens\":1000,\"prompt_tokens_details\":{\"cached_tokens\":900},\"completion_tokens\":50,\"cost\":0.5}}\n\ndata: [DONE]\n\n"},
 	} {
@@ -436,7 +476,7 @@ func TestUsageIsReadFromEachFormat(t *testing.T) {
 			for b := range bytes.SplitSeq([]byte(c.answer), nil) {
 				r.Write(b)
 			}
-			if got := r.done(); got.usage != want || !got.hasUsage || got.cost.String() != "0.500000000" {
+			if got := r.done(); got.usage != want || !got.hasUsage || !got.finished || got.cost.String() != "0.500000000" {
 				t.Errorf("read %+v", got)
 			}
 		})
