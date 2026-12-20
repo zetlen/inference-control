@@ -745,14 +745,23 @@ func TestGeminiUsageStreamingPricingHoldsAndRefusals(t *testing.T) {
 		t.Errorf("mid-stream TCP drop recorded %+v, want %s >=3000", c, costHeld)
 	}
 
-	// 4. Holds cover prompt-size tiers, candidateCount, audio/image rates, serviceTier, googleSearch, and model outputTokenLimit.
+	// 4. Holds cover reachable prompt-size tiers, candidateCount, audio/image rates, serviceTier, googleSearch, and model outputTokenLimit.
 	// (a) Prompt-size >200k override on Pro ($18/MTok output vs $12/MTok base): maxOutputTokens=1000 costs $0.012 base, $0.018 override.
+	// A short prompt cannot reach 200k tokens, so $0.015 allows it; a >200k-byte prompt uses the higher tier ($0.55 vs $0.28 base) and is refused at $0.40.
+	nextCT = "application/json"
+	nextResp = `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":10,"totalTokenCount":20},"modelVersion":"gemini-3.1-pro-preview"}`
 	kTier := x.key(`{"name":"tier","limits":[{"period":"total","usd":0.015}]}`)
 	resp, body = x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:generateContent", map[string]string{"x-goog-api-key": kTier, "Content-Type": "application/json"}, `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":1000}}`)
+	if resp.StatusCode != 200 {
+		t.Fatalf("short prompt refused at >200k tier: got %d %s, want 200", resp.StatusCode, body)
+	}
+	kTierLong := x.key(`{"name":"tier-long","limits":[{"period":"total","usd":0.40}]}`)
+	longGeminiPrompt := strings.Repeat("a", 200_100)
+	resp, body = x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:generateContent", map[string]string{"x-goog-api-key": kTierLong, "Content-Type": "application/json"}, `{"contents":[{"parts":[{"text":"`+longGeminiPrompt+`"}]}],"generationConfig":{"maxOutputTokens":1000}}`)
 	assertGeminiError(t, resp, body, 402, "RESOURCE_EXHAUSTED")
 
-	// (b) candidateCount: 4x maxOutputTokens=1000 -> $0.072 at >200k output tier. $0.05 limit refuses.
-	kCand := x.key(`{"name":"cand","limits":[{"period":"total","usd":0.05}]}`)
+	// (b) candidateCount: 4x maxOutputTokens=1000 -> $0.048 at base output tier. $0.04 limit refuses.
+	kCand := x.key(`{"name":"cand","limits":[{"period":"total","usd":0.04}]}`)
 	resp, body = x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:generateContent", map[string]string{"x-goog-api-key": kCand, "Content-Type": "application/json"}, `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":1000,"candidateCount":4}}`)
 	assertGeminiError(t, resp, body, 402, "RESOURCE_EXHAUSTED")
 
@@ -769,8 +778,8 @@ func TestGeminiUsageStreamingPricingHoldsAndRefusals(t *testing.T) {
 	}
 
 	// (d) serviceTier: priority holds 2x and downgrades to 1x when backend answers "standard"; flex holds 1x and settles 0.5x non-cached + 1x cached.
-	kPrio := x.key(`{"name":"prio","limits":[{"period":"total","usd":0.025}]}`)
-	// Pro maxOutputTokens=1000 at >200k ($18/MTok) * 2 (priority) = $0.036 > $0.025 -> refused!
+	kPrio := x.key(`{"name":"prio","limits":[{"period":"total","usd":0.02}]}`)
+	// Pro maxOutputTokens=1000 at base ($12/MTok) * 2 (priority) = $0.024 > $0.02 -> refused!
 	resp, body = x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:generateContent", map[string]string{"x-goog-api-key": kPrio, "Content-Type": "application/json"}, `{"contents":[{"parts":[{"text":"hi"}]}],"serviceTier":"priority","generationConfig":{"maxOutputTokens":1000}}`)
 	assertGeminiError(t, resp, body, 402, "RESOURCE_EXHAUSTED")
 
@@ -1055,6 +1064,53 @@ func TestGeminiUpstreamErrorsAndStreamError(t *testing.T) {
 		}
 		if c := x.calls()[0]; c.CostSource != costHeld || c.Tokens < 5000 {
 			t.Errorf("%s stream error recorded %+v, want %s >=5000", sc.path, c, costHeld)
+		}
+	}
+}
+
+func TestGeminiCallHeaderInAllModes(t *testing.T) {
+	x := start(t, answer)
+	x.admin("DELETE", "/api/backends/fake", "", 200)
+	addGeminiOpenRouter(t, x)
+	fg := newFakeGoogle(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		if r.URL.Path == "/v1beta/models/gemini-helium:streamGenerateContent" {
+			if r.URL.Query().Get("alt") == "sse" {
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15},\"modelVersion\":\"gemini-helium\"}\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `[{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15},"modelVersion":"gemini-helium"}]`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15},"modelVersion":"gemini-helium"}`)
+	})
+	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
+	x.admin("PUT", "/api/backends/google", fmt.Sprintf(
+		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":0}`,
+		fg.server.URL), 200)
+
+	k := x.key(roomy)
+	hdr := map[string]string{"x-goog-api-key": k, "Content-Type": "application/json"}
+	for _, path := range []string{
+		"/v1beta/models/gemini-helium:generateContent",
+		"/v1beta/models/gemini-helium:streamGenerateContent",
+		"/v1beta/models/gemini-helium:streamGenerateContent?alt=sse",
+	} {
+		resp, body := x.doRaw("POST", path, hdr, `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":64}}`)
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s: got %d %s", path, resp.StatusCode, body)
+		}
+		callID := resp.Header.Get("X-Inference-Control-Call")
+		if callID == "" {
+			t.Fatalf("%s missing X-Inference-Control-Call header", path)
+		}
+		x.s.running.Wait()
+		gotResp, gotBody := x.do("GET", "/v1/calls/"+callID, k, "")
+		if gotResp.StatusCode != 200 {
+			t.Fatalf("GET /v1/calls/%s for %s: got %d %s", callID, path, gotResp.StatusCode, gotBody)
 		}
 	}
 }

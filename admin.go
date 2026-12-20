@@ -75,11 +75,8 @@ func (s *server) adminRoutes(mux *http.ServeMux) {
 	})
 	route("GET /api/calls", func(r *http.Request) (int, any, error) {
 		num := func(name string) int64 { n, _ := strconv.ParseInt(r.URL.Query().Get(name), 10, 64); return n }
-		n := num("limit")
-		if n < 1 || n > 1000 {
-			n = 100
-		}
-		c, err := s.store.calls(r.Context(), num("key_id"), num("before"), int(n))
+		before, n := parseCallsPagination(r)
+		c, err := s.store.calls(r.Context(), num("key_id"), before, n)
 		return 200, map[string]any{"calls": c}, err
 	})
 }
