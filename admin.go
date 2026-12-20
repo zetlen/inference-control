@@ -180,8 +180,8 @@ func (s *server) putBackend(r *http.Request) (int, any, error) {
 		return 0, nil, bad("A backend needs at least one format.")
 	}
 	for i, f := range b.Formats {
-		if !contains([]string{formatAnthropic, formatResponses, formatChat, formatGemini}, f) {
-			return 0, nil, bad("%q is not a format. Use anthropic, responses, chat or gemini.", f)
+		if !contains([]string{formatAnthropic, formatResponses, formatChat, formatEmbeddings, formatGemini}, f) {
+			return 0, nil, bad("%q is not a format. Use anthropic, responses, chat, embeddings or gemini.", f)
 		}
 		if slices.Index(b.Formats, f) != i {
 			return 0, nil, bad("%q is listed twice in formats.", f)
