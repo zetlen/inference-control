@@ -1,8 +1,22 @@
-# inference-control
+# inference-control ![cut-off thought balloon](./assets/logo.svg)
 
-One address for every AI model you use, hosted or local, with a key and limits for each caller. Requests
-pass through unchanged except for the model's name and the credential, so prompt caching and tool calls
-work as they do without it.
+## minimal self-hosted AI gateway
+
+`inference-control` replaces Bifrost, LiteLLM, Portkey, or any of the SaaS gateways from Cloudflare and such. Nothing against those tools, they're just not what I needed.
+
+An AI gateway has one job: control the inference requests between its clients and its providers. It needs to control that inference faucet per-key, on a few common criteria that this service supports, and not much else. Oh, and **it has to be careful with your money.**
+
+Requests pass through unchanged except for the credential and model name, preserving prompt caching and tool calls. Budget holds are taken transactionally before calls go upstream, so concurrent calls and hang-ups cannot exceed a limit. Backends are live-checked before acceptance, and no prompt or response text is logged or stored.
+
+To do this job, an AI gateway project has to prioritize:
+
+1. Faithful support for major native LLM wire protocols (Anthropic Messages, OpenAI Chat, Responses, and Embeddings, and Gemini) without format translation
+2. Per-key controls: dollar and token budgets, requests-per-minute (RPM), tokens-per-minute (TPM), and concurrency limits, modality and feature gating (such as `web_search`, media inputs, or token caps), and routing and fallback rules by cost, provider, and quota
+3. Real-time observability on cost and remaining budget (Prometheus metrics, call logs, caller budget endpoints, and remaining-budget response headers)
+
+It **does not** have to have, to improvise a list that isn't at all taken from featuresets of competing software, prompt-text guardrails, MCPs, plugins, its own caching that conflicts with provider-native caching, RBAC, ABAC, "Business Units", "Access Profiles", its own concept of agents, a "Prompt Repository", "Edge Control", "Relays" for stuff that isn't inference, a "Policy Flow Builder", "Memory Management", its own "Intelligence Layer", "Context Mesh", or a 25,000LOC web frontend that does CRUD on any of the aforementioned. It does not have to have a UI at all (and I love making UIs!)
+
+All of those features are impressive and some of them are even useful, but the gateway is the wrong place for them to live. Most of those things are already provided by proven enterprise-grade backplane software. In contrast, `inference-control` just does routing, keys, and cost control, so it doesn't need a UI. It is controlled by a JSON REST API, with human-authored routing, fallback, and feature-gating rulesets written in [KDL](https://github.com/kdl-org/kdl).
 
 [docs/spec.md](docs/spec.md) says what it is meant to do. It does this much of it now:
 
@@ -13,7 +27,7 @@ work as they do without it.
 - records what each call used and cost
 - serves Prometheus metrics at `/metrics`
 
-Fallback chains are not built.
+Not built: fallback chains, KDL rulesets, per-key modality and feature gating, RPM/TPM/concurrency limits, and remaining-budget response headers.
 
 ## Run it
 
