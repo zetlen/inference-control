@@ -6,8 +6,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -34,11 +36,12 @@ var checkWords = [64]string{
 }
 
 type checkPrompt struct {
-	user    string
-	packet  string
-	receipt string
-	code1   string
-	code2   string
+	user     string
+	packet   string
+	receipt  string
+	code1    string
+	code2    string
+	cacheKey string
 }
 
 func randomHex(n int) (string, error) {
@@ -78,11 +81,12 @@ func newCheckPrompt() (checkPrompt, error) {
 	code1 := "code-" + c1
 	code2 := "receipt-" + c2
 	return checkPrompt{
-		user:    "Call read_packet first. After read_packet returns, call confirm with the exact code from the packet and write no text until confirm returns. After confirm returns, reply with the receipt.",
-		packet:  "packet " + nonce + "\ncode: " + code1 + "\nnotes: " + notes.String() + "\ncode: " + code1,
-		receipt: "receipt: " + code2 + "\nReply with this receipt.",
-		code1:   code1,
-		code2:   code2,
+		user:     "Call read_packet first. After read_packet returns, call confirm with the exact code from the packet and write no text until confirm returns. After confirm returns, reply with the receipt.",
+		packet:   "packet " + nonce + "\ncode: " + code1 + "\nnotes: " + notes.String() + "\ncode: " + code1,
+		receipt:  "receipt: " + code2 + "\nReply with this receipt.",
+		code1:    code1,
+		code2:    code2,
+		cacheKey: "ic-check-" + nonce,
 	}, nil
 }
 
@@ -125,13 +129,16 @@ func (s *server) checkFormat(ctx context.Context, format, asked string, to route
 		return err
 	}
 	prefix := checkPrefix(format, prompt)
-	body1 := marshalCheckBody(format, asked, prefix)
+	body1 := marshalCheckBody(format, prompt.cacheKey, asked, prefix)
 	r1, err := s.sendCheck(ctx, format, body1, to, 1)
 	if err != nil {
 		return err
 	}
 	if err := checkUsage(r1.outcome, 1); err != nil {
 		return err
+	}
+	if r1.call.ModelAnswered == "" {
+		return fmt.Errorf("auditability: call 1 did not report which model answered")
 	}
 	tc, ok := r1.stream.toolCall("confirm")
 	if !ok {
@@ -152,7 +159,7 @@ func (s *server) checkFormat(ctx context.Context, format, asked string, to route
 	}
 
 	items2 := append(append([]json.RawMessage{}, prefix...), checkFollowUp(format, tc.id, argsRaw, prompt.receipt)...)
-	body2 := marshalCheckBody(format, asked, items2)
+	body2 := marshalCheckBody(format, prompt.cacheKey, asked, items2)
 	r2, err := s.sendCheck(ctx, format, body2, to, 2)
 	if err != nil {
 		return err
@@ -163,13 +170,14 @@ func (s *server) checkFormat(ctx context.Context, format, asked string, to route
 	if err := checkUsage(r2.outcome, 2); err != nil {
 		return err
 	}
-	if to.price.CacheRead < to.price.Input && r2.outcome.CacheRead <= 0 {
-		return fmt.Errorf("caching: cached input costs $%s/M below $%s/M uncached, and call 2 read 0 tokens from the cache", to.price.CacheRead, to.price.Input)
+	if r2.call.ModelAnswered == "" {
+		return fmt.Errorf("auditability: call 2 did not report which model answered")
 	}
-	if err := checkRecord(r1.call, 1); err != nil {
-		return err
+	in1 := r1.outcome.Input + r1.outcome.CacheRead + r1.outcome.CacheWrite
+	if to.price.CacheRead < to.price.Input && r2.outcome.CacheRead*5 < in1*4 {
+		return fmt.Errorf("caching: call 2 read %d cached tokens out of %d input tokens in call 1", r2.outcome.CacheRead, in1)
 	}
-	return checkRecord(r2.call, 2)
+	return nil
 }
 
 func checkUsage(o outcome, n int) error {
@@ -183,37 +191,54 @@ func checkUsage(o outcome, n int) error {
 	return nil
 }
 
-func checkRecord(c call, n int) error {
-	switch {
-	case c.KeyID <= 0:
-		return fmt.Errorf("auditability: call %d record is missing key_id", n)
-	case c.StartedAt.IsZero():
-		return fmt.Errorf("auditability: call %d record is missing started_at", n)
-	case c.EndedAt == nil || c.EndedAt.Before(c.StartedAt):
-		return fmt.Errorf("auditability: call %d record is missing ended_at", n)
-	case c.Format == "":
-		return fmt.Errorf("auditability: call %d record is missing format", n)
-	case c.ModelAsked == "":
-		return fmt.Errorf("auditability: call %d record is missing model_asked", n)
-	case c.ModelSent == "":
-		return fmt.Errorf("auditability: call %d record is missing model_sent", n)
-	case c.ModelAnswered == "":
-		return fmt.Errorf("auditability: call %d record is missing model_answered", n)
-	case c.Backend == "":
-		return fmt.Errorf("auditability: call %d record is missing backend", n)
-	case c.Program == "":
-		return fmt.Errorf("auditability: call %d record is missing program", n)
-	case c.Status != 200:
-		return fmt.Errorf("auditability: call %d record has status %d", n, c.Status)
-	case c.Tokens <= 0 || c.Tokens != c.Input+c.CacheRead+c.CacheWrite+c.Output:
-		return fmt.Errorf("auditability: call %d record has inconsistent token total", n)
-	case !contains([]string{costReported, costSet, costListed, costBackend}, c.CostSource):
-		return fmt.Errorf("auditability: call %d record has cost_source %q", n, c.CostSource)
-	case c.Cost < 0:
-		return fmt.Errorf("auditability: call %d record has negative cost_usd", n)
+type (
+	anthropicCacheControl struct {
+		Type string `json:"type"`
 	}
-	return nil
-}
+	anthropicBlock struct {
+		Type         string                 `json:"type"`
+		ID           string                 `json:"id,omitempty"`
+		ToolUseID    string                 `json:"tool_use_id,omitempty"`
+		Name         string                 `json:"name,omitempty"`
+		Input        json.RawMessage        `json:"input,omitempty"`
+		Content      string                 `json:"content,omitempty"`
+		CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+	}
+	anthropicMsg struct {
+		Role    string `json:"role"`
+		Content any    `json:"content"`
+	}
+	responsesUserMsg struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}
+	responsesCall struct {
+		Type      string `json:"type"`
+		CallID    string `json:"call_id"`
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	}
+	responsesOutput struct {
+		Type   string `json:"type"`
+		CallID string `json:"call_id"`
+		Output string `json:"output"`
+	}
+	chatFunctionCall struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	}
+	chatToolCall struct {
+		ID       string           `json:"id"`
+		Type     string           `json:"type"`
+		Function chatFunctionCall `json:"function"`
+	}
+	chatMsg struct {
+		Role       string         `json:"role"`
+		Content    string         `json:"content,omitempty"`
+		ToolCalls  []chatToolCall `json:"tool_calls,omitempty"`
+		ToolCallID string         `json:"tool_call_id,omitempty"`
+	}
+)
 
 var (
 	checkAnthropicTools = json.RawMessage(`[{"name":"read_packet","description":"Read the packet.","input_schema":{"type":"object","properties":{}}},{"name":"confirm","description":"Confirm the code from the packet.","input_schema":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}]`)
@@ -225,76 +250,23 @@ var (
 func checkPrefix(format string, p checkPrompt) []json.RawMessage {
 	switch format {
 	case formatAnthropic:
-		type cacheControl struct {
-			Type string `json:"type"`
-		}
-		type block struct {
-			Type         string          `json:"type"`
-			ID           string          `json:"id,omitempty"`
-			ToolUseID    string          `json:"tool_use_id,omitempty"`
-			Name         string          `json:"name,omitempty"`
-			Input        json.RawMessage `json:"input,omitempty"`
-			Content      string          `json:"content,omitempty"`
-			CacheControl *cacheControl   `json:"cache_control,omitempty"`
-		}
-		type msg struct {
-			Role    string `json:"role"`
-			Content any    `json:"content"`
-		}
 		return []json.RawMessage{
-			mustMarshal(msg{Role: "user", Content: p.user}),
-			mustMarshal(msg{Role: "assistant", Content: []block{{Type: "tool_use", ID: "toolu_check_1", Name: "read_packet", Input: json.RawMessage(`{}`)}}}),
+			mustMarshal(anthropicMsg{Role: "user", Content: p.user}),
+			mustMarshal(anthropicMsg{Role: "assistant", Content: []anthropicBlock{{Type: "tool_use", ID: "toolu_check_1", Name: "read_packet", Input: json.RawMessage(`{}`)}}}),
 			// Place cache_control only on the tool_result block so a backend that drops it there fails this check.
-			mustMarshal(msg{Role: "user", Content: []block{{Type: "tool_result", ToolUseID: "toolu_check_1", Content: p.packet, CacheControl: &cacheControl{Type: "ephemeral"}}}}),
+			mustMarshal(anthropicMsg{Role: "user", Content: []anthropicBlock{{Type: "tool_result", ToolUseID: "toolu_check_1", Content: p.packet, CacheControl: &anthropicCacheControl{Type: "ephemeral"}}}}),
 		}
 	case formatResponses:
-		type userMsg struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
-		}
-		type fnCall struct {
-			Type      string `json:"type"`
-			CallID    string `json:"call_id"`
-			Name      string `json:"name"`
-			Arguments string `json:"arguments"`
-		}
-		type fnOutput struct {
-			Type   string `json:"type"`
-			CallID string `json:"call_id"`
-			Output string `json:"output"`
-		}
 		return []json.RawMessage{
-			mustMarshal(userMsg{Role: "user", Content: p.user}),
-			mustMarshal(fnCall{Type: "function_call", CallID: "call_check_1", Name: "read_packet", Arguments: "{}"}),
-			mustMarshal(fnOutput{Type: "function_call_output", CallID: "call_check_1", Output: p.packet}),
+			mustMarshal(responsesUserMsg{Role: "user", Content: p.user}),
+			mustMarshal(responsesCall{Type: "function_call", CallID: "call_check_1", Name: "read_packet", Arguments: "{}"}),
+			mustMarshal(responsesOutput{Type: "function_call_output", CallID: "call_check_1", Output: p.packet}),
 		}
 	case formatChat:
-		type fnBody struct {
-			Name      string `json:"name"`
-			Arguments string `json:"arguments"`
-		}
-		type toolCall struct {
-			ID       string `json:"id"`
-			Type     string `json:"type"`
-			Function fnBody `json:"function"`
-		}
-		type userMsg struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
-		}
-		type assistantMsg struct {
-			Role      string     `json:"role"`
-			ToolCalls []toolCall `json:"tool_calls"`
-		}
-		type toolMsg struct {
-			Role       string `json:"role"`
-			ToolCallID string `json:"tool_call_id"`
-			Content    string `json:"content"`
-		}
 		return []json.RawMessage{
-			mustMarshal(userMsg{Role: "user", Content: p.user}),
-			mustMarshal(assistantMsg{Role: "assistant", ToolCalls: []toolCall{{ID: "call_check_1", Type: "function", Function: fnBody{Name: "read_packet", Arguments: "{}"}}}}),
-			mustMarshal(toolMsg{Role: "tool", ToolCallID: "call_check_1", Content: p.packet}),
+			mustMarshal(chatMsg{Role: "user", Content: p.user}),
+			mustMarshal(chatMsg{Role: "assistant", ToolCalls: []chatToolCall{{ID: "call_check_1", Type: "function", Function: chatFunctionCall{Name: "read_packet", Arguments: "{}"}}}}),
+			mustMarshal(chatMsg{Role: "tool", ToolCallID: "call_check_1", Content: p.packet}),
 		}
 	default:
 		panic("unsupported format " + format)
@@ -304,67 +276,26 @@ func checkPrefix(format string, p checkPrompt) []json.RawMessage {
 func checkFollowUp(format, callID string, args json.RawMessage, receipt string) []json.RawMessage {
 	switch format {
 	case formatAnthropic:
-		type block struct {
-			Type      string          `json:"type"`
-			ID        string          `json:"id,omitempty"`
-			ToolUseID string          `json:"tool_use_id,omitempty"`
-			Name      string          `json:"name,omitempty"`
-			Input     json.RawMessage `json:"input,omitempty"`
-			Content   string          `json:"content,omitempty"`
-		}
-		type msg struct {
-			Role    string  `json:"role"`
-			Content []block `json:"content"`
-		}
 		return []json.RawMessage{
-			mustMarshal(msg{Role: "assistant", Content: []block{{Type: "tool_use", ID: callID, Name: "confirm", Input: args}}}),
-			mustMarshal(msg{Role: "user", Content: []block{{Type: "tool_result", ToolUseID: callID, Content: receipt}}}),
+			mustMarshal(anthropicMsg{Role: "assistant", Content: []anthropicBlock{{Type: "tool_use", ID: callID, Name: "confirm", Input: args}}}),
+			mustMarshal(anthropicMsg{Role: "user", Content: []anthropicBlock{{Type: "tool_result", ToolUseID: callID, Content: receipt}}}),
 		}
 	case formatResponses:
-		type fnCall struct {
-			Type      string `json:"type"`
-			CallID    string `json:"call_id"`
-			Name      string `json:"name"`
-			Arguments string `json:"arguments"`
-		}
-		type fnOutput struct {
-			Type   string `json:"type"`
-			CallID string `json:"call_id"`
-			Output string `json:"output"`
-		}
 		return []json.RawMessage{
-			mustMarshal(fnCall{Type: "function_call", CallID: callID, Name: "confirm", Arguments: string(args)}),
-			mustMarshal(fnOutput{Type: "function_call_output", CallID: callID, Output: receipt}),
+			mustMarshal(responsesCall{Type: "function_call", CallID: callID, Name: "confirm", Arguments: string(args)}),
+			mustMarshal(responsesOutput{Type: "function_call_output", CallID: callID, Output: receipt}),
 		}
 	case formatChat:
-		type fnBody struct {
-			Name      string `json:"name"`
-			Arguments string `json:"arguments"`
-		}
-		type toolCall struct {
-			ID       string `json:"id"`
-			Type     string `json:"type"`
-			Function fnBody `json:"function"`
-		}
-		type assistantMsg struct {
-			Role      string     `json:"role"`
-			ToolCalls []toolCall `json:"tool_calls"`
-		}
-		type toolMsg struct {
-			Role       string `json:"role"`
-			ToolCallID string `json:"tool_call_id"`
-			Content    string `json:"content"`
-		}
 		return []json.RawMessage{
-			mustMarshal(assistantMsg{Role: "assistant", ToolCalls: []toolCall{{ID: callID, Type: "function", Function: fnBody{Name: "confirm", Arguments: string(args)}}}}),
-			mustMarshal(toolMsg{Role: "tool", ToolCallID: callID, Content: receipt}),
+			mustMarshal(chatMsg{Role: "assistant", ToolCalls: []chatToolCall{{ID: callID, Type: "function", Function: chatFunctionCall{Name: "confirm", Arguments: string(args)}}}}),
+			mustMarshal(chatMsg{Role: "tool", ToolCallID: callID, Content: receipt}),
 		}
 	default:
 		panic("unsupported format " + format)
 	}
 }
 
-func marshalCheckBody(format, model string, items []json.RawMessage) []byte {
+func marshalCheckBody(format, cacheKey, model string, items []json.RawMessage) []byte {
 	switch format {
 	case formatAnthropic:
 		return mustMarshal(struct {
@@ -379,17 +310,19 @@ func marshalCheckBody(format, model string, items []json.RawMessage) []byte {
 			Model           string            `json:"model"`
 			MaxOutputTokens int               `json:"max_output_tokens"`
 			Stream          bool              `json:"stream"`
+			PromptCacheKey  string            `json:"prompt_cache_key"`
 			Tools           json.RawMessage   `json:"tools"`
 			Input           []json.RawMessage `json:"input"`
-		}{Model: model, MaxOutputTokens: checkMaxOutput, Stream: true, Tools: checkResponsesTools, Input: items})
+		}{Model: model, MaxOutputTokens: checkMaxOutput, Stream: true, PromptCacheKey: cacheKey, Tools: checkResponsesTools, Input: items})
 	case formatChat:
 		return mustMarshal(struct {
 			Model               string            `json:"model"`
 			MaxCompletionTokens int               `json:"max_completion_tokens"`
 			Stream              bool              `json:"stream"`
+			PromptCacheKey      string            `json:"prompt_cache_key"`
 			Tools               json.RawMessage   `json:"tools"`
 			Messages            []json.RawMessage `json:"messages"`
-		}{Model: model, MaxCompletionTokens: checkMaxOutput, Stream: true, Tools: checkChatTools, Messages: items})
+		}{Model: model, MaxCompletionTokens: checkMaxOutput, Stream: true, PromptCacheKey: cacheKey, Tools: checkChatTools, Messages: items})
 	default:
 		panic("unsupported format " + format)
 	}
@@ -404,15 +337,6 @@ func (s *server) sendCheck(ctx context.Context, format string, body []byte, to r
 	if to.model != q.model {
 		send = q.modelAt.replace(send, to.model)
 	}
-	c := call{
-		KeyID:      1,
-		StartedAt:  s.now(),
-		Format:     format,
-		ModelAsked: q.model,
-		ModelSent:  to.model,
-		Backend:    to.backend.Name,
-		Program:    checkProgram,
-	}
 	cctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(cctx, "POST", to.backend.BaseURL+formatPaths[format], bytes.NewReader(send))
@@ -425,23 +349,41 @@ func (s *server) sendCheck(ctx context.Context, format string, body []byte, to r
 	if err := s.authorize(req.Header, to.backend); err != nil {
 		return checkResult{}, fmt.Errorf("proper inference: call %d %v", n, err)
 	}
+
+	dearest := to.price
+	dearest.Input = dearest.highest()
+	started := s.now()
+	most := q.most()
+	c := call{
+		StartedAt:  started,
+		Format:     format,
+		ModelAsked: q.model,
+		ModelSent:  to.model,
+		Backend:    to.backend.Name,
+		Program:    checkProgram,
+		Tokens:     most.total(),
+		Cost:       dearest.cost(most),
+	}
+	if c.ID, err = s.store.startCall(ctx, c, started); err != nil {
+		return checkResult{}, err
+	}
+	s.running.Add(1)
+	defer s.running.Done()
+
 	resp, err := s.client.Do(req)
 	if err != nil {
+		var op *net.OpError
+		s.finish(ctx, c, to, outcome{notRun: errors.As(err, &op) && op.Op == "dial"})
 		if cctx.Err() != nil {
 			return checkResult{}, fmt.Errorf("proper inference: call %d timed out", n)
 		}
 		return checkResult{}, fmt.Errorf("proper inference: call %d failed to reach the backend", n)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return checkResult{}, fmt.Errorf("proper inference: call %d answered HTTP %d", n, resp.StatusCode)
-	}
-	ct := resp.Header.Get("Content-Type")
-	if !strings.HasPrefix(ct, "text/event-stream") {
-		return checkResult{}, fmt.Errorf("proper inference: call %d answered Content-Type %q, want text/event-stream", n, ct)
-	}
 
-	read := &reader{format: format, stream: true}
+	ct := resp.Header.Get("Content-Type")
+	isStream := strings.HasPrefix(ct, "text/event-stream")
+	read := &reader{format: format, stream: isStream}
 	sc := &streamCheck{format: format}
 	limited := io.LimitReader(resp.Body, checkMaxBytes)
 	buf := make([]byte, 32<<10)
@@ -450,23 +392,39 @@ func (s *server) sendCheck(ctx context.Context, format string, body []byte, to r
 		nr, rerr := limited.Read(buf)
 		if nr > 0 {
 			read.Write(buf[:nr])
-			sc.Write(buf[:nr])
+			if resp.StatusCode == 200 && isStream {
+				sc.Write(buf[:nr])
+			}
 		}
 		if rerr != nil {
 			broke = rerr != io.EOF
 			break
 		}
 	}
-	sc.flush()
+	if resp.StatusCode == 200 && isStream {
+		sc.flush()
+	}
 	o := outcome{status: resp.StatusCode, reported: read.done()}
-	o.finished = o.finished && !broke
+	if isStream && resp.StatusCode == 200 {
+		o.finished = o.finished && !broke && sc.done
+	} else {
+		o.finished = o.finished && !broke
+	}
+	o.notRun = resp.StatusCode >= 300 && !o.hasUsage
+	c = s.finish(ctx, c, to, o)
+
+	if resp.StatusCode != 200 {
+		return checkResult{}, fmt.Errorf("proper inference: call %d answered HTTP %d", n, resp.StatusCode)
+	}
+	if !isStream {
+		return checkResult{}, fmt.Errorf("proper inference: call %d answered Content-Type %q, want text/event-stream", n, ct)
+	}
 	if sc.failed != "" {
 		return checkResult{}, fmt.Errorf("proper inference: call %d %s", n, sc.failed)
 	}
 	if broke || !sc.done {
 		return checkResult{}, fmt.Errorf("proper inference: call %d stream ended before its completion event", n)
 	}
-	c = s.settled(c, to, o)
 	return checkResult{call: c, outcome: o, stream: *sc}, nil
 }
 

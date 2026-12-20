@@ -158,7 +158,7 @@ func (s *store) deleteBackend(ctx context.Context, name string) (bool, error) {
 // call is the record of one call. It holds no text of the request or the answer.
 type call struct {
 	ID            int64      `json:"id"`
-	KeyID         int64      `json:"key_id"`
+	KeyID         *int64     `json:"key_id"`
 	StartedAt     time.Time  `json:"started_at"`
 	EndedAt       *time.Time `json:"ended_at"`
 	Format        string     `json:"format"`
@@ -204,7 +204,7 @@ func (s *store) hold(ctx context.Context, c call, now time.Time) (int64, error) 
 		return 0, err
 	}
 	defer tx.Rollback(ctx)
-	rows, _ := tx.Query(ctx, "SELECT "+keyColumns+" FROM keys WHERE id = $1 FOR UPDATE", c.KeyID)
+	rows, _ := tx.Query(ctx, "SELECT "+keyColumns+" FROM keys WHERE id = $1 FOR UPDATE", *c.KeyID)
 	k, err := pgx.CollectExactlyOneRow(rows, scanKey)
 	if err != nil {
 		return 0, err
@@ -233,10 +233,19 @@ func (s *store) hold(ctx context.Context, c call, now time.Time) (int64, error) 
 	var id int64
 	if err := tx.QueryRow(ctx, `INSERT INTO calls (key_id, started_at, format, model_asked, model_sent, backend, program, tokens, cost_nano, cost_source)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
-		c.KeyID, now, c.Format, c.ModelAsked, c.ModelSent, c.Backend, c.Program, c.Tokens, int64(c.Cost), costHeld).Scan(&id); err != nil {
+		*c.KeyID, now, c.Format, c.ModelAsked, c.ModelSent, c.Backend, c.Program, c.Tokens, int64(c.Cost), costHeld).Scan(&id); err != nil {
 		return 0, err
 	}
 	return id, tx.Commit(ctx)
+}
+
+// startCall begins the record of a call that has no caller key, such as a backend check.
+func (s *store) startCall(ctx context.Context, c call, now time.Time) (int64, error) {
+	var id int64
+	err := s.db.QueryRow(ctx, `INSERT INTO calls (started_at, format, model_asked, model_sent, backend, program, tokens, cost_nano, cost_source)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+		now, c.Format, c.ModelAsked, c.ModelSent, c.Backend, c.Program, c.Tokens, int64(c.Cost), costHeld).Scan(&id)
+	return id, err
 }
 
 func (k key) usable(now time.Time) error {

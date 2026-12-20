@@ -89,7 +89,7 @@ paid backend.
 | Protects | Check | Refused when |
 |---|---|---|
 | Proper inference | A streamed conversation with a tool call and its result | The stream breaks, or the tool call or its result is lost |
-| Caching | The same conversation, one turn longer | A cached token costs less than another input token, and the second call does not read the first from the cache |
+| Caching | The same conversation, one turn longer | A cached token costs less than another input token, and the second call does not read most of the first from the cache |
 | Limits on callers | The reported usage | The backend reports no token usage, because then no limit can hold |
 | Auditability | The record of both calls | A field below is missing |
 
@@ -135,6 +135,7 @@ and the program that sent it.
 
 Key, time, format, model asked for, model that answered, backend, status, uncached, cached and output
 tokens, cost, the source of the cost, and the program that made the call. It holds no prompt or answer text.
+A check call has no key.
 
 ## Reporting
 

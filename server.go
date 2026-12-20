@@ -172,7 +172,8 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 	dearest := to.price
 	dearest.Input = dearest.highest()
 	expected := q.expected()
-	c := call{KeyID: k.ID, Format: format, ModelAsked: q.model, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
+	kid := k.ID
+	c := call{KeyID: &kid, Format: format, ModelAsked: q.model, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
 	if c.ID, err = s.store.hold(r.Context(), c, s.now()); err != nil {
 		s.refuse(w, err)
 		return
@@ -274,9 +275,9 @@ func (s *server) forward(ctx context.Context, w http.ResponseWriter, r *http.Req
 	return o
 }
 
-// settled returns the final record for a call. c comes with the most it could have used, which stands
-// when the backend did not say, or when its answer broke off before the final count.
-func (s *server) settled(c call, to route, o outcome) call {
+// finish records what the call used and returns the settled record. c comes with the most it could
+// have used, which stands when the backend did not say, or when its answer broke off before the final count.
+func (s *server) finish(ctx context.Context, c call, to route, o outcome) call {
 	end := s.now()
 	c.EndedAt, c.Status, c.ModelAnswered = &end, o.status, o.model
 	c.CostSource = costHeld
@@ -290,18 +291,13 @@ func (s *server) settled(c call, to route, o outcome) call {
 			c.Cost, c.CostSource = o.cost, costReported
 		}
 	}
-	return c
-}
-
-// finish records what the call used.
-func (s *server) finish(ctx context.Context, c call, to route, o outcome) {
-	c = s.settled(c, to, o)
 	// The call's own time may be used up, and its record must still be written.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	if err := s.store.settle(ctx, c); err != nil {
 		s.log.Error("cannot record a call, which keeps counting the most it could use", "call", c.ID, "error", err)
 	}
+	return c
 }
 
 // serveModels lists the models the key may use, in the shape of OpenAI's and Anthropic's lists.

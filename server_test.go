@@ -116,6 +116,8 @@ func (fc *fakeChecks) cacheLookup(key string, eligible bool, callNum int, fault 
 		readTokens = 4600
 		if fault == "no_cache_read" {
 			readTokens = 0
+		} else if fault == "partial_cache" {
+			readTokens = 930
 		}
 	} else {
 		fc.cached[key] = true
@@ -279,10 +281,11 @@ func (fc *fakeChecks) handleAnthropic(w http.ResponseWriter, body []byte, fault 
 
 func (fc *fakeChecks) handleResponses(w http.ResponseWriter, body []byte, fault string) {
 	var req struct {
-		Model  string            `json:"model"`
-		Stream bool              `json:"stream"`
-		Tools  json.RawMessage   `json:"tools"`
-		Input  []json.RawMessage `json:"input"`
+		Model          string            `json:"model"`
+		Stream         bool              `json:"stream"`
+		PromptCacheKey string            `json:"prompt_cache_key"`
+		Tools          json.RawMessage   `json:"tools"`
+		Input          []json.RawMessage `json:"input"`
 	}
 	if json.Unmarshal(body, &req) != nil || !req.Stream || len(req.Input) < 3 {
 		w.WriteHeader(400)
@@ -294,8 +297,8 @@ func (fc *fakeChecks) handleResponses(w http.ResponseWriter, body []byte, fault 
 		Output string `json:"output"`
 	}
 	json.Unmarshal(req.Input[2], &item2)
-	eligible := item2.Type == "function_call_output" && len(strings.Fields(item2.Output)) >= 4096
-	key := prefixHash([]byte("responses"), req.Tools, req.Input[0], req.Input[1], req.Input[2])
+	eligible := req.PromptCacheKey != "" && item2.Type == "function_call_output" && len(strings.Fields(item2.Output)) >= 4096
+	key := prefixHash([]byte("responses"), []byte(req.PromptCacheKey), req.Tools, req.Input[0], req.Input[1], req.Input[2])
 	callNum := 1
 	if len(req.Input) >= 5 {
 		callNum = 2
@@ -366,10 +369,11 @@ func (fc *fakeChecks) handleResponses(w http.ResponseWriter, body []byte, fault 
 
 func (fc *fakeChecks) handleChat(w http.ResponseWriter, body []byte, fault string) {
 	var req struct {
-		Model    string            `json:"model"`
-		Stream   bool              `json:"stream"`
-		Tools    json.RawMessage   `json:"tools"`
-		Messages []json.RawMessage `json:"messages"`
+		Model          string            `json:"model"`
+		Stream         bool              `json:"stream"`
+		PromptCacheKey string            `json:"prompt_cache_key"`
+		Tools          json.RawMessage   `json:"tools"`
+		Messages       []json.RawMessage `json:"messages"`
 	}
 	if json.Unmarshal(body, &req) != nil || !req.Stream || len(req.Messages) < 3 {
 		w.WriteHeader(400)
@@ -381,8 +385,8 @@ func (fc *fakeChecks) handleChat(w http.ResponseWriter, body []byte, fault strin
 		Content string `json:"content"`
 	}
 	json.Unmarshal(req.Messages[2], &m2)
-	eligible := m2.Role == "tool" && len(strings.Fields(m2.Content)) >= 4096
-	key := prefixHash([]byte("chat"), req.Tools, req.Messages[0], req.Messages[1], req.Messages[2])
+	eligible := req.PromptCacheKey != "" && m2.Role == "tool" && len(strings.Fields(m2.Content)) >= 4096
+	key := prefixHash([]byte("chat"), []byte(req.PromptCacheKey), req.Tools, req.Messages[0], req.Messages[1], req.Messages[2])
 	callNum := 1
 	if len(req.Messages) >= 5 {
 		callNum = 2
@@ -953,6 +957,36 @@ func TestABackendIsRefusedWhenACheckFails(t *testing.T) {
 		t.Fatalf("validation failures changed saved backends:\nbefore: %s\nafter:  %s", before, after)
 	}
 
+	// Check calls are recorded with no key, and filtering by a caller key excludes them.
+	var made struct {
+		ID     int64
+		Secret string
+	}
+	json.Unmarshal([]byte(x.admin("POST", "/api/keys", roomy, 201)), &made)
+	if resp, body := x.do("POST", "/v1/messages", made.Secret, opus); resp.StatusCode != 200 {
+		t.Fatalf("caller call failed: %d %s", resp.StatusCode, body)
+	}
+	x.s.running.Wait()
+	var allCalls struct{ Calls []call }
+	json.Unmarshal([]byte(x.admin("GET", "/api/calls?limit=1000", "", 200)), &allCalls)
+	checkCalls := 0
+	for _, c := range allCalls.Calls {
+		if c.KeyID == nil {
+			checkCalls++
+			if c.Program != checkProgram || c.Status != 200 || c.Tokens <= 0 {
+				t.Errorf("unexpected check call record: %+v", c)
+			}
+		}
+	}
+	if checkCalls < 12 {
+		t.Fatalf("expected at least 12 check calls recorded with null key_id, got %d", checkCalls)
+	}
+	var keyCalls struct{ Calls []call }
+	json.Unmarshal([]byte(x.admin("GET", fmt.Sprintf("/api/calls?key_id=%d", made.ID), "", 200)), &keyCalls)
+	if len(keyCalls.Calls) != 1 || keyCalls.Calls[0].KeyID == nil || *keyCalls.Calls[0].KeyID != made.ID {
+		t.Fatalf("filtering by key_id=%d returned %+v", made.ID, keyCalls.Calls)
+	}
+
 	discountedGPT := `"prices":{"openai/gpt-6.1-terra":{"input":1,"cache_read":0.1,"cache_write":1,"output":5}}`
 	for _, c := range []struct {
 		what   string
@@ -960,33 +994,36 @@ func TestABackendIsRefusedWhenACheckFails(t *testing.T) {
 		model  string
 		extra  string
 		fault  string
-		want   string
+		want   []string
 	}{
-		{"anthropic http 500", formatAnthropic, "claude-opus-5-5", "", "http_500", "proper inference"},
-		{"anthropic non-SSE", formatAnthropic, "claude-opus-5-5", "", "not_sse", "proper inference"},
-		{"anthropic cut stream", formatAnthropic, "claude-opus-5-5", "", "cut_stream", "proper inference"},
-		{"anthropic error event", formatAnthropic, "claude-opus-5-5", "", "failed_event", "proper inference"},
-		{"anthropic missing tool call", formatAnthropic, "claude-opus-5-5", "", "no_tool_call", "proper inference"},
-		{"anthropic corrupt tool args", formatAnthropic, "claude-opus-5-5", "", "bad_tool_args", "proper inference"},
-		{"anthropic lost first tool result", formatAnthropic, "claude-opus-5-5", "", "wrong_code", "proper inference"},
-		{"anthropic lost second tool result", formatAnthropic, "claude-opus-5-5", "", "wrong_receipt", "proper inference"},
-		{"anthropic missing cache read", formatAnthropic, "claude-opus-5-5", "", "no_cache_read", "caching"},
-		{"anthropic missing usage", formatAnthropic, "claude-opus-5-5", "", "no_usage", "limits on callers"},
-		{"anthropic missing model", formatAnthropic, "claude-opus-5-5", "", "no_model", "auditability"},
-		{"responses cut stream", formatResponses, "gpt-6.1-terra", "", "cut_stream", "proper inference"},
-		{"responses failed event", formatResponses, "gpt-6.1-terra", "", "failed_event", "proper inference"},
-		{"responses lost first tool result", formatResponses, "gpt-6.1-terra", "", "wrong_code", "proper inference"},
-		{"responses lost second tool result", formatResponses, "gpt-6.1-terra", "", "wrong_receipt", "proper inference"},
-		{"responses missing cache read", formatResponses, "gpt-6.1-terra", discountedGPT, "no_cache_read", "caching"},
-		{"responses missing usage", formatResponses, "gpt-6.1-terra", "", "no_usage", "limits on callers"},
-		{"responses missing model", formatResponses, "gpt-6.1-terra", "", "no_model", "auditability"},
-		{"chat cut stream", formatChat, "gpt-6.1-terra", "", "cut_stream", "proper inference"},
-		{"chat missing tool call", formatChat, "gpt-6.1-terra", "", "no_tool_call", "proper inference"},
-		{"chat lost first tool result", formatChat, "gpt-6.1-terra", "", "wrong_code", "proper inference"},
-		{"chat lost second tool result", formatChat, "gpt-6.1-terra", "", "wrong_receipt", "proper inference"},
-		{"chat missing cache read", formatChat, "gpt-6.1-terra", discountedGPT, "no_cache_read", "caching"},
-		{"chat missing usage", formatChat, "gpt-6.1-terra", "", "no_usage", "limits on callers"},
-		{"chat missing model", formatChat, "gpt-6.1-terra", "", "no_model", "auditability"},
+		{"anthropic http 500", formatAnthropic, "claude-opus-5-5", "", "http_500", []string{"proper inference"}},
+		{"anthropic non-SSE", formatAnthropic, "claude-opus-5-5", "", "not_sse", []string{"proper inference"}},
+		{"anthropic cut stream", formatAnthropic, "claude-opus-5-5", "", "cut_stream", []string{"proper inference"}},
+		{"anthropic error event", formatAnthropic, "claude-opus-5-5", "", "failed_event", []string{"proper inference"}},
+		{"anthropic missing tool call", formatAnthropic, "claude-opus-5-5", "", "no_tool_call", []string{"proper inference"}},
+		{"anthropic corrupt tool args", formatAnthropic, "claude-opus-5-5", "", "bad_tool_args", []string{"proper inference"}},
+		{"anthropic lost first tool result", formatAnthropic, "claude-opus-5-5", "", "wrong_code", []string{"proper inference"}},
+		{"anthropic lost second tool result", formatAnthropic, "claude-opus-5-5", "", "wrong_receipt", []string{"proper inference"}},
+		{"anthropic missing cache read", formatAnthropic, "claude-opus-5-5", "", "no_cache_read", []string{"caching"}},
+		{"anthropic partial cache read", formatAnthropic, "claude-opus-5-5", "", "partial_cache", []string{"caching", "930", "4650"}},
+		{"anthropic missing usage", formatAnthropic, "claude-opus-5-5", "", "no_usage", []string{"limits on callers"}},
+		{"anthropic missing model", formatAnthropic, "claude-opus-5-5", "", "no_model", []string{"auditability"}},
+		{"responses cut stream", formatResponses, "gpt-6.1-terra", "", "cut_stream", []string{"proper inference"}},
+		{"responses failed event", formatResponses, "gpt-6.1-terra", "", "failed_event", []string{"proper inference"}},
+		{"responses lost first tool result", formatResponses, "gpt-6.1-terra", "", "wrong_code", []string{"proper inference"}},
+		{"responses lost second tool result", formatResponses, "gpt-6.1-terra", "", "wrong_receipt", []string{"proper inference"}},
+		{"responses missing cache read", formatResponses, "gpt-6.1-terra", discountedGPT, "no_cache_read", []string{"caching"}},
+		{"responses partial cache read", formatResponses, "gpt-6.1-terra", discountedGPT, "partial_cache", []string{"caching", "930", "4650"}},
+		{"responses missing usage", formatResponses, "gpt-6.1-terra", "", "no_usage", []string{"limits on callers"}},
+		{"responses missing model", formatResponses, "gpt-6.1-terra", "", "no_model", []string{"auditability"}},
+		{"chat cut stream", formatChat, "gpt-6.1-terra", "", "cut_stream", []string{"proper inference"}},
+		{"chat missing tool call", formatChat, "gpt-6.1-terra", "", "no_tool_call", []string{"proper inference"}},
+		{"chat lost first tool result", formatChat, "gpt-6.1-terra", "", "wrong_code", []string{"proper inference"}},
+		{"chat lost second tool result", formatChat, "gpt-6.1-terra", "", "wrong_receipt", []string{"proper inference"}},
+		{"chat missing cache read", formatChat, "gpt-6.1-terra", discountedGPT, "no_cache_read", []string{"caching"}},
+		{"chat partial cache read", formatChat, "gpt-6.1-terra", discountedGPT, "partial_cache", []string{"caching", "930", "4650"}},
+		{"chat missing usage", formatChat, "gpt-6.1-terra", "", "no_usage", []string{"limits on callers"}},
+		{"chat missing model", formatChat, "gpt-6.1-terra", "", "no_model", []string{"auditability"}},
 	} {
 		x.checks.setFault(c.format, c.fault)
 		extra := ""
@@ -997,8 +1034,13 @@ func TestABackendIsRefusedWhenACheckFails(t *testing.T) {
 		body := fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_FAKE","formats":[%q],"check_models":{%q:%q},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":99%s}`,
 			x.backURL, c.format, c.format, c.model, extra)
 		msg := x.admin("PUT", "/api/backends/fake", body, 400)
-		if !strings.Contains(msg, c.format) || !strings.Contains(msg, c.want) {
-			t.Errorf("%s: got %s, want %q and %q", c.what, msg, c.format, c.want)
+		if !strings.Contains(msg, c.format) {
+			t.Errorf("%s: got %s, want %q", c.what, msg, c.format)
+		}
+		for _, want := range c.want {
+			if !strings.Contains(msg, want) {
+				t.Errorf("%s: got %s, want %q", c.what, msg, want)
+			}
 		}
 		for _, secret := range x.checks.codes() {
 			if strings.Contains(msg, secret) {
