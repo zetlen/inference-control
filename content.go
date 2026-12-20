@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -86,17 +87,21 @@ func linkedPart(raw json.RawMessage) (int64, error) {
 			link = true
 		}
 	}
-	file := b
+	files := []map[string]field{b}
 	if has("file") && first(b["file"].raw) == '{' {
-		if file, err = topFields(b["file"].raw); err != nil {
+		inner, err := topFields(b["file"].raw)
+		if err != nil {
 			return 0, err
 		}
-		_, stored := file["file_id"]
+		_, stored := inner["file_id"]
 		link = link || stored
+		files = append(files, inner)
 	}
-	// The data of a file can be given as an address. Base64 has no colon.
-	if d := text(file["file_data"].raw); strings.Contains(d, ":") && !strings.HasPrefix(d, "data:") {
-		link = true
+	for _, f := range files {
+		// The data of a file can be given as an address. Base64 has no colon.
+		if d := text(f["file_data"].raw); strings.Contains(d, ":") && !strings.HasPrefix(d, "data:") {
+			link = true
+		}
 	}
 	_, named := b["id"]
 	if kind == "item_reference" || (named && kind == "" && !has("content")) {
@@ -126,37 +131,63 @@ func picksModel(fields map[string]field) string {
 			return name
 		}
 	}
-	var tools any
-	json.Unmarshal(fields["tools"].raw, &tools)
-	if namesModel(tools) {
+	if toolsPickModel(fields["tools"].raw) {
 		return "a tool with its own model"
 	}
 	return ""
 }
 
-// namesModel looks for a setting called model at any depth. The caller's own functions are left out:
-// what they describe is arguments, which may have any names.
-func namesModel(v any) bool {
-	switch v := v.(type) {
-	case []any:
-		for _, x := range v {
-			if namesModel(x) {
+func toolsPickModel(raw json.RawMessage) bool {
+	var tools []json.RawMessage
+	if first(raw) != '[' {
+		return false
+	}
+	if json.Unmarshal(raw, &tools) != nil {
+		return true
+	}
+	return slices.ContainsFunc(tools, toolPicksModel)
+}
+
+// toolPicksModel reports whether a tool has a setting for a model. What a caller's own function takes as
+// arguments may have any names, so the description of those is left out, and nothing else is.
+func toolPicksModel(raw json.RawMessage) bool {
+	tool, err := topFields(raw)
+	if err != nil {
+		return true
+	}
+	kind := text(tool["type"].raw)
+	for name, f := range tool {
+		switch {
+		case (kind == "" || kind == "custom") && name == "input_schema",
+			kind == "function" && (name == "parameters" || name == "function"),
+			kind == "custom" && name == "format":
+		case kind == "namespace" && name == "tools": // a group of functions
+			if toolsPickModel(f.raw) {
+				return true
+			}
+		default:
+			if aboutModel(name) || settingPicksModel(f.raw) {
 				return true
 			}
 		}
-	case map[string]any:
-		kind, _ := v["type"].(string)
-		if kind == "" || kind == "function" || kind == "custom" {
-			// Anthropic's functions have no type. Nothing else without one is a tool.
-			if _, ok := v["name"]; ok {
-				return false
-			}
-			if _, ok := v["function"]; ok {
-				return false
-			}
+	}
+	return false
+}
+
+func aboutModel(name string) bool { return strings.Contains(strings.ToLower(name), "model") }
+
+func settingPicksModel(raw json.RawMessage) bool {
+	switch first(raw) {
+	case '[':
+		var items []json.RawMessage
+		return json.Unmarshal(raw, &items) != nil || slices.ContainsFunc(items, settingPicksModel)
+	case '{':
+		fields, err := topFields(raw)
+		if err != nil {
+			return true
 		}
-		for name, x := range v {
-			if strings.EqualFold(name, "model") || strings.EqualFold(name, "models") || namesModel(x) {
+		for name, f := range fields {
+			if aboutModel(name) || settingPicksModel(f.raw) {
 				return true
 			}
 		}
