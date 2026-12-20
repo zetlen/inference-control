@@ -13,6 +13,7 @@ work as they do without it.
 - records what each call used and cost
 
 Fallback chains and `/metrics` are not built.
+
 ## Run it
 
 It needs Postgres and Go 1.27 or newer. It creates its tables at the first start.
@@ -82,7 +83,7 @@ curl -X PUT localhost:8080/api/backends/google -H "Authorization: Bearer $IC_ADM
   "auth": "x-goog-api-key",
   "formats": ["gemini"],
   "check_models": {"gemini": "gemini-3.1-pro-preview"},
-  "estimate": {"input": 2, "cache_read": 0.2, "cache_write": 2, "output": 12, "web_search": 0.014},
+  "estimate": {"input": 4, "cache_read": 0.4, "cache_write": 4, "output": 20, "web_search": 0.035},
   "position": 0
 }'
 ```
@@ -128,10 +129,12 @@ search result input tokens cannot be bounded ahead of time and can overshoot the
 settles. On Gemini, `cachedContent`, `fileData`, inline video, and unbounded server tools (`codeExecution`,
 `urlContext`, `googleMaps`, `fileSearch`, `computerUse`, `mcpServers`) are refused; `googleSearch` is
 allowed and holds for 5 search queries per call before settling for the number reported in the answer, so
-a call that executes more than 5 search queries can overshoot the hold until it settles. `countTokens` is
-free but still requires a valid key and an allowed model. Calls whose cost is estimated (including all
-Anthropic and Gemini calls) are marked with `cost_estimated: true` and their `cost_source` in
-`GET /api/calls`.
+a call that executes more than 5 search queries can overshoot the hold until it settles. Inline PDFs are
+held as one image (5,000 tokens plus byte size) rather than Google's 1,000-page maximum, so a multi-page
+PDF can overshoot the hold until it settles. `countTokens` is free but still requires a valid key and an
+allowed model. Calls whose cost is estimated (including all Anthropic and Gemini calls) are marked with
+`cost_estimated: true` and their `cost_source` in `GET /api/calls`.
+
 ## License
 
 GNU General Public License, version 3 or later. See [COPYING](COPYING).

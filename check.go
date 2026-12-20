@@ -24,6 +24,9 @@ const (
 	checkProgram   = "inference-control/check"
 )
 
+// geminiCacheRetryWait pauses between opportunistic Gemini implicit-cache retry attempts.
+var geminiCacheRetryWait = time.Second
+
 var checkWords = [64]string{
 	"oak", "elm", "ash", "fir", "pine", "birch", "maple", "cedar",
 	"river", "brook", "lake", "pond", "cove", "bay", "ridge", "cliff",
@@ -171,7 +174,16 @@ func (s *server) checkFormat(ctx context.Context, format, asked string, to route
 		attempts = 3
 	}
 	var lastIn1, lastCacheRead int64
-	for range attempts {
+	for i := range attempts {
+		if i > 0 && geminiCacheRetryWait > 0 {
+			t := time.NewTimer(geminiCacheRetryWait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+			}
+		}
 		r2, err := s.sendCheck(ctx, format, asked, body2, to, 2)
 		if err != nil {
 			return err
@@ -390,6 +402,7 @@ func marshalCheckBody(format, cacheKey, model string, items []json.RawMessage) [
 		panic("unsupported format " + format)
 	}
 }
+
 func (s *server) sendCheck(ctx context.Context, format, asked string, body []byte, to route, n int) (checkResult, error) {
 	q, err := readRequest(format, body)
 	if err != nil {
@@ -421,6 +434,7 @@ func (s *server) sendCheck(ctx context.Context, format, asked string, body []byt
 	if err := s.authorize(req.Header, to.backend); err != nil {
 		return checkResult{}, fmt.Errorf("proper inference: call %d %v", n, err)
 	}
+
 	dearest := to.price.dearest()
 	started := s.now()
 	most := q.most()
@@ -591,6 +605,7 @@ func (sc *streamCheck) line(l []byte) {
 		sc.geminiEvent(d)
 	}
 }
+
 func (sc *streamCheck) anthropicEvent(d []byte) {
 	var e struct {
 		Type         string `json:"type"`

@@ -21,6 +21,7 @@ type listed struct {
 	outputTokenLimit int64  // Gemini Model.outputTokenLimit when reported
 	geminiRaw        json.RawMessage
 }
+
 type modelList struct {
 	models []listed
 	at     time.Time
@@ -59,9 +60,10 @@ func (s *server) listModels(ctx context.Context, b backend) ([]listed, error) {
 				Prompt      string        `json:"prompt"`
 				Audio       string        `json:"audio"`
 				AudioCache  string        `json:"input_audio_cache"`
-				ImageToken  string        `json:"image_token"`
+				Image       string        `json:"image"`
 				Completion  string        `json:"completion"`
 				AudioOutput string        `json:"audio_output"`
+				ImageOutput string        `json:"image_output"`
 				Read        string        `json:"input_cache_read"`
 				Write       string        `json:"input_cache_write"`
 				Write1h     string        `json:"input_cache_write_1h"`
@@ -125,11 +127,14 @@ func (s *server) listModels(ctx context.Context, b backend) ([]listed, error) {
 					if v, ok := perMillion(p.AudioCache); ok {
 						pr.AudioCacheRead = v
 					}
-					if v, ok := perMillion(p.ImageToken); ok {
+					if v, ok := perMillion(p.Image); ok {
 						pr.ImageInput = v
 					}
 					if v, ok := perMillion(p.AudioOutput); ok {
 						pr.AudioOutput = v
+					}
+					if v, ok := perMillion(p.ImageOutput); ok {
+						pr.ImageOutput = v
 					}
 					if v, ok := perMillion(p.Read); ok {
 						pr.CacheRead = v

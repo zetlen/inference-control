@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakeGoogle struct {
@@ -43,6 +44,7 @@ func newFakeGoogle(t *testing.T, onCall func(w http.ResponseWriter, r *http.Requ
 				`],"nextPageToken":"page2"}`,
 			`{"models":[` +
 				`{"name":"models/gemini-2.5-flash","outputTokenLimit":65536,"supportedGenerationMethods":["generateContent","countTokens"]},` +
+				`{"name":"models/gemini-3-pro-image","outputTokenLimit":32768,"supportedGenerationMethods":["generateContent","countTokens"]},` +
 				`{"name":"models/gemini-brand-new-7","outputTokenLimit":32768,"supportedGenerationMethods":["generateContent"]},` +
 				`{"name":"models/gemini-free-elsewhere","outputTokenLimit":32768,"supportedGenerationMethods":["generateContent"]},` +
 				`{"name":"models/gemini-no-limit","supportedGenerationMethods":["generateContent"]},` +
@@ -146,7 +148,7 @@ func (fg *fakeGoogle) serveCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	if fault == "not_sse" {
 		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5},"modelVersion":"`+model+`"}`)
+		io.WriteString(w, `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15},"modelVersion":"`+model+`"}`)
 		return
 	}
 
@@ -229,7 +231,7 @@ func (fg *fakeGoogle) serveCheck(w http.ResponseWriter, r *http.Request) {
 			writeSSE(fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"sig_confirm_1","functionCall":{"id":"call_confirm_1","name":"confirm","args":{"code":%q}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4650,"candidatesTokenCount":15,"thoughtsTokenCount":5,"totalTokenCount":4670},"modelVersion":%q}`, code, respModel))
 			return
 		}
-		writeSSE(fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[{"text":"no tool"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4650,"candidatesTokenCount":15},"modelVersion":%q}`, respModel))
+		writeSSE(fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[{"text":"no tool"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4650,"candidatesTokenCount":15,"totalTokenCount":4665},"modelVersion":%q}`, respModel))
 		return
 	}
 
@@ -272,7 +274,7 @@ func (fg *fakeGoogle) serveCheck(w http.ResponseWriter, r *http.Request) {
 	if fault == "no_usage" {
 		writeSSE(fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[{"text":%q}]}}],"modelVersion":%q}`, reply[:mid], respModel))
 	} else {
-		writeSSE(fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[{"text":%q}]}}],"usageMetadata":{"promptTokenCount":4700,"cachedContentTokenCount":%d,"candidatesTokenCount":2},"modelVersion":%q}`, reply[:mid], cacheRead, respModel))
+		writeSSE(fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[{"text":%q}]}}],"usageMetadata":{"promptTokenCount":4700,"cachedContentTokenCount":%d,"candidatesTokenCount":2,"totalTokenCount":4702},"modelVersion":%q}`, reply[:mid], cacheRead, respModel))
 	}
 	if fault == "cut_stream" {
 		return
@@ -287,9 +289,10 @@ func (fg *fakeGoogle) serveCheck(w http.ResponseWriter, r *http.Request) {
 const openRouterGeminiModels = `{"data":[
 	{"id":"anthropic/claude-opus-5.5","pricing":{"prompt":"0.000004","completion":"0.00002","input_cache_read":"0.0000002","input_cache_write":"0.000005"}},
 	{"id":"openai/gpt-6-luna","pricing":{"prompt":"0.000001","completion":"0.000005"}},
-	{"id":"google/gemini-3.1-pro-preview","pricing":{"prompt":"0.000002","completion":"0.000012","input_cache_read":"0.0000002","web_search":"0.014","overrides":[{"min_prompt_tokens":200000,"prompt":"0.000004","completion":"0.000018","input_cache_read":"0.0000004"}]}},
-	{"id":"google/gemini-3.1-flash-lite","pricing":{"prompt":"0.00000025","audio":"0.0000005","input_audio_cache":"0.00000005","image_token":"0.00000025","completion":"0.0000015","audio_output":"0.000009","input_cache_read":"0.000000025","web_search":"0.014"}},
-	{"id":"google/gemini-2.5-flash","pricing":{"prompt":"0.0000003","audio":"0.000001","input_audio_cache":"0.0000001","completion":"0.0000025","input_cache_read":"0.00000003"}},
+	{"id":"google/gemini-3.1-pro-preview","pricing":{"prompt":"0.000002","completion":"0.000012","image":"0.000002","audio":"0.000002","input_audio_cache":"0.0000002","input_cache_read":"0.0000002","internal_reasoning":"0.000012","web_search":"0.014","overrides":[{"min_prompt_tokens":200000,"prompt":"0.000004","completion":"0.000018","input_cache_read":"0.0000004"}]}},
+	{"id":"google/gemini-3.1-flash-lite","pricing":{"prompt":"0.00000025","audio":"0.0000005","input_audio_cache":"0.00000005","image":"0.00000025","completion":"0.0000015","audio_output":"0.000009","input_cache_read":"0.000000025","internal_reasoning":"0.0000015","web_search":"0.014"}},
+	{"id":"google/gemini-3-pro-image","pricing":{"prompt":"0.000002","completion":"0.000012","image":"0.000002","image_output":"0.00012","audio":"0.000002","input_audio_cache":"0.0000002","web_search":"0.014","internal_reasoning":"0.000012","input_cache_read":"0.0000002","input_cache_write":"0.000000375"}},
+	{"id":"google/gemini-2.5-flash","pricing":{"prompt":"0.0000003","image":"0.000001","audio":"0.000001","input_audio_cache":"0.0000001","completion":"0.0000025","input_cache_read":"0.00000003"}},
 	{"id":"google/gemini-brand-new-7","pricing":{"prompt":"-1","completion":"-1"}},
 	{"id":"free/gemini-free-elsewhere","pricing":{"prompt":"0","completion":"0"}}
 ]}`
@@ -404,7 +407,10 @@ func TestGeminiModelsChecksAuthAndBodyPassthrough(t *testing.T) {
 	}
 	fg.checks.setFault("", "")
 
-	// Three opportunistic cache misses in a row fail; two misses followed by a hit on attempt 3 passes.
+	// Three opportunistic cache misses in a row fail; two misses followed by a hit on attempt 3 passes after short retry waits.
+	origRetryWait := geminiCacheRetryWait
+	geminiCacheRetryWait = 15 * time.Millisecond
+	t.Cleanup(func() { geminiCacheRetryWait = origRetryWait })
 	fg.mu.Lock()
 	fg.checkMisses = 3
 	fg.checkAttempt = 0
@@ -416,8 +422,11 @@ func TestGeminiModelsChecksAuthAndBodyPassthrough(t *testing.T) {
 	fg.checkMisses = 2
 	fg.checkAttempt = 0
 	fg.mu.Unlock()
+	retryStart := time.Now()
 	putGoogle(200)
-
+	if time.Since(retryStart) < 25*time.Millisecond {
+		t.Errorf("expected short retry pause between Gemini cache attempts")
+	}
 	// Check calls are recorded with key_id=nil and program=checkProgram, without leaking prompts/secrets.
 	var googleCalls int
 	for _, c := range x.calls() {
@@ -530,7 +539,7 @@ func TestGeminiEndpointsPathSafetyAndCountTokens(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}`)
+		io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}}`)
 	})
 	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
 	x.admin("PUT", "/api/backends/google", fmt.Sprintf(
@@ -655,8 +664,8 @@ func TestGeminiUsageStreamingPricingHoldsAndRefusals(t *testing.T) {
 	// and thoughtSignature passed through unchanged.
 	nextCT = "text/event-stream"
 	nextResp = strings.Join([]string{
-		`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"thinking","thought":true},{"functionCall":{"name":"read","args":{}},"thoughtSignature":"sig_pass_1"}]}}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":800,"candidatesTokenCount":10,"thoughtsTokenCount":20},"modelVersion":"gemini-3.1-pro-preview"}`,
-		`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1200,"cachedContentTokenCount":800,"toolUsePromptTokenCount":300,"candidatesTokenCount":100,"thoughtsTokenCount":400},"modelVersion":"gemini-3.1-pro-preview"}`,
+		`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"thinking","thought":true},{"functionCall":{"name":"read","args":{}},"thoughtSignature":"sig_pass_1"}]}}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":800,"candidatesTokenCount":10,"thoughtsTokenCount":20,"totalTokenCount":1030},"modelVersion":"gemini-3.1-pro-preview"}`,
+		`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1200,"cachedContentTokenCount":800,"toolUsePromptTokenCount":300,"candidatesTokenCount":100,"thoughtsTokenCount":400,"totalTokenCount":2000},"modelVersion":"gemini-3.1-pro-preview"}`,
 		"",
 	}, "\n\n")
 	resp, body := x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse", hdr, `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":1000,"thinkingConfig":{"includeThoughts":true,"thinkingBudget":500}}}`)
@@ -671,9 +680,9 @@ func TestGeminiUsageStreamingPricingHoldsAndRefusals(t *testing.T) {
 
 	// 2. streamGenerateContent WITHOUT alt=sse (JSON array stream): parses chunks incrementally.
 	nextCT = "application/json"
-	nextResp = `[{"candidates":[{"content":{"role":"model","parts":[{"text":"a"}]}}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":50},"modelVersion":"gemini-3.1-pro-preview"},` +
+	nextResp = `[{"candidates":[{"content":{"role":"model","parts":[{"text":"a"}]}}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":50,"totalTokenCount":1050},"modelVersion":"gemini-3.1-pro-preview"},` +
 		"\n" +
-		`{"candidates":[{"content":{"role":"model","parts":[{"text":"b"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":500,"candidatesTokenCount":100,"thoughtsTokenCount":100},"modelVersion":"gemini-3.1-pro-preview"}]`
+		`{"candidates":[{"content":{"role":"model","parts":[{"text":"b"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":500,"candidatesTokenCount":100,"thoughtsTokenCount":100,"totalTokenCount":1200},"modelVersion":"gemini-3.1-pro-preview"}]`
 	resp, body = x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent", hdr, `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":1000}}`)
 	if resp.StatusCode != 200 || !strings.Contains(body, `"text":"b"`) {
 		t.Fatalf("JSON array stream failed: %d %s", resp.StatusCode, body)
@@ -740,7 +749,7 @@ func TestGeminiUsageStreamingPricingHoldsAndRefusals(t *testing.T) {
 
 	// (c) Audio & image pricing on gemini-3.1-flash-lite: hold uses audio/image rates and settles per modalityTokensDetails.
 	nextCT = "application/json"
-	nextResp = `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":400,"candidatesTokenCount":200,"promptTokensDetails":[{"modality":"TEXT","tokenCount":400},{"modality":"AUDIO","tokenCount":400},{"modality":"DOCUMENT","tokenCount":200}],"cacheTokensDetails":[{"modality":"TEXT","tokenCount":200},{"modality":"AUDIO","tokenCount":200}],"candidatesTokensDetails":[{"modality":"AUDIO","tokenCount":100},{"modality":"TEXT","tokenCount":100}]},"modelVersion":"gemini-3.1-flash-lite"}`
+	nextResp = `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":400,"candidatesTokenCount":200,"totalTokenCount":1200,"promptTokensDetails":[{"modality":"TEXT","tokenCount":400},{"modality":"AUDIO","tokenCount":400},{"modality":"DOCUMENT","tokenCount":200}],"cacheTokensDetails":[{"modality":"TEXT","tokenCount":200},{"modality":"AUDIO","tokenCount":200}],"candidatesTokensDetails":[{"modality":"AUDIO","tokenCount":100},{"modality":"TEXT","tokenCount":100}]},"modelVersion":"gemini-3.1-flash-lite"}`
 	// Uncached text=200*$0.25 + uncached audio=200*$0.50 + uncached doc/img=200*$0.25 + cached text=200*$0.025 + cached audio=200*$0.05 + out text=100*$1.50 + out audio=100*$9 =
 	// 50 + 100 + 50 + 5 + 10 + 150 + 900 = 1265 -> $0.001265.
 	if resp, body := x.doRaw("POST", "/v1beta/models/gemini-3.1-flash-lite:generateContent", hdr, `{"contents":[{"parts":[{"inlineData":{"mimeType":"audio/mp3","data":"AAAA"}},{"inlineData":{"mimeType":"application/pdf","data":"AAAA"}}]}],"generationConfig":{"maxOutputTokens":500,"responseModalities":["AUDIO"]}}`); resp.StatusCode != 200 {
@@ -756,7 +765,7 @@ func TestGeminiUsageStreamingPricingHoldsAndRefusals(t *testing.T) {
 	resp, body = x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:generateContent", map[string]string{"x-goog-api-key": kPrio, "Content-Type": "application/json"}, `{"contents":[{"parts":[{"text":"hi"}]}],"serviceTier":"priority","generationConfig":{"maxOutputTokens":1000}}`)
 	assertGeminiError(t, resp, body, 402, "RESOURCE_EXHAUSTED")
 
-	nextResp = `{"candidates":[{"finishReason":"STOP"}],"serviceTier":"standard","usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":1000},"modelVersion":"gemini-3.1-pro-preview"}`
+	nextResp = `{"candidates":[{"finishReason":"STOP"}],"serviceTier":"standard","usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":1000,"totalTokenCount":2000},"modelVersion":"gemini-3.1-pro-preview"}`
 	if resp, body := x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:generateContent", hdr, `{"contents":[{"parts":[{"text":"hi"}]}],"serviceTier":"priority","generationConfig":{"maxOutputTokens":1000}}`); resp.StatusCode != 200 {
 		t.Fatalf("priority downgrade call failed: %d %s", resp.StatusCode, body)
 	}
@@ -765,7 +774,7 @@ func TestGeminiUsageStreamingPricingHoldsAndRefusals(t *testing.T) {
 		t.Errorf("priority downgrade recorded %+v, want 0.014000000 standard", c)
 	}
 
-	nextResp = `{"candidates":[{"finishReason":"STOP"}],"serviceTier":"flex","usageMetadata":{"promptTokenCount":2000,"cachedContentTokenCount":1000,"candidatesTokenCount":1000},"modelVersion":"gemini-3.1-pro-preview"}`
+	nextResp = `{"candidates":[{"finishReason":"STOP"}],"serviceTier":"flex","usageMetadata":{"promptTokenCount":2000,"cachedContentTokenCount":1000,"candidatesTokenCount":1000,"totalTokenCount":3000},"modelVersion":"gemini-3.1-pro-preview"}`
 	if resp, body := x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:generateContent", hdr, `{"contents":[{"parts":[{"text":"hi"}]}],"serviceTier":"flex","generationConfig":{"maxOutputTokens":1000}}`); resp.StatusCode != 200 {
 		t.Fatalf("flex call failed: %d %s", resp.StatusCode, body)
 	}
@@ -781,7 +790,7 @@ func TestGeminiUsageStreamingPricingHoldsAndRefusals(t *testing.T) {
 	resp, body = x.doRaw("POST", "/v1beta/models/gemini-3.1-flash-lite:generateContent", map[string]string{"x-goog-api-key": kSearch, "Content-Type": "application/json"}, `{"contents":[{"parts":[{"text":"heron"}],"role":"user"}],"generationConfig":{},"tools":[{"googleSearch":{}}]}`)
 	assertGeminiError(t, resp, body, 402, "RESOURCE_EXHAUSTED")
 
-	nextResp = `{"candidates":[{"content":{"role":"model","parts":[{"text":"answer"}]},"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["heron","","heron","great blue heron"]}}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":100},"modelVersion":"gemini-3.1-flash-lite"}`
+	nextResp = `{"candidates":[{"content":{"role":"model","parts":[{"text":"answer"}]},"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["heron","","heron","great blue heron"]}}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":100,"totalTokenCount":1100},"modelVersion":"gemini-3.1-flash-lite"}`
 	if resp, body := x.doRaw("POST", "/v1beta/models/gemini-3.1-flash-lite:generateContent", hdr, `{"contents":[{"parts":[{"text":"heron"}],"role":"user"}],"generationConfig":{},"tools":[{"googleSearch":{}}]}`); resp.StatusCode != 200 {
 		t.Fatalf("googleSearch call failed: %d %s", resp.StatusCode, body)
 	}
@@ -815,7 +824,7 @@ func TestGeminiUsageStreamingPricingHoldsAndRefusals(t *testing.T) {
 
 	// 5. Unknown/free-elsewhere models use Google backend estimate (never free); admin prices override OpenRouter.
 	for _, m := range []string{"gemini-brand-new-7", "gemini-free-elsewhere"} {
-		nextResp = fmt.Sprintf(`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":100},"modelVersion":%q}`, m)
+		nextResp = fmt.Sprintf(`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":100,"totalTokenCount":1100},"modelVersion":%q}`, m)
 		if resp, body := x.doRaw("POST", "/v1beta/models/"+m+":generateContent", hdr, `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":100}}`); resp.StatusCode != 200 {
 			t.Fatalf("%s call failed: %d %s", m, resp.StatusCode, body)
 		}
@@ -828,7 +837,7 @@ func TestGeminiUsageStreamingPricingHoldsAndRefusals(t *testing.T) {
 	x.admin("PUT", "/api/backends/google", fmt.Sprintf(
 		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-3.1-pro-preview"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"prices":{"gemini-3.1-pro-preview":{"input":5,"cache_read":0.5,"output":25}},"position":0}`,
 		fg.server.URL), 200)
-	nextResp = `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":1000},"modelVersion":"gemini-3.1-pro-preview"}`
+	nextResp = `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":1000,"totalTokenCount":2000},"modelVersion":"gemini-3.1-pro-preview"}`
 	if resp, body := x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:generateContent", hdr, `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":1000}}`); resp.StatusCode != 200 {
 		t.Fatalf("admin set price failed: %d %s", resp.StatusCode, body)
 	}
@@ -855,5 +864,97 @@ func TestGeminiZeroPriceRequiresTokenLimit(t *testing.T) {
 	resp, body = x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:generateContent", map[string]string{"x-goog-api-key": withTokens, "Content-Type": "application/json"}, `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":100}}`)
 	if resp.StatusCode != 200 {
 		t.Fatalf("free model with token limit failed: %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestGeminiHeaderAllowlistTotalTokenCountAndImagePricing(t *testing.T) {
+	x := start(t, answer)
+	x.admin("DELETE", "/api/backends/fake", "", 200)
+	addGeminiOpenRouter(t, x)
+	var nextResp string
+	fg := newFakeGoogle(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, ":countTokens") {
+			io.WriteString(w, `{"totalTokens":42}`)
+			return
+		}
+		io.WriteString(w, nextResp)
+	})
+	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
+	x.admin("PUT", "/api/backends/google", fmt.Sprintf(
+		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-3.1-pro-preview"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":0}`,
+		fg.server.URL), 200)
+
+	k := x.key(roomy)
+	reqHeaders := map[string]string{
+		"x-goog-api-key":    k,
+		"Content-Type":      "application/json",
+		"Accept":            "application/json",
+		"User-Agent":        "antigravity/1.6.1",
+		"X-Goog-Api-Client": "gl-node/22.0",
+		"X-Goog-FieldMask":  "candidates.content,modelVersion,usageMetadata.promptTokenCount,usageMetadata.candidatesTokenCount",
+		"X-Custom-Extra":    "should-not-forward",
+	}
+
+	// 1. Both generateContent and countTokens forward only allowlisted Gemini headers (dropping X-Goog-FieldMask).
+	nextResp = `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":100,"totalTokenCount":1100},"modelVersion":"gemini-3.1-pro-preview"}`
+	for _, path := range []string{
+		"/v1beta/models/gemini-3.1-pro-preview:generateContent",
+		"/v1beta/models/gemini-3.1-pro-preview:countTokens",
+	} {
+		if resp, body := x.doRaw("POST", path, reqHeaders, `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":64}}`); resp.StatusCode != 200 {
+			t.Fatalf("%s failed: %d %s", path, resp.StatusCode, body)
+		}
+		fg.mu.Lock()
+		gotHead := fg.lastHead
+		fg.mu.Unlock()
+		for _, want := range []string{"Content-Type", "Accept", "User-Agent", "X-Goog-Api-Client"} {
+			if gotHead.Get(want) != reqHeaders[want] {
+				t.Errorf("%s header %s = %q, want %q", path, want, gotHead.Get(want), reqHeaders[want])
+			}
+		}
+		if gotHead.Get("X-Goog-FieldMask") != "" || gotHead.Get("X-Custom-Extra") != "" {
+			t.Errorf("%s leaked non-allowlisted headers upstream: %v", path, gotHead)
+		}
+	}
+
+	// 2. Missing totalTokenCount or totalTokenCount larger than counted parts falls back to costHeld (most).
+	for _, partialResp := range []string{
+		`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":20},"modelVersion":"gemini-3.1-pro-preview"}`,
+		`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":20,"totalTokenCount":11020},"modelVersion":"gemini-3.1-pro-preview"}`,
+	} {
+		nextResp = partialResp
+		if resp, body := x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:generateContent", reqHeaders, `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":5000}}`); resp.StatusCode != 200 {
+			t.Fatalf("partial usage call failed: %d %s", resp.StatusCode, body)
+		}
+		if c := x.calls()[0]; c.CostSource != costHeld || c.Tokens < 5000 {
+			t.Errorf("partial usage %s recorded %+v, want %s with >=5000 tokens", partialResp, c, costHeld)
+		}
+	}
+
+	// 3. OpenRouter image_output ($120/MTok) and image input prices govern both holds and settled costs.
+	kSmall := x.key(`{"name":"small-img","limits":[{"period":"total","usd":0.20}]}`)
+	// $0.20 is enough for 11,340 tokens at $12/MTok ($0.13608) but below $120/MTok ($1.3608).
+	resp, body := x.doRaw("POST", "/v1beta/models/gemini-3-pro-image:generateContent", map[string]string{"x-goog-api-key": kSmall, "Content-Type": "application/json"}, `{"contents":[{"parts":[{"text":"draw a heron"}]}],"generationConfig":{"responseModalities":["IMAGE"]}}`)
+	assertGeminiError(t, resp, body, 402, "RESOURCE_EXHAUSTED")
+
+	nextResp = `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":1120,"totalTokenCount":2120,"candidatesTokensDetails":[{"modality":"IMAGE","tokenCount":1120}]},"modelVersion":"gemini-3-pro-image"}`
+	if resp, body := x.doRaw("POST", "/v1beta/models/gemini-3-pro-image:generateContent", map[string]string{"x-goog-api-key": k, "Content-Type": "application/json"}, `{"contents":[{"parts":[{"text":"draw a heron"}]}],"generationConfig":{"responseModalities":["IMAGE"]}}`); resp.StatusCode != 200 {
+		t.Fatalf("gemini-3-pro-image call failed: %d %s", resp.StatusCode, body)
+	}
+	// 1000 * $2/MTok + 1120 * $120/MTok = $0.002 + $0.1344 = $0.1364.
+	if c := x.calls()[0]; c.Cost.String() != "0.136400000" {
+		t.Errorf("gemini-3-pro-image cost recorded %+v, want 0.136400000", c)
+	}
+
+	// OpenRouter "image" input rate ($1/MTok on gemini-2.5-flash vs $0.30/MTok text prompt) bills image input tokens.
+	nextResp = `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":100,"totalTokenCount":1100,"promptTokensDetails":[{"modality":"TEXT","tokenCount":400},{"modality":"IMAGE","tokenCount":600}]},"modelVersion":"gemini-2.5-flash"}`
+	if resp, body := x.doRaw("POST", "/v1beta/models/gemini-2.5-flash:generateContent", map[string]string{"x-goog-api-key": k, "Content-Type": "application/json"}, `{"contents":[{"parts":[{"inlineData":{"mimeType":"image/png","data":"AAAA"}}]}],"generationConfig":{"maxOutputTokens":100}}`); resp.StatusCode != 200 {
+		t.Fatalf("gemini-2.5-flash image input call failed: %d %s", resp.StatusCode, body)
+	}
+	// 400 * $0.30/MTok + 600 * $1/MTok + 100 * $2.50/MTok = $0.00012 + $0.0006 + $0.00025 = $0.00097.
+	if c := x.calls()[0]; c.Cost.String() != "0.000970000" {
+		t.Errorf("gemini-2.5-flash image input cost recorded %+v, want 0.000970000", c)
 	}
 }

@@ -91,6 +91,7 @@ paid backend.
 | Proper inference | A streamed conversation with a tool call and its result | The stream breaks, or the tool call or its result is lost |
 | Caching | The same conversation, one turn longer | A cached token costs less than another input token, and the second call does not read most of the first from the cache (Gemini retries up to three follow-up calls on the same prefix because its implicit cache is opportunistic) |
 | Limits on callers | The reported usage | The backend reports no token usage, because then no limit can hold |
+| Auditability | The record of both calls | A field below is missing |
 
 When several backends serve one model, an administrator puts the backends in order. The gateway never
 picks at random.

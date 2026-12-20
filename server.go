@@ -207,6 +207,18 @@ func (s *server) authorize(h http.Header, b backend) error {
 var notForwarded = []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
 	"Authorization", "X-Api-Key", "X-Goog-Api-Key", "Cookie", "Accept-Encoding", "Content-Length"}
 
+// geminiForwardedHeaders are the only caller request headers forwarded to Gemini endpoints,
+// preventing caller headers such as X-Goog-FieldMask from filtering usageMetadata or billing fields.
+var geminiForwardedHeaders = []string{"Content-Type", "Accept", "User-Agent", "X-Goog-Api-Client"}
+
+func copyGeminiHeaders(dst, src http.Header) {
+	for _, h := range geminiForwardedHeaders {
+		if vs := src.Values(h); len(vs) > 0 {
+			dst[http.CanonicalHeaderKey(h)] = append([]string(nil), vs...)
+		}
+	}
+}
+
 func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string) {
 	k, err := s.caller(r)
 	if err != nil {
@@ -317,19 +329,23 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err == nil {
-		req.Header = r.Header.Clone()
-		for _, conn := range req.Header.Values("Connection") {
-			for h := range strings.SplitSeq(conn, ",") {
-				if h = strings.TrimSpace(h); h != "" {
-					req.Header.Del(h)
+		if c.Format == formatGemini {
+			copyGeminiHeaders(req.Header, r.Header)
+		} else {
+			req.Header = r.Header.Clone()
+			for _, conn := range req.Header.Values("Connection") {
+				for h := range strings.SplitSeq(conn, ",") {
+					if h = strings.TrimSpace(h); h != "" {
+						req.Header.Del(h)
+					}
 				}
 			}
-		}
-		for _, h := range notForwarded {
-			req.Header.Del(h)
-		}
-		if c.Format == formatAnthropic && req.Header.Get("Anthropic-Version") == "" {
-			req.Header.Set("Anthropic-Version", anthropicVersion)
+			for _, h := range notForwarded {
+				req.Header.Del(h)
+			}
+			if c.Format == formatAnthropic && req.Header.Get("Anthropic-Version") == "" {
+				req.Header.Set("Anthropic-Version", anthropicVersion)
+			}
 		}
 		err = s.authorize(req.Header, to.backend)
 	}
@@ -709,17 +725,7 @@ func (s *server) serveGeminiCountTokens(w http.ResponseWriter, r *http.Request, 
 	targetURL := to.backend.BaseURL + "/v1beta/models/" + to.model + ":countTokens"
 	req, err := http.NewRequestWithContext(r.Context(), "POST", targetURL, bytes.NewReader(body))
 	if err == nil {
-		req.Header = r.Header.Clone()
-		for _, conn := range req.Header.Values("Connection") {
-			for h := range strings.SplitSeq(conn, ",") {
-				if h = strings.TrimSpace(h); h != "" {
-					req.Header.Del(h)
-				}
-			}
-		}
-		for _, h := range notForwarded {
-			req.Header.Del(h)
-		}
+		copyGeminiHeaders(req.Header, r.Header)
 		err = s.authorize(req.Header, to.backend)
 	}
 	if err != nil {

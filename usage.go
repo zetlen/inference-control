@@ -325,6 +325,7 @@ func (r *reader) line(l []byte) {
 		r.event(d)
 	}
 }
+
 func (r *reader) event(b []byte) {
 	type box struct {
 		Model string          `json:"model"`
@@ -639,6 +640,11 @@ func (r *reader) finishGemini(g *reported) {
 	}
 	if u.ThoughtsTokenCount != nil {
 		g.Output += *u.ThoughtsTokenCount
+	}
+	if u.TotalTokenCount == nil || *u.TotalTokenCount > promptTotal+g.Output {
+		g.corruptUsage = true
+		g.hasUsage = false
+		return
 	}
 	sumMods := func(lists ...[]geminiModalityCount) (audio, image int64, bad bool) {
 		for _, list := range lists {

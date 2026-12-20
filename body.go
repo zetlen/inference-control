@@ -125,6 +125,7 @@ func readRequest(format string, body []byte) (request, error) {
 	if json.Unmarshal(r.modelAt.raw, &r.model) != nil || r.model == "" {
 		return request{}, fmt.Errorf("the body names no model")
 	}
+	// A backend would pick another model from this list by itself, outside the key's models.
 	if _, ok := fields["models"]; ok {
 		return request{}, fmt.Errorf("the body has a list of models; name one in \"model\"")
 	}
