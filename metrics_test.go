@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -257,4 +258,79 @@ func TestMetricsEscapesLabelValues(t *testing.T) {
 	assertMetricLine(t, out, `inference_control_tokens_total{backend="fake",format="anthropic",key="`+escapedName+`",kind="cache_read"} 1000`)
 	assertMetricLine(t, out, `inference_control_cost_usd_total{backend="fake",format="anthropic",key="`+escapedName+`",estimated="true"} 0.001140000`)
 	assertMetricLine(t, out, `inference_control_refusals_total{key="`+escapedName+`",reason="budget"} 1`)
+}
+
+func TestMetricsExcludesInFlightCalls(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+
+	x := start(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		close(entered)
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"model":"gpt-6.1-terra","usage":{"prompt_tokens":100,"completion_tokens":50,"cost":0.0025}}`)
+	})
+
+	k := x.key(`{"name":"inflight","limits":[{"period":"month","usd":100}]}`)
+
+	var status int
+	var respBody string
+	var callErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req, err := http.NewRequest("POST", x.url+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.1-terra","max_tokens":50,"messages":[{"role":"user","content":"hi"}]}`))
+		if err != nil {
+			callErr = err
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+k)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			callErr = err
+			return
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			callErr = err
+			return
+		}
+		status, respBody = resp.StatusCode, string(b)
+	}()
+	defer func() {
+		unblock()
+		<-done
+	}()
+
+	<-entered
+
+	// Scrape directly while the call is held so running.Wait() does not block on the in-flight request.
+	resp, mid := x.do("GET", "/metrics", testAdmin, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("mid-flight GET /metrics: got %d, want 200: %s", resp.StatusCode, mid)
+	}
+	if strings.Contains(mid, `key="inflight"`) {
+		t.Fatalf("in-flight call leaked into /metrics before settling:\n%s", mid)
+	}
+
+	unblock()
+	<-done
+	if callErr != nil {
+		t.Fatalf("chat call error: %v", callErr)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("chat call failed: %d %s", status, respBody)
+	}
+	out := x.scrapeMetrics()
+	assertMetricLine(t, out, `inference_control_calls_total{backend="fake",format="chat",key="inflight",status="200"} 1`)
+	assertMetricLine(t, out, `inference_control_tokens_total{backend="fake",format="chat",key="inflight",kind="input"} 100`)
+	assertMetricLine(t, out, `inference_control_tokens_total{backend="fake",format="chat",key="inflight",kind="output"} 50`)
+	assertMetricLine(t, out, `inference_control_cost_usd_total{backend="fake",format="chat",key="inflight",estimated="false"} 0.002500000`)
+	if strings.Contains(out, `key="inflight",status="0"`) || strings.Contains(out, `key="inflight",estimated="true"`) {
+		t.Fatalf("unexpected transient held series after call settled:\n%s", out)
+	}
 }

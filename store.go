@@ -336,6 +336,7 @@ func (s *store) callMetrics(ctx context.Context) ([]callMetricRow, error) {
 		coalesce(sum(c.output_tokens), 0)::bigint,
 		coalesce(sum(c.cost_nano), 0)::bigint
 		FROM calls c LEFT JOIN keys k ON k.id = c.key_id
+		WHERE c.ended_at IS NOT NULL
 		GROUP BY c.backend, c.format, coalesce(k.name, ''), c.status, c.cost_source`)
 	if err != nil {
 		return nil, err

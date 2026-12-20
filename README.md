@@ -144,9 +144,9 @@ missing or wrong. It makes no calls to AI backends and responds with
 
 | Metric | Type | Labels | What it reports |
 |---|---|---|---|
-| `inference_control_calls_total` | counter | `backend`, `format`, `key`, `status` | Recorded calls from Postgres (`key=""` for backend check calls) |
-| `inference_control_tokens_total` | counter | `backend`, `format`, `key`, `kind` | Recorded tokens by `kind` (`input`, `cache_read`, `cache_write`, `cache_write_1h`, `output`) |
-| `inference_control_cost_usd_total` | counter | `backend`, `format`, `key`, `estimated` | Recorded cost in USD, split by whether the cost is estimated (`true` or `false`) |
+| `inference_control_calls_total` | counter | `backend`, `format`, `key`, `status` | Settled calls from Postgres (`key=""` for backend check calls) |
+| `inference_control_tokens_total` | counter | `backend`, `format`, `key`, `kind` | Settled tokens by `kind` (`input`, `cache_read`, `cache_write`, `cache_write_1h`, `output`) |
+| `inference_control_cost_usd_total` | counter | `backend`, `format`, `key`, `estimated` | Settled cost in USD, split by whether the cost is estimated (`true` or `false`) |
 | `inference_control_refusals_total` | counter | `key`, `reason` | In-memory count of gateway refusals (`budget`, `auth`, `permission`, `invalid_request`, `not_found`, `backend_error`) |
 | `inference_control_backend_check_ok` | gauge | `backend` | `1` when the latest backend check succeeded, `0` when it failed |
 | `inference_control_backend_check_timestamp_seconds` | gauge | `backend` | Unix timestamp in seconds of the latest backend check |
