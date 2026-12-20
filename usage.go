@@ -5,19 +5,31 @@ import (
 	"encoding/json"
 )
 
-// usage is the tokens of a call. Input leaves out the tokens read from or written to the cache.
-type usage struct{ Input, CacheRead, CacheWrite, Output int64 }
+// usage is the tokens and billable tool use of a call. Input leaves out tokens read from or written to the
+// cache. CacheWrite holds total cache write tokens; CacheWrite1h is the subset with a 1-hour TTL.
+type usage struct {
+	Input        int64
+	CacheRead    int64
+	CacheWrite   int64
+	CacheWrite1h int64
+	Output       int64
+	WebSearches  int64
+	Fast         bool
+	USGeo        bool
+}
 
-func (u usage) total() int64 { return u.Input + u.CacheRead + u.CacheWrite + u.Output }
+func (u usage) promptTokens() int64 { return u.Input + u.CacheRead + u.CacheWrite }
+func (u usage) total() int64        { return u.Input + u.CacheRead + u.CacheWrite + u.Output }
 
 // reported is what a backend's answer says about the call.
 type reported struct {
 	usage
-	cost     usd
-	hasCost  bool
-	hasUsage bool
-	finished bool // the backend said the answer was complete
-	model    string
+	cost           usd
+	hasCost        bool
+	hasUsage       bool
+	unknownToolFee bool // a server_tool_use field with an unknown fee was non-zero
+	finished       bool // the backend said the answer was complete
+	model          string
 }
 
 // reader collects the usage out of an answer as it passes through, for a plain answer and a stream.
@@ -35,9 +47,13 @@ type rawUsage struct {
 	InputTokens  *int64       `json:"input_tokens"`
 	OutputTokens *int64       `json:"output_tokens"`
 
-	// Anthropic Messages. input_tokens leaves these two out.
-	CacheRead  *int64 `json:"cache_read_input_tokens"`
-	CacheWrite *int64 `json:"cache_creation_input_tokens"`
+	// Anthropic Messages. input_tokens leaves cache read and write tokens out.
+	CacheRead     *int64            `json:"cache_read_input_tokens"`
+	CacheWrite    *int64            `json:"cache_creation_input_tokens"`
+	CacheCreation *rawCacheCreation `json:"cache_creation"`
+	ServerToolUse map[string]*int64 `json:"server_tool_use"`
+	Speed         *string           `json:"speed"`
+	InferenceGeo  *string           `json:"inference_geo"`
 
 	// OpenAI Responses. input_tokens includes the cached ones.
 	InputDetails *details `json:"input_tokens_details"`
@@ -48,9 +64,71 @@ type rawUsage struct {
 	PromptDetails    *details `json:"prompt_tokens_details"`
 }
 
+type rawCacheCreation struct {
+	Ephemeral5m *int64 `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1h *int64 `json:"ephemeral_1h_input_tokens"`
+}
+
 type details struct {
 	Cached *int64 `json:"cached_tokens"`
 	Write  *int64 `json:"cache_write_tokens"`
+}
+
+// merge keeps non-nil fields from next so an explicit null in a later stream event (such as Anthropic's
+// message_delta) never wipes out counts already reported in message_start.
+func (dst *rawUsage) merge(next rawUsage) {
+	if next.Cost != nil {
+		dst.Cost = next.Cost
+	}
+	if next.InputTokens != nil {
+		dst.InputTokens = next.InputTokens
+	}
+	if next.OutputTokens != nil {
+		dst.OutputTokens = next.OutputTokens
+	}
+	if next.CacheRead != nil {
+		dst.CacheRead = next.CacheRead
+	}
+	if next.CacheWrite != nil {
+		dst.CacheWrite = next.CacheWrite
+	}
+	if next.CacheCreation != nil {
+		if dst.CacheCreation == nil {
+			dst.CacheCreation = &rawCacheCreation{}
+		}
+		if next.CacheCreation.Ephemeral5m != nil {
+			dst.CacheCreation.Ephemeral5m = next.CacheCreation.Ephemeral5m
+		}
+		if next.CacheCreation.Ephemeral1h != nil {
+			dst.CacheCreation.Ephemeral1h = next.CacheCreation.Ephemeral1h
+		}
+	}
+	for k, val := range next.ServerToolUse {
+		if val != nil {
+			if dst.ServerToolUse == nil {
+				dst.ServerToolUse = map[string]*int64{}
+			}
+			dst.ServerToolUse[k] = val
+		}
+	}
+	if next.Speed != nil {
+		dst.Speed = next.Speed
+	}
+	if next.InferenceGeo != nil {
+		dst.InferenceGeo = next.InferenceGeo
+	}
+	if next.InputDetails != nil {
+		dst.InputDetails = next.InputDetails
+	}
+	if next.PromptTokens != nil {
+		dst.PromptTokens = next.PromptTokens
+	}
+	if next.CompletionTokens != nil {
+		dst.CompletionTokens = next.CompletionTokens
+	}
+	if next.PromptDetails != nil {
+		dst.PromptDetails = next.PromptDetails
+	}
 }
 
 func (r *reader) Write(p []byte) (int, error) {
@@ -88,7 +166,33 @@ func (r *reader) done() reported {
 	u, g := r.raw, &r.got
 	g.Output = v(u.OutputTokens, u.CompletionTokens)
 	if r.format == formatAnthropic {
-		g.Input, g.CacheRead, g.CacheWrite = v(u.InputTokens), v(u.CacheRead), v(u.CacheWrite)
+		g.Input, g.CacheRead = v(u.InputTokens), v(u.CacheRead)
+		cw := v(u.CacheWrite)
+		if u.CacheCreation != nil {
+			w5m := v(u.CacheCreation.Ephemeral5m)
+			w1h := v(u.CacheCreation.Ephemeral1h)
+			cw = max(cw, w5m+w1h)
+			// Any cache write tokens not accounted for by the TTL breakdown are priced at the higher 1h rate.
+			g.CacheWrite1h = w1h + (cw - w5m - w1h)
+		} else {
+			g.CacheWrite1h = cw
+		}
+		g.CacheWrite = cw
+		for k, val := range u.ServerToolUse {
+			n := v(val)
+			switch k {
+			case "web_search_requests":
+				g.WebSearches = n
+			case "web_fetch_requests":
+				// Web fetch has no fee outside tokens.
+			default:
+				if n > 0 {
+					g.unknownToolFee = true
+				}
+			}
+		}
+		g.Fast = u.Speed != nil && *u.Speed == "fast"
+		g.USGeo = u.InferenceGeo != nil && *u.InferenceGeo != "" && *u.InferenceGeo != "global"
 	} else {
 		d := details{}
 		for _, x := range []*details{u.InputDetails, u.PromptDetails} {
@@ -97,6 +201,7 @@ func (r *reader) done() reported {
 			}
 		}
 		g.CacheRead, g.CacheWrite = v(d.Cached), v(d.Write)
+		g.CacheWrite1h = g.CacheWrite
 		g.Input = max(v(u.InputTokens, u.PromptTokens)-g.CacheRead-g.CacheWrite, 0)
 	}
 	g.hasUsage = (u.InputTokens != nil || u.PromptTokens != nil) && (u.OutputTokens != nil || u.CompletionTokens != nil)
@@ -136,9 +241,10 @@ func (r *reader) event(b []byte) {
 			r.got.model = x.Model
 		}
 		if len(x.Usage) > 0 && string(x.Usage) != "null" {
-			// A later event replaces the counts it states and keeps the others: Anthropic states the input at
-			// the start of a stream and the output at its end.
-			json.Unmarshal(x.Usage, &r.raw)
+			var next rawUsage
+			if json.Unmarshal(x.Usage, &next) == nil {
+				r.raw.merge(next)
+			}
 			// Chat Completions states the usage once, at the end.
 			r.got.finished = r.got.finished || r.format == formatChat
 		}

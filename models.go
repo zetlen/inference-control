@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"net/http"
+	"net/url"
 	"path"
 	"slices"
 	"strings"
@@ -29,59 +31,137 @@ func commonName(id string) string { return spelling(id[strings.LastIndex(id, "/"
 
 func spelling(id string) string { return strings.ReplaceAll(strings.ToLower(id), ".", "-") }
 
-// listModels asks the backend for its models. The path is the same for every format it speaks.
+const maxModelPages = 100
+
+// listModels asks the backend for its models, following cursor pagination until the last page.
+// A partial or cut-short list is returned as an error.
 func (s *server) listModels(ctx context.Context, b backend) ([]listed, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", b.BaseURL+"/v1/models", nil)
-	if err != nil {
-		return nil, err
+	type rawOverride struct {
+		MinPromptTokens *float64 `json:"min_prompt_tokens"`
+		Prompt          string   `json:"prompt"`
+		Completion      string   `json:"completion"`
+		Read            string   `json:"input_cache_read"`
+		Write           string   `json:"input_cache_write"`
+		Write1h         string   `json:"input_cache_write_1h"`
 	}
-	if err := s.authorize(req.Header, b); err != nil {
-		return nil, err
-	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("the list of models answered %s", resp.Status)
-	}
-	var list struct {
+	type modelPage struct {
 		Data []struct {
 			ID      string `json:"id"`
 			Pricing *struct {
-				Prompt     string `json:"prompt"`
-				Completion string `json:"completion"`
-				Read       string `json:"input_cache_read"`
-				Write      string `json:"input_cache_write"`
+				Prompt     string        `json:"prompt"`
+				Completion string        `json:"completion"`
+				Read       string        `json:"input_cache_read"`
+				Write      string        `json:"input_cache_write"`
+				Write1h    string        `json:"input_cache_write_1h"`
+				WebSearch  string        `json:"web_search"`
+				Overrides  []rawOverride `json:"overrides"`
 			} `json:"pricing"`
 		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
-		return nil, err
+		HasMore bool   `json:"has_more"`
+		LastID  string `json:"last_id"`
 	}
 	var models []listed
-	for _, m := range list.Data {
-		l := listed{ID: m.ID}
-		if p := m.Pricing; p != nil {
-			in, ok1 := perMillion(p.Prompt)
-			out, ok2 := perMillion(p.Completion)
-			if ok1 && ok2 {
-				l.price = &price{Input: in, Output: out, CacheRead: in, CacheWrite: in}
-				// With no cache price listed, a cached token is taken to cost as much as any other.
-				if v, ok := perMillion(p.Read); ok {
-					l.price.CacheRead = v
-				}
-				if v, ok := perMillion(p.Write); ok {
-					l.price.CacheWrite = v
+	seenCursors := map[string]bool{}
+	afterID := ""
+	for page := range maxModelPages {
+		u := b.BaseURL + "/v1/models"
+		if afterID != "" {
+			u += "?after_id=" + url.QueryEscape(afterID)
+		}
+		req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+		if err != nil {
+			return nil, err
+		}
+		if contains(b.Formats, formatAnthropic) || b.Auth == "x-api-key" {
+			req.Header.Set("Anthropic-Version", anthropicVersion)
+		}
+		if err := s.authorize(req.Header, b); err != nil {
+			return nil, err
+		}
+		resp, err := s.client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		var list modelPage
+		status := resp.StatusCode
+		statusText := resp.Status
+		var decodeErr error
+		if status == 200 {
+			decodeErr = json.NewDecoder(resp.Body).Decode(&list)
+		}
+		resp.Body.Close()
+		if status != 200 {
+			return nil, fmt.Errorf("the list of models answered %s", statusText)
+		}
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		for _, m := range list.Data {
+			l := listed{ID: m.ID}
+			if p := m.Pricing; p != nil {
+				in, ok1 := perMillion(p.Prompt)
+				out, ok2 := perMillion(p.Completion)
+				if ok1 && ok2 {
+					pr := &price{Input: in, Output: out, CacheRead: in, CacheWrite: in}
+					// With no cache price listed, a cached token is taken to cost as much as any other.
+					if v, ok := perMillion(p.Read); ok {
+						pr.CacheRead = v
+					}
+					if v, ok := perMillion(p.Write); ok {
+						pr.CacheWrite = v
+					}
+					if v, ok := perMillion(p.Write1h); ok {
+						pr.CacheWrite1h = v
+					} else {
+						pr.CacheWrite1h = pr.CacheWrite
+					}
+					if p.WebSearch != "" {
+						if v, err := parseUSD(p.WebSearch); err == nil {
+							pr.WebSearch = v
+						}
+					}
+					for _, ov := range p.Overrides {
+						po := priceOverride{}
+						if ov.MinPromptTokens != nil && *ov.MinPromptTokens >= 0 && *ov.MinPromptTokens <= 1e12 && *ov.MinPromptTokens == math.Trunc(*ov.MinPromptTokens) {
+							n := int64(*ov.MinPromptTokens)
+							po.MinPromptTokens = &n
+						}
+						if v, ok := perMillion(ov.Prompt); ok {
+							po.Input = &v
+						}
+						if v, ok := perMillion(ov.Completion); ok {
+							po.Output = &v
+						}
+						if v, ok := perMillion(ov.Read); ok {
+							po.CacheRead = &v
+						}
+						if v, ok := perMillion(ov.Write); ok {
+							po.CacheWrite = &v
+						}
+						if v, ok := perMillion(ov.Write1h); ok {
+							po.CacheWrite1h = &v
+						}
+						if po.Input != nil || po.Output != nil || po.CacheRead != nil || po.CacheWrite != nil || po.CacheWrite1h != nil {
+							pr.Overrides = append(pr.Overrides, po)
+						}
+					}
+					l.price = pr
 				}
 			}
+			models = append(models, l)
 		}
-		models = append(models, l)
+		if !list.HasMore {
+			return models, nil
+		}
+		if list.LastID == "" || seenCursors[list.LastID] {
+			return nil, fmt.Errorf("the list of models was cut short at page %d", page+1)
+		}
+		seenCursors[list.LastID] = true
+		afterID = list.LastID
 	}
-	return models, nil
+	return nil, fmt.Errorf("the list of models exceeded %d pages", maxModelPages)
 }
 
 // perMillion turns a price for one token into a price for a million.
@@ -145,7 +225,20 @@ func find(models []listed, name string) (listed, bool, error) {
 	return same[0], true, nil
 }
 
-// routeTo builds the route to a listed model using the highest-priority price available.
+// stripDate removes a trailing -YYYYMMDD snapshot suffix from a model name, if present.
+func stripDate(id string) string {
+	if len(id) <= 9 || id[len(id)-9] != '-' {
+		return id
+	}
+	for _, c := range id[len(id)-8:] {
+		if c < '0' || c > '9' {
+			return id
+		}
+	}
+	return id[:len(id)-9]
+}
+
+// routeTo builds the route to a listed model using the highest-priority price on b itself.
 func (b backend) routeTo(m listed) route {
 	r := route{b, m.ID, *b.Estimate, costBackend}
 	if m.price != nil {
@@ -157,11 +250,42 @@ func (b backend) routeTo(m listed) route {
 	return r
 }
 
+// resolveRoute builds the route to m on b, falling back to another backend's listed price (such as
+// OpenRouter's) before b's blanket estimate. A free price on another backend is never inherited.
+func (s *server) resolveRoute(ctx context.Context, all []backend, b backend, m listed) route {
+	r := b.routeTo(m)
+	if r.source != costBackend {
+		return r
+	}
+	names := []string{m.ID}
+	if base := stripDate(m.ID); base != m.ID {
+		names = append(names, base)
+	}
+	for _, other := range all {
+		if other.Name == b.Name {
+			continue
+		}
+		otherModels, err := s.modelsOf(ctx, other, time.Hour)
+		if err != nil {
+			continue
+		}
+		for _, name := range names {
+			om, ok, err := find(otherModels, name)
+			if err == nil && ok && om.price != nil && !om.price.free() {
+				r.price, r.source = *om.price, costOther
+				return r
+			}
+		}
+	}
+	return r
+}
+
 func (s *server) route(ctx context.Context, k key, format, asked string) (route, error) {
-	backends, err := s.store.backends(ctx)
+	all, err := s.store.backends(ctx)
 	if err != nil {
 		return route{}, err
 	}
+	backends := all
 	name := asked
 	if first, rest, ok := strings.Cut(asked, "/"); ok {
 		if i := slices.IndexFunc(backends, func(b backend) bool { return b.Name == first }); i >= 0 {
@@ -191,7 +315,7 @@ func (s *server) route(ctx context.Context, k key, format, asked string) (route,
 			if !k.allows(m.ID) {
 				return route{}, refusal{403, "permission_error", fmt.Sprintf("This key may not use %s. It may use %s.", asked, strings.Join(k.Models, ", "))}
 			}
-			return b.routeTo(m), nil
+			return s.resolveRoute(ctx, all, b, m), nil
 		}
 	}
 	if len(unreachable) > 0 {

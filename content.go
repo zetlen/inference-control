@@ -194,3 +194,59 @@ func settingPicksModel(raw json.RawMessage) bool {
 	}
 	return false
 }
+
+// anthropicTools checks every tool in an Anthropic request against the tools whose fees are known:
+// zero-fee client and server tools are allowed, web_search requires max_uses so its fee can be held
+// before the call, and any other tool type (such as code_execution) is refused.
+func anthropicTools(raw json.RawMessage) (int64, error) {
+	if len(raw) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		return 0, nil
+	}
+	var tools []json.RawMessage
+	if first(raw) != '[' || json.Unmarshal(raw, &tools) != nil {
+		return 0, fmt.Errorf("tools must be a JSON array")
+	}
+	var searches int64
+	for _, t := range tools {
+		fields, err := topFields(t)
+		if err != nil {
+			return 0, fmt.Errorf("a tool cannot be read: %w", err)
+		}
+		var kind string
+		if f, ok := fields["type"]; ok && string(bytes.TrimSpace(f.raw)) != "null" {
+			if err := json.Unmarshal(f.raw, &kind); err != nil {
+				return 0, fmt.Errorf("tool type must be a string")
+			}
+		}
+		switch {
+		case kind == "", kind == "custom", kind == "function":
+		case kind == "namespace":
+			n, err := anthropicTools(fields["tools"].raw)
+			if err != nil {
+				return 0, err
+			}
+			searches += n
+		case strings.HasPrefix(kind, "bash_"),
+			strings.HasPrefix(kind, "text_editor_"),
+			strings.HasPrefix(kind, "computer_"),
+			strings.HasPrefix(kind, "browser_toolset_"),
+			strings.HasPrefix(kind, "memory_"),
+			strings.HasPrefix(kind, "tool_search_tool_"),
+			strings.HasPrefix(kind, "web_fetch_"),
+			strings.HasPrefix(kind, "wait_"):
+		case kind == "web_search" || strings.HasPrefix(kind, "web_search_"):
+			f, ok := fields["max_uses"]
+			if !ok || string(f.raw) == "null" {
+				return 0, fmt.Errorf("tool %q requires max_uses so its fee can be held before the call", kind)
+			}
+			n, ok := f.count()
+			if !ok || n < 1 || n > 1000 {
+				return 0, fmt.Errorf("tool %q max_uses must be a whole number from 1 to 1000", kind)
+			}
+			searches += n
+		default:
+			return 0, fmt.Errorf("tool type %q is not supported because its fee cannot be counted", kind)
+		}
+	}
+	return searches, nil
+}

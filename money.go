@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -46,27 +47,200 @@ func (u *usd) UnmarshalJSON(b []byte) error {
 	return err
 }
 
-// price is what a model costs, in dollars per million tokens.
-type price struct {
-	Input      usd `json:"input"`
-	CacheRead  usd `json:"cache_read"`
-	CacheWrite usd `json:"cache_write"`
-	Output     usd `json:"output"`
+// defaultWebSearchFee is Anthropic's published fee ($10 per 1,000 searches) when a paid model's price
+// omits web_search.
+const defaultWebSearchFee usd = 10_000_000
+
+// priceOverride replaces parts of a model's price when a condition such as prompt length matches.
+// Absent fields inherit the base price.
+type priceOverride struct {
+	MinPromptTokens *int64 `json:"min_prompt_tokens,omitempty"`
+	Input           *usd   `json:"input,omitempty"`
+	CacheRead       *usd   `json:"cache_read,omitempty"`
+	CacheWrite      *usd   `json:"cache_write,omitempty"`
+	CacheWrite1h    *usd   `json:"cache_write_1h,omitempty"`
+	Output          *usd   `json:"output,omitempty"`
 }
 
-func (p price) free() bool { return p == price{} }
+// price is what a model costs, in dollars per million tokens, plus per-use fees such as web search.
+type price struct {
+	Input        usd             `json:"input"`
+	CacheRead    usd             `json:"cache_read"`
+	CacheWrite   usd             `json:"cache_write"`
+	CacheWrite1h usd             `json:"cache_write_1h,omitempty"`
+	Output       usd             `json:"output"`
+	WebSearch    usd             `json:"web_search,omitempty"`
+	Overrides    []priceOverride `json:"overrides,omitempty"`
+}
+
+// UnmarshalJSON defaults omitted cache prices to the input rate on a paid price so an incomplete price
+// never treats cached tokens as free, while {} remains explicitly free.
+func (p *price) UnmarshalJSON(b []byte) error {
+	var raw struct {
+		Input        *usd            `json:"input"`
+		CacheRead    *usd            `json:"cache_read"`
+		CacheWrite   *usd            `json:"cache_write"`
+		CacheWrite1h *usd            `json:"cache_write_1h"`
+		Output       *usd            `json:"output"`
+		WebSearch    *usd            `json:"web_search"`
+		Overrides    []priceOverride `json:"overrides"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&raw); err != nil {
+		return err
+	}
+	var out price
+	if raw.Input != nil {
+		out.Input = *raw.Input
+	}
+	if raw.Output != nil {
+		out.Output = *raw.Output
+	}
+	if raw.CacheRead != nil {
+		out.CacheRead = *raw.CacheRead
+	} else {
+		out.CacheRead = out.Input
+	}
+	if raw.CacheWrite != nil {
+		out.CacheWrite = *raw.CacheWrite
+	} else {
+		out.CacheWrite = out.Input
+	}
+	if raw.CacheWrite1h != nil {
+		out.CacheWrite1h = *raw.CacheWrite1h
+	} else if out.CacheWrite > 0 {
+		out.CacheWrite1h = out.CacheWrite
+	}
+	if raw.WebSearch != nil {
+		out.WebSearch = *raw.WebSearch
+	}
+	for _, ov := range raw.Overrides {
+		if ov.MinPromptTokens != nil && *ov.MinPromptTokens < 0 {
+			return fmt.Errorf("min_prompt_tokens cannot be below zero")
+		}
+	}
+	out.Overrides = raw.Overrides
+	*p = out
+	return nil
+}
+
+func (p price) write1h() usd { return max(p.CacheWrite, p.CacheWrite1h) }
+
+func (p price) webSearchFee() usd {
+	if p.WebSearch > 0 {
+		return p.WebSearch
+	}
+	if p.free() {
+		return 0
+	}
+	return defaultWebSearchFee
+}
+
+func (p price) free() bool {
+	if p.Input != 0 || p.CacheRead != 0 || p.CacheWrite != 0 || p.CacheWrite1h != 0 || p.Output != 0 || p.WebSearch != 0 {
+		return false
+	}
+	for _, ov := range p.Overrides {
+		if (ov.Input != nil && *ov.Input != 0) ||
+			(ov.CacheRead != nil && *ov.CacheRead != 0) ||
+			(ov.CacheWrite != nil && *ov.CacheWrite != 0) ||
+			(ov.CacheWrite1h != nil && *ov.CacheWrite1h != 0) ||
+			(ov.Output != nil && *ov.Output != 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// forPrompt applies the highest matching min_prompt_tokens override to p.
+func (p price) forPrompt(promptTokens int64) price {
+	var match *priceOverride
+	for i := range p.Overrides {
+		ov := &p.Overrides[i]
+		if ov.MinPromptTokens != nil && promptTokens > *ov.MinPromptTokens {
+			if match == nil || *ov.MinPromptTokens >= *match.MinPromptTokens {
+				match = ov
+			}
+		}
+	}
+	if match == nil {
+		return p
+	}
+	tier := p
+	if match.Input != nil {
+		tier.Input = *match.Input
+	}
+	if match.CacheRead != nil {
+		tier.CacheRead = *match.CacheRead
+	}
+	if match.CacheWrite != nil {
+		tier.CacheWrite = *match.CacheWrite
+	}
+	if match.CacheWrite1h != nil {
+		tier.CacheWrite1h = *match.CacheWrite1h
+	}
+	if match.Output != nil {
+		tier.Output = *match.Output
+	}
+	return tier
+}
+
+// dearest returns a single-tier price covering the highest token rate across base pricing, 1-hour cache
+// writes, and every pricing override, so a hold never underestimates what a call can cost.
+func (p price) dearest() price {
+	in := max(p.Input, p.CacheRead, p.CacheWrite, p.write1h())
+	out := p.Output
+	for _, ov := range p.Overrides {
+		if ov.Input != nil {
+			in = max(in, *ov.Input)
+		}
+		if ov.CacheRead != nil {
+			in = max(in, *ov.CacheRead)
+		}
+		if ov.CacheWrite != nil {
+			in = max(in, *ov.CacheWrite)
+		}
+		if ov.CacheWrite1h != nil {
+			in = max(in, *ov.CacheWrite1h)
+		}
+		if ov.Output != nil {
+			out = max(out, *ov.Output)
+		}
+	}
+	return price{Input: in, CacheRead: in, CacheWrite: in, CacheWrite1h: in, Output: out, WebSearch: p.WebSearch}
+}
 
 func (p price) cost(u usage) usd {
+	tier := p.forPrompt(u.promptTokens())
+	w1h := min(max(u.CacheWrite1h, 0), max(u.CacheWrite, 0))
+	w5m := max(u.CacheWrite, 0) - w1h
 	sum := new(big.Int)
-	for _, x := range [][2]int64{{int64(p.Input), u.Input}, {int64(p.CacheRead), u.CacheRead}, {int64(p.CacheWrite), u.CacheWrite}, {int64(p.Output), u.Output}} {
+	for _, x := range [][2]int64{
+		{int64(tier.Input), max(u.Input, 0)},
+		{int64(tier.CacheRead), max(u.CacheRead, 0)},
+		{int64(tier.CacheWrite), w5m},
+		{int64(tier.write1h()), w1h},
+		{int64(tier.Output), max(u.Output, 0)},
+	} {
 		sum.Add(sum, new(big.Int).Mul(big.NewInt(x[0]), big.NewInt(x[1])))
 	}
-	c, err := ceil(new(big.Rat).SetFrac(sum, big.NewInt(1_000_000)))
+	denom := big.NewInt(1_000_000)
+	if u.Fast {
+		sum.Mul(sum, big.NewInt(2))
+	}
+	if u.USGeo {
+		sum.Mul(sum, big.NewInt(11))
+		denom.Mul(denom, big.NewInt(10))
+	}
+	if u.WebSearches > 0 {
+		fee := new(big.Int).Mul(big.NewInt(int64(p.webSearchFee())), big.NewInt(u.WebSearches))
+		fee.Mul(fee, denom)
+		sum.Add(sum, fee)
+	}
+	c, err := ceil(new(big.Rat).SetFrac(sum, denom))
 	if err != nil {
 		return 1<<63 - 1
 	}
 	return c
 }
-
-// highest is the most any input token can cost, which is what an estimate uses.
-func (p price) highest() usd { return max(p.Input, p.CacheRead, p.CacheWrite) }

@@ -175,17 +175,21 @@ type call struct {
 	Tokens        int64      `json:"tokens"`
 	Cost          usd        `json:"cost_usd"`
 	CostSource    string     `json:"cost_source"`
+	CostEstimated bool       `json:"cost_estimated"`
 }
 
 // The sources of a call's cost, from the most to the least certain.
 const (
-	costReported = "reported" // the backend said what the call cost
-	costSet      = "set"      // the price an administrator set for the model
-	costListed   = "listed"   // the price in the backend's list of models
-	costBackend  = "backend"  // the estimate for the whole backend
-	costHeld     = "held"     // the most the call could cost: the backend did not say what it used
-	costNone     = "none"     // the backend refused the call
+	costReported = "reported"      // the backend said what the call cost
+	costSet      = "set"           // the price an administrator set for the model
+	costListed   = "listed"        // the price in the backend's list of models
+	costOther    = "other_backend" // the price in another backend's list of models (such as OpenRouter)
+	costBackend  = "backend"       // the estimate for the whole backend
+	costHeld     = "held"          // the most the call could cost: the backend did not say what it used
+	costNone     = "none"          // the backend refused the call
 )
+
+func isEstimate(source string) bool { return source != costReported && source != costNone }
 
 // refusal is a reason the caller is told.
 type refusal struct {
@@ -276,6 +280,7 @@ func (s *store) calls(ctx context.Context, keyID, before int64, n int) ([]call, 
 		err = row.Scan(&c.ID, &c.KeyID, &c.StartedAt, &c.EndedAt, &c.Format, &c.ModelAsked, &c.ModelSent, &c.ModelAnswered, &c.Backend, &c.Program, &c.Status,
 			&c.Input, &c.CacheRead, &c.CacheWrite, &c.Output, &c.Tokens, &cost, &c.CostSource)
 		c.Cost = usd(cost)
+		c.CostEstimated = isEstimate(c.CostSource)
 		return
 	})
 }

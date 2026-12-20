@@ -43,12 +43,31 @@ curl -X PUT localhost:8080/api/backends/openrouter -H "Authorization: Bearer $IC
   "base_url": "https://openrouter.ai/api",
   "credential_env": "IC_CREDENTIAL_OPENROUTER",
   "formats": ["anthropic", "responses", "chat"],
-  "check_models": {"anthropic": "claude-haiku-4-5", "responses": "gpt-5-nano", "chat": "gpt-5-nano"},
-  "estimate": {"input": 10, "cache_read": 10, "cache_write": 10, "output": 50}
+  "check_models": {"anthropic": "claude-haiku-5-5", "responses": "gpt-6-luna", "chat": "gpt-6-luna"},
+  "estimate": {"input": 10, "cache_read": 10, "cache_write": 10, "output": 50},
+  "position": 1
 }'
 ```
 
 This adds the backend after the live checks pass for all three formats.
+
+Add Anthropic. It uses `x-api-key` authentication and lists models across pages without prices, so its
+calls are estimated from OpenRouter's listed prices for the same models until you set per-model prices
+in `prices` (falling back to `estimate`). `position` decides which backend is asked first when more than
+one serves the same model; callers can still pick one explicitly with `anthropic/claude-opus-5-5` or
+`openrouter/claude-opus-5-5`.
+
+```sh
+curl -X PUT localhost:8080/api/backends/anthropic -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
+  "base_url": "https://api.anthropic.com",
+  "credential_env": "IC_CREDENTIAL_ANTHROPIC",
+  "auth": "x-api-key",
+  "formats": ["anthropic"],
+  "check_models": {"anthropic": "claude-haiku-5-5"},
+  "estimate": {"input": 10, "cache_read": 1, "cache_write": 12.5, "cache_write_1h": 20, "output": 50},
+  "position": 0
+}'
+```
 
 Make a key. The answer's `secret` is shown once.
 
@@ -75,11 +94,14 @@ Claude Code: set `ANTHROPIC_BASE_URL=http://localhost:8080` and `ANTHROPIC_API_K
 `http://localhost:8080/v1` as the `base_url` of a model provider with `wire_api = "responses"`.
 
 A model can be named as its maker does, `claude-opus-5-5`, or with its backend,
-`openrouter/claude-opus-5-5`. `GET /v1/models` lists the ones the key may use.
+`anthropic/claude-opus-5-5` or `openrouter/claude-opus-5-5`. `GET /v1/models` lists the ones the key may
+use.
 
-A call is refused when it could cost more than the key has left. That is the price of the
-whole request and of the longest answer it allows, so the last part of a limit cannot be used by a
-program that asks for very long answers.
+A call is refused when it could cost more than the key has left. That hold covers the whole request,
+the longest answer it allows, the one-hour cache write price, any prompt-size price tier, and billed
+server tool fees (such as `web_search`, which requires `max_uses`). Calls whose cost is estimated
+(including all Anthropic calls) are marked with `cost_estimated: true` and their `cost_source` in
+`GET /api/calls`.
 
 ## License
 

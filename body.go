@@ -17,7 +17,8 @@ type field struct {
 // watched are the fields this program acts on. Some JSON readers ignore case, so a backend could take
 // "Model" for the model while this program reads "model".
 var watched = []string{"model", "models", "background", "n", "max_tokens", "max_output_tokens", "max_completion_tokens", "previous_response_id", "conversation", "prompt", "messages", "input", "tools", "preset", "plugins", "route", "fallbacks",
-	"type", "content", "output", "source", "url", "image_url", "video_url", "file", "file_id", "file_url", "file_data", "id"}
+	"type", "content", "output", "source", "url", "image_url", "video_url", "file", "file_id", "file_url", "file_data", "id",
+	"speed", "inference_geo", "container", "mcp_servers", "max_uses"}
 
 // topFields finds the top-level values of a JSON object without changing a byte of it. A name that
 // appears twice is refused: this program and the backend could each read a different one, and a caller
@@ -75,12 +76,16 @@ func (f field) count() (int64, bool) {
 
 // request is what the program reads of a call before it passes the call on.
 type request struct {
-	body      []byte
-	model     string
-	modelAt   field
-	maxOutput int64
-	images    int64  // tokens to hold for images the body links to
-	picks     string // what can bring in another model, if anything
+	body        []byte
+	model       string
+	modelAt     field
+	maxOutput   int64
+	images      int64  // tokens to hold for images the body links to
+	webSearches int64  // maximum billed web searches allowed by the request
+	fast        bool   // speed: "fast" (2x token pricing)
+	usGeo       bool   // inference_geo: "us" (1.1x token pricing)
+	picks       string // what can bring in another model, if anything
+	toolErr     error  // unsupported tool or container with an uncountable fee
 }
 
 // defaultMaxOutput is held back for a call that does not say how long its answer may be.
@@ -125,6 +130,35 @@ func readRequest(format string, body []byte) (request, error) {
 		r.images += n
 	}
 	r.picks = picksModel(fields)
+	if format == formatAnthropic {
+		if f, ok := fields["speed"]; ok && string(bytes.TrimSpace(f.raw)) != "null" {
+			switch s := text(f.raw); s {
+			case "standard":
+			case "fast":
+				r.fast = true
+			default:
+				return request{}, fmt.Errorf("speed %q is not supported; use standard or fast", s)
+			}
+		}
+		if f, ok := fields["inference_geo"]; ok && string(bytes.TrimSpace(f.raw)) != "null" {
+			switch g := text(f.raw); g {
+			case "global":
+			case "us":
+				r.usGeo = true
+			default:
+				return request{}, fmt.Errorf("inference_geo %q is not supported; use global or us", g)
+			}
+		}
+		if f, ok := fields["container"]; ok && string(bytes.TrimSpace(f.raw)) != "null" {
+			r.toolErr = fmt.Errorf("container is not supported because its execution fee cannot be counted")
+		}
+		if f, ok := fields["mcp_servers"]; ok && string(bytes.TrimSpace(f.raw)) != "null" && string(bytes.TrimSpace(f.raw)) != "[]" {
+			r.toolErr = fmt.Errorf("mcp_servers is not supported because remote server tool use cannot be bounded")
+		}
+		if r.toolErr == nil {
+			r.webSearches, r.toolErr = anthropicTools(fields["tools"].raw)
+		}
+	}
 	var bound int64
 	for _, name := range outputFields[format] {
 		if f, ok := fields[name]; ok && string(f.raw) != "null" {
@@ -152,10 +186,10 @@ func readRequest(format string, body []byte) (request, error) {
 // Dense text can use up to three times more. The calls running at that moment can then take a key past
 // its limit, and they are counted in full for what the backend reports.
 func (r request) expected() usage {
-	return usage{Input: int64(len(r.body))/3 + 1 + r.images, Output: r.maxOutput}
+	return usage{Input: int64(len(r.body))/3 + 1 + r.images, Output: r.maxOutput, WebSearches: r.webSearches, Fast: r.fast, USGeo: r.usGeo}
 }
 
 // most is counted when the backend does not say what the call used. No text has more tokens than bytes.
 func (r request) most() usage {
-	return usage{Input: int64(len(r.body)) + r.images, Output: r.maxOutput}
+	return usage{Input: int64(len(r.body)) + r.images, Output: r.maxOutput, WebSearches: r.webSearches, Fast: r.fast, USGeo: r.usGeo}
 }
