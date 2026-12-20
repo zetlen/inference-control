@@ -4,6 +4,9 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -12,15 +15,27 @@ import (
 	"time"
 )
 
+var version = "dev"
+
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(log); err != nil {
+	if err := run(os.Args[1:], os.Stdout, log); err != nil {
 		log.Error("stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(log *slog.Logger) error {
+func run(args []string, out io.Writer, log *slog.Logger) error {
+	flags := flag.NewFlagSet("inference-control", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	showVersion := flags.Bool("version", false, "print version and exit")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if *showVersion {
+		_, err := fmt.Fprintln(out, version)
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	token := os.Getenv("IC_ADMIN_TOKEN")
@@ -49,7 +64,7 @@ func run(log *slog.Logger) error {
 	web := &http.Server{Addr: addr, Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second}
 	failed := make(chan error, 1)
 	go func() { failed <- web.ListenAndServe() }()
-	log.Info("listening", "address", addr)
+	log.Info("listening", "address", addr, "version", version)
 	select {
 	case err := <-failed:
 		stop()

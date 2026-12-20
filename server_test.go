@@ -1712,3 +1712,70 @@ func TestAnthropicIterationsFallbacksCorruptUsageAllowlistAndDefaults(t *testing
 		t.Errorf("OpenRouter thread got %d %s, want 400", resp.StatusCode, b)
 	}
 }
+
+func TestHealthCheck(t *testing.T) {
+	backendCalled := false
+	x := start(t, func(w http.ResponseWriter, r *http.Request) {
+		backendCalled = true
+		w.WriteHeader(500)
+	})
+
+	resp, err := http.Get(x.url + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("healthy /healthz: got %d %q, want 200", resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "text/plain; charset=utf-8" {
+		t.Errorf("healthy /healthz Content-Type: got %q, want text/plain; charset=utf-8", ct)
+	}
+	if string(body) != "ok\n" {
+		t.Errorf("healthy /healthz body: got %q, want %q", body, "ok\n")
+	}
+	if backendCalled {
+		t.Error("healthy /healthz called an AI backend")
+	}
+
+	x.s.store.db.Close()
+
+	resp, err = http.Get(x.url + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("unhealthy /healthz: got %d %q, want 503", resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "text/plain; charset=utf-8" {
+		t.Errorf("unhealthy /healthz Content-Type: got %q, want text/plain; charset=utf-8", ct)
+	}
+	if string(body) != "unavailable\n" {
+		t.Errorf("unhealthy /healthz body: got %q, want %q", body, "unavailable\n")
+	}
+	if !strings.Contains(x.logs.String(), "health check failed") {
+		t.Errorf("unhealthy /healthz did not log error: %s", x.logs.String())
+	}
+	if backendCalled {
+		t.Error("unhealthy /healthz called an AI backend")
+	}
+}
+
+func TestVersionFlag(t *testing.T) {
+	t.Setenv("IC_ADMIN_TOKEN", "")
+	t.Setenv("IC_DATABASE_URL", "")
+	prev := version
+	t.Cleanup(func() { version = prev })
+	version = "v1.2.3-test"
+
+	var out bytes.Buffer
+	if err := run([]string{"-version"}, &out, slog.New(slog.NewJSONHandler(io.Discard, nil))); err != nil {
+		t.Fatalf("run -version: %v", err)
+	}
+	if out.String() != "v1.2.3-test\n" {
+		t.Errorf("-version output: got %q, want %q", out.String(), "v1.2.3-test\n")
+	}
+}

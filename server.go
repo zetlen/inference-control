@@ -41,6 +41,8 @@ const (
 	maxCall = 30 * time.Minute
 	// maxWrite is how long a caller may take to accept a piece of the answer.
 	maxWrite = time.Minute
+	// healthTimeout bounds how long GET /healthz waits for Postgres to answer a ping.
+	healthTimeout = 2 * time.Second
 )
 
 type server struct {
@@ -68,6 +70,7 @@ func (s *server) handler() http.Handler {
 		mux.HandleFunc("POST "+p, func(w http.ResponseWriter, r *http.Request) { s.serveCall(w, r, format) })
 	}
 	mux.HandleFunc("GET /v1/models", s.serveModels)
+	mux.HandleFunc("GET /healthz", s.serveHealth)
 	s.adminRoutes(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Handle /v1beta before ServeMux so dot-segments and percent-encoded slashes are refused rather
@@ -78,6 +81,20 @@ func (s *server) handler() http.Handler {
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// serveHealth reports whether the server can reach Postgres.
+func (s *server) serveHealth(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), healthTimeout)
+	defer cancel()
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if err := s.store.db.Ping(ctx); err != nil {
+		s.log.Error("health check failed", "error", err)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		io.WriteString(w, "unavailable\n")
+		return
+	}
+	io.WriteString(w, "ok\n")
 }
 
 // refuse answers in a shape both makers' clients read: Anthropic's reads type and error, OpenAI's reads error.message.

@@ -27,6 +27,32 @@ go run .
 
 `IC_LISTEN` is the address it listens on, `127.0.0.1:8080` by default.
 
+`GET /healthz` requires no credentials and makes no calls to AI backends. It pings Postgres with a
+2-second timeout and answers HTTP 200 with `ok` when reachable, or HTTP 503 with `unavailable` when
+unreachable.
+
+Run `inference-control -version` to print the embedded version string and exit 0 without setting
+`IC_ADMIN_TOKEN` or `IC_DATABASE_URL`. The version defaults to `dev` and is set at build time with
+`-ldflags "-X main.version=..."`.
+
+### Container image
+
+The container image runs as user `65534:65534`, sets `IC_LISTEN=0.0.0.0:8080`, exposes port `8080`, and
+includes a `HEALTHCHECK` that probes `/healthz` on the configured `IC_LISTEN` port.
+
+```sh
+make image
+```
+
+This builds `inference-control:dev` for the local host platform. Pass `VERSION=v0.1.0` and `IMAGE=...`
+to override the embedded version and image tag.
+
+```sh
+docker buildx build --platform linux/amd64,linux/arm64 --build-arg VERSION=dev .
+```
+
+This verifies that the multi-architecture build succeeds for both `linux/amd64` and `linux/arm64`.
+
 ## Control it
 
 Every `/api` call needs `Authorization: Bearer $IC_ADMIN_TOKEN`.
@@ -137,6 +163,23 @@ held as one image (5,000 tokens plus byte size) rather than Google's 1,000-page 
 PDF can overshoot the hold until it settles. `countTokens` is free but still requires a valid key and an
 allowed model. Calls whose cost is estimated (including all Anthropic and Gemini calls) are marked with
 `cost_estimated: true` and their `cost_source` in `GET /api/calls`.
+
+## Release
+
+Push a semantic version tag matching `vX.Y.Z` to trigger `.github/workflows/release.yml`.
+
+```sh
+git tag -s v0.1.0 -m v0.1.0
+git push origin v0.1.0
+```
+
+This creates a signed tag and starts the release workflow on GitHub Actions. You can also run the
+workflow manually from the GitHub Actions tab by supplying an existing `vX.Y.Z` tag in the `tag` input.
+
+The release workflow checks out the tag, runs `make check` against Postgres 17, builds and pushes a
+multi-architecture (`linux/amd64` and `linux/arm64`) image to `ghcr.io/zetlen/inference-control:<tag>`,
+prints the image reference and manifest digest to stdout and the job summary, and creates the GitHub
+Release if one does not already exist for that tag.
 
 ## License
 

@@ -1,0 +1,11 @@
+.git
+.github
+.gitignore
+.env
+AGENTS.md
+CLAUDE.md
+Makefile
+README.md
+docs
+inference-control
+lefthook.yml
