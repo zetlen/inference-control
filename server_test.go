@@ -618,22 +618,21 @@ func TestARequestReachesTheBackendWithOnlyItsModelNameAndCredentialChanged(t *te
 	}
 }
 
-func TestCallsSentAtOnceCannotPassALimitTogether(t *testing.T) {
-	x := start(t, answer)
-	// One call holds about 190 tokens, so there is room for one and not for two.
-	k := x.key(`{"name":"tight","limits":[{"period":"total","tokens":200}]}`)
+// sendTogether sends n calls that all reach the key's row in the database before any gets past it, and
+// returns the status of each as it ends.
+func sendTogether(x *setup, k string, n int) <-chan int {
+	x.t.Helper()
 	ctx := context.Background()
 	// With the key's row locked here, every call gets as far as it can without the row, and they all
 	// go on at the same moment.
 	tx, err := x.s.store.db.Begin(ctx)
 	if err != nil {
-		t.Fatal(err)
+		x.t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
 	if _, err := tx.Exec(ctx, "SELECT 1 FROM keys FOR UPDATE"); err != nil {
-		t.Fatal(err)
+		x.t.Fatal(err)
 	}
-	const n = 3
 	status := make(chan int, n)
 	for range n {
 		go func() {
@@ -651,24 +650,49 @@ func TestCallsSentAtOnceCannotPassALimitTogether(t *testing.T) {
 	for deadline := time.After(30 * time.Second); ; {
 		var waiting int
 		if err := tx.QueryRow(ctx, "SELECT count(*) FROM pg_locks WHERE NOT granted").Scan(&waiting); err != nil {
-			t.Fatal(err)
+			x.t.Fatal(err)
 		}
 		if waiting == n {
-			break
+			return status
 		}
 		select {
 		case <-deadline:
-			t.Fatalf("%d of %d calls reached the key's row", waiting, n)
+			x.t.Fatalf("%d of %d calls reached the key's row", waiting, n)
 		case <-time.After(5 * time.Millisecond):
 		}
 	}
-	tx.Rollback(ctx)
-	got := map[int]int{}
-	for range n {
-		got[<-status]++
-	}
-	if got[200] != 1 || got[402] != n-1 {
-		t.Errorf("the calls got %v, want one 200 and the rest 402", got)
+}
+
+func TestCallsSentAtOnceCannotPassALimitTogether(t *testing.T) {
+	const n = 3
+	// One call holds about 190 tokens, so there is room for one and not for two.
+	for _, c := range []struct {
+		what, limits string
+		refused      int
+	}{
+		{"tokens", `"limits":[{"period":"total","tokens":200}]`, 402},
+		{"tokens in a minute", `"limits":[{"period":"day","usd":9},{"period":"minute","tokens":200}]`, 429},
+		{"calls in a minute", `"limits":[{"period":"day","usd":9},{"period":"minute","calls":1}]`, 429},
+		{"calls at once", `"limits":[{"period":"day","usd":9}],"restrictions":{"max_in_flight":1}`, 429},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			release := make(chan struct{})
+			x := start(t, func(w http.ResponseWriter, r *http.Request) {
+				<-release
+				answer(w, r)
+			})
+			status := sendTogether(x, x.key(`{"name":"tight",`+c.limits+`}`), n)
+			// The call that got through runs until the others are refused, so its room does not come back early.
+			for range n - 1 {
+				if got := <-status; got != c.refused {
+					t.Errorf("a call got %d, want %d", got, c.refused)
+				}
+			}
+			close(release)
+			if got := <-status; got != 200 {
+				t.Errorf("the last call got %d, want 200", got)
+			}
+		})
 	}
 }
 
@@ -1128,6 +1152,10 @@ func TestAKeyIsNotMadeWithoutALimitThatHolds(t *testing.T) {
 		`{"name":"no amount","limits":[{"period":"day"}]}`,
 		`{"name":"misspelt","limits":[{"period":"day","usd":5,"token":100}]}`,
 		`{"name":"below zero","limits":[{"period":"day","usd":-5}]}`,
+		`{"name":"calls below zero","limits":[{"period":"day","usd":5,"calls":-5}]}`,
+		`{"name":"only calls","limits":[{"period":"day","calls":5}]}`,
+		`{"name":"only a minute","limits":[{"period":"minute","usd":5,"tokens":5}]}`,
+		`{"name":"no calls at once","limits":[{"period":"day","usd":5}],"restrictions":{"max_in_flight":0}}`,
 		`{"name":"no such period","limits":[{"period":"fortnight","usd":5}]}`,
 		`{"name":"no such backend","limits":[{"period":"day","usd":5}],"backends":["nowhere"]}`,
 	} {

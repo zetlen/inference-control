@@ -146,6 +146,8 @@ The gateway holds each key to its limits:
 - **An expired or revoked key** is refused from that moment.
 - **Rate and concurrency limits** cap requests per minute (RPM), tokens per minute (TPM), and
   simultaneous in-flight calls per key, so one runaway caller cannot exhaust a shared backend's quota.
+  Each attempt at a backend counts as a request, and a running call counts as the most tokens it could use.
+  They do not replace a spending limit, which every key has.
 - **Modality and feature gating** forbids specific request capabilities such as web search, images,
   audio, or PDFs, or caps the bytes of a request and the tokens of an answer, without inspecting or
   mutating prompt prose. Images and audio are blocked in the request and in the answer. A part of a

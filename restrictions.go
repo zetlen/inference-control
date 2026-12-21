@@ -22,12 +22,13 @@ const (
 
 var features = []string{featureWebSearch, featureImages, featureAudio, featurePDFs}
 
-// restrictions are what a key's calls may not ask for. A call that asks for it is refused and never
-// changed. The zero value restricts nothing.
+// restrictions are what a key's calls may not ask for, and how many may run at once. A call that breaks one
+// is refused and never changed. The zero value restricts nothing.
 type restrictions struct {
 	Block           []string `json:"block,omitempty"`
 	MaxRequestBytes *int64   `json:"max_request_bytes,omitempty"`
 	MaxOutputTokens *int64   `json:"max_output_tokens,omitempty"`
+	MaxInFlight     *int64   `json:"max_in_flight,omitempty"` // the calls that run at the same time; store.hold checks it
 }
 
 func (r restrictions) valid() error {
@@ -41,6 +42,9 @@ func (r restrictions) valid() error {
 	}
 	if r.MaxOutputTokens != nil && *r.MaxOutputTokens < 1 {
 		return bad("max_output_tokens must be at least 1.")
+	}
+	if r.MaxInFlight != nil && *r.MaxInFlight < 1 {
+		return bad("max_in_flight must be at least 1.")
 	}
 	return nil
 }

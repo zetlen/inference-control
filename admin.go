@@ -123,17 +123,17 @@ func readJSON(r *http.Request, v any) error {
 }
 
 func checkLimits(limits []limit) error {
-	if len(limits) == 0 {
-		return bad("A key needs at least one limit.")
+	if !slices.ContainsFunc(limits, limit.isBudget) {
+		return bad("A key needs a limit in usd or tokens for an hour, day, month or total. A limit on calls or for a minute does not bound what it spends.")
 	}
 	for _, l := range limits {
-		if !contains([]string{"hour", "day", "month", "total"}, l.Period) {
-			return bad("%q is not a period. Use hour, day, month or total.", l.Period)
+		if !contains([]string{"minute", "hour", "day", "month", "total"}, l.Period) {
+			return bad("%q is not a period. Use minute, hour, day, month or total.", l.Period)
 		}
-		if l.USD == nil && l.Tokens == nil {
-			return bad("The %s limit has no amount. Set usd, tokens or both.", l.Period)
+		if l.USD == nil && l.Tokens == nil && l.Calls == nil {
+			return bad("The %s limit has no amount. Set usd, tokens or calls.", l.Period)
 		}
-		if l.Tokens != nil && *l.Tokens < 0 {
+		if (l.Tokens != nil && *l.Tokens < 0) || (l.Calls != nil && *l.Calls < 0) {
 			return bad("A limit cannot be below zero.")
 		}
 	}

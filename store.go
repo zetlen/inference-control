@@ -33,18 +33,35 @@ func openStore(ctx context.Context, url string) (*store, error) {
 
 // limit is the most a key may use in a period. A nil amount is not limited.
 type limit struct {
-	Period string `json:"period"` // hour (the last 60 minutes), or day, month or total in UTC
+	Period string `json:"period"` // minute (the last 60 seconds), hour (the last 60 minutes), or day, month or total in UTC
 	USD    *usd   `json:"usd,omitempty"`
 	Tokens *int64 `json:"tokens,omitempty"`
+	Calls  *int64 `json:"calls,omitempty"` // the calls that begin in the period
 }
 
-// window is when the limit's current period began and when it ends. A total never ends, and an hour has
-// no end because it moves with the clock.
+// moving is the length of a period that moves with the clock, and zero for any other.
+func (l limit) moving() time.Duration {
+	switch l.Period {
+	case "minute":
+		return time.Minute
+	case "hour":
+		return time.Hour
+	}
+	return 0
+}
+
+// isBudget reports whether the limit bounds what a key spends. A limit on calls does not, and a minute
+// is too short: what it allows adds up to 1,440 times as much in a day.
+func (l limit) isBudget() bool { return l.Period != "minute" && (l.USD != nil || l.Tokens != nil) }
+
+// window is when the limit's current period began and when it ends. A total never ends, and a period that
+// moves with the clock has no end.
 func (l limit) window(now time.Time) (from, to time.Time) {
+	if d := l.moving(); d > 0 {
+		return now.Add(-d), time.Time{}
+	}
 	y, m, d := now.UTC().Date()
 	switch l.Period {
-	case "hour":
-		return now.Add(-time.Hour), time.Time{}
 	case "day":
 		return time.Date(y, m, d, 0, 0, 0, 0, time.UTC), time.Date(y, m, d+1, 0, 0, 0, 0, time.UTC)
 	case "month":
@@ -53,25 +70,40 @@ func (l limit) window(now time.Time) (from, to time.Time) {
 	return time.Time{}, time.Time{}
 }
 
-// used is what the key's calls count against the limit now, held amounts included. An hour also counts a
-// call that began before it and ran into it, because the call may have spent its cost within the hour.
-// For an hour, frees is when the first finished call stops counting, or nil when none has finished.
-func (l limit) used(ctx context.Context, tx pgx.Tx, keyID int64, now time.Time) (tokens, cost int64, frees *time.Time, err error) {
+// amounts is what a key's calls count against a limit, held amounts included.
+type amounts struct {
+	tokens, cost, calls int64
+	// For a period that moves with the clock, these are when the first finished call stops counting its use,
+	// and when the first call stops counting as a call. Each is nil when there is none.
+	useFrees, callFrees *time.Time
+}
+
+// used is what counts against the limit now. A period that moves with the clock also counts the use of a
+// call that began before it and ran into it, because the call may have spent its cost within the period.
+func (l limit) used(ctx context.Context, tx pgx.Tx, keyID int64, now time.Time) (a amounts, err error) {
 	from, _ := l.window(now)
 	began := from
-	if l.Period == "hour" {
+	if l.moving() > 0 {
 		// No call runs longer than maxCall, so an older one has ended or its end was never seen. Twice that
 		// leaves room for the time it takes to record an end.
 		began = from.Add(-2 * maxCall)
 	}
-	var ended *time.Time
-	err = tx.QueryRow(ctx, `SELECT coalesce(sum(tokens), 0)::bigint, coalesce(sum(cost_nano), 0)::bigint, min(ended_at) FILTER (WHERE tokens > 0 OR cost_nano > 0)
-		FROM calls WHERE key_id = $1 AND started_at >= $2 AND (ended_at IS NULL OR ended_at >= $3)`, keyID, began, from).Scan(&tokens, &cost, &ended)
-	if l.Period == "hour" && ended != nil {
-		t := ended.Add(time.Hour).UTC()
-		frees = &t
+	var ended, started *time.Time
+	err = tx.QueryRow(ctx, `SELECT coalesce(sum(tokens), 0)::bigint, coalesce(sum(cost_nano), 0)::bigint, count(*) FILTER (WHERE started_at >= $3),
+		min(ended_at) FILTER (WHERE tokens > 0 OR cost_nano > 0), min(started_at) FILTER (WHERE started_at >= $3)
+		FROM calls WHERE key_id = $1 AND started_at >= $2 AND (ended_at IS NULL OR ended_at >= $3)`, keyID, began, from).Scan(&a.tokens, &a.cost, &a.calls, &ended, &started)
+	if l.moving() > 0 {
+		a.useFrees, a.callFrees = later(ended, l.moving()), later(started, l.moving())
 	}
 	return
+}
+
+func later(t *time.Time, d time.Duration) *time.Time {
+	if t == nil {
+		return nil
+	}
+	u := t.Add(d).UTC()
+	return &u
 }
 
 type key struct {
@@ -88,9 +120,10 @@ type key struct {
 	Restrictions       restrictions `json:"restrictions"`
 }
 
+// limitsTokens reports whether a budget in tokens bounds the key's use of a model that costs nothing.
 func (k key) limitsTokens() bool {
 	for _, l := range k.Limits {
-		if l.Tokens != nil {
+		if l.isBudget() && l.Tokens != nil {
 			return true
 		}
 	}
@@ -290,6 +323,18 @@ type refusal struct {
 
 func (r refusal) Error() string { return r.msg }
 
+// tooFast is a refusal of a call that the key may make later.
+type tooFast struct {
+	refusal
+	after time.Duration // when to try again
+}
+
+func (t tooFast) Unwrap() error { return t.refusal }
+
+func slowDown(after time.Duration, format string, a ...any) error {
+	return tooFast{refusal{429, "rate_limit_error", fmt.Sprintf(format, a...)}, after}
+}
+
 // hold checks the key and starts the call's record with the most the call can use. The key's row stays
 // locked in between, so calls that start together cannot each see the same room under a limit. It also
 // returns the key's minimum remaining dollars across its USD limits after taking the hold, or nil when
@@ -308,34 +353,39 @@ func (s *store) hold(ctx context.Context, c call, now time.Time) (int64, *usd, e
 	if err := k.usable(now); err != nil {
 		return 0, nil, err
 	}
+	if most := k.Restrictions.MaxInFlight; most != nil {
+		var running int64
+		// The time bounds the calls whose end was never recorded, which would take up room forever.
+		if err := tx.QueryRow(ctx, "SELECT count(*) FROM calls WHERE key_id = $1 AND ended_at IS NULL AND started_at > $2", k.ID, now.Add(-maxCall-time.Minute)).Scan(&running); err != nil {
+			return 0, nil, err
+		}
+		if running >= *most {
+			return 0, nil, slowDown(retryInFlight, "This key has as many calls running as its max_in_flight of %d allows. Try again when one has ended.", *most)
+		}
+	}
 	var remainingUSD *usd
 	for _, l := range k.Limits {
 		// ponytail: adds up the key's calls each time; keep running totals if a key makes millions in a period.
-		tokens, cost, frees, err := l.used(ctx, tx, k.ID, now)
+		used, err := l.used(ctx, tx, k.ID, now)
 		if err != nil {
 			return 0, nil, err
 		}
-		_, to := l.window(now)
-		reset := "This limit does not reset."
-		switch {
-		case frees != nil:
-			reset = "It counts the last 60 minutes, and room starts to come back at " + frees.Format(time.RFC3339) + "."
-		case l.Period == "hour":
-			reset = "It counts the last 60 minutes."
-		case !to.IsZero():
-			reset = "It resets at " + to.Format(time.RFC3339) + "."
+		if l.Calls != nil && used.calls >= *l.Calls {
+			return 0, nil, l.over(now, used.callFrees, true, false, fmt.Sprintf("The key has made %d calls, and its limit is %d (%s).", used.calls, *l.Calls, l.Period))
 		}
+		const lower = "A lower max output lowers what the call could %s."
 		if l.USD != nil {
-			if int64(*l.USD)-cost < int64(c.Cost) {
-				return 0, nil, refusal{402, "billing_error", fmt.Sprintf("This call could cost $%s, and the key has $%s left of its $%s limit (%s). %s A lower max output lowers what the call could cost.", c.Cost, max(*l.USD-usd(cost), 0), *l.USD, l.Period, reset)}
+			left := *l.USD - usd(used.cost)
+			if left < c.Cost {
+				return 0, nil, l.over(now, used.useFrees, l.Period == "minute", c.Cost > *l.USD, fmt.Sprintf("This call could cost $%s, and the key has $%s left of its $%s limit (%s). "+lower, c.Cost, max(left, 0), *l.USD, l.Period, "cost"))
 			}
-			rem := usd(int64(*l.USD)-cost) - c.Cost
+			rem := left - c.Cost
 			if remainingUSD == nil || rem < *remainingUSD {
 				remainingUSD = &rem
 			}
 		}
-		if l.Tokens != nil && *l.Tokens-tokens < c.Tokens {
-			return 0, nil, refusal{402, "billing_error", fmt.Sprintf("This call could use %d tokens, and the key has %d left of its %d token limit (%s). %s A lower max output lowers what the call could use.", c.Tokens, max(*l.Tokens-tokens, 0), *l.Tokens, l.Period, reset)}
+		if l.Tokens != nil && *l.Tokens-used.tokens < c.Tokens {
+			return 0, nil, l.over(now, used.useFrees, l.Period == "minute", c.Tokens > *l.Tokens, fmt.Sprintf("This call could use %d tokens, and the key has %d left of its %d token limit (%s). "+lower, c.Tokens, max(*l.Tokens-used.tokens, 0), *l.Tokens, l.Period, "use"))
 		}
 	}
 	var id int64
@@ -348,6 +398,36 @@ func (s *store) hold(ctx context.Context, c call, now time.Time) (int64, *usd, e
 		return 0, nil, err
 	}
 	return id, remainingUSD, nil
+}
+
+// retryInFlight is when to try again after too many calls at once, because nobody knows when one will end.
+const retryInFlight = 5 * time.Second
+
+// over is the refusal of a call that does not fit the limit. A limit for a minute or on calls is a rate, and
+// the caller is told when to try again. A call that is larger than the whole limit never fits, and a total
+// never comes back, so neither is told to.
+func (l limit) over(now time.Time, frees *time.Time, rate, never bool, msg string) error {
+	_, to := l.window(now)
+	after := l.moving()
+	length := map[string]string{"minute": "60 seconds", "hour": "60 minutes"}[l.Period]
+	switch {
+	case never:
+		msg += " It is larger than the whole limit, so it can never fit."
+	case frees != nil:
+		msg += " The limit counts the last " + length + ", and room starts to come back at " + frees.Format(time.RFC3339) + "."
+		after = frees.Sub(now)
+	case l.moving() > 0:
+		msg += " The limit counts the last " + length + "."
+	case !to.IsZero():
+		msg += " It resets at " + to.Format(time.RFC3339) + "."
+		after = to.Sub(now)
+	default:
+		msg += " This limit does not reset."
+	}
+	if rate && !never && after > 0 {
+		return slowDown(after, "%s", msg)
+	}
+	return refusal{402, "billing_error", msg}
 }
 
 // startCall begins the record of a call that has no caller key, such as a backend check.
@@ -418,6 +498,9 @@ type keyLimitStatus struct {
 	Tokens          *int64     `json:"tokens,omitempty"`
 	SpentTokens     *int64     `json:"spent_tokens,omitempty"`
 	RemainingTokens *int64     `json:"remaining_tokens,omitempty"`
+	Calls           *int64     `json:"calls,omitempty"`
+	SpentCalls      *int64     `json:"spent_calls,omitempty"`
+	RemainingCalls  *int64     `json:"remaining_calls,omitempty"`
 	ResetsAt        *time.Time `json:"resets_at,omitempty"`
 }
 
@@ -442,7 +525,7 @@ func (s *store) keyStatus(ctx context.Context, k key, now time.Time) (keyStatus,
 	}
 	for _, l := range k.Limits {
 		_, to := l.window(now)
-		tokens, cost, _, err := l.used(ctx, tx, k.ID, now)
+		used, err := l.used(ctx, tx, k.ID, now)
 		if err != nil {
 			return keyStatus{}, err
 		}
@@ -453,7 +536,7 @@ func (s *store) keyStatus(ctx context.Context, k key, now time.Time) (keyStatus,
 		}
 		if l.USD != nil {
 			limitUSD := *l.USD
-			spent := usd(cost)
+			spent := usd(used.cost)
 			rem := max(limitUSD-spent, 0)
 			ls.USD = &limitUSD
 			ls.SpentUSD = &spent
@@ -465,11 +548,15 @@ func (s *store) keyStatus(ctx context.Context, k key, now time.Time) (keyStatus,
 		}
 		if l.Tokens != nil {
 			limitTok := *l.Tokens
-			spentTok := tokens
+			spentTok := used.tokens
 			remTok := max(limitTok-spentTok, 0)
 			ls.Tokens = &limitTok
 			ls.SpentTokens = &spentTok
 			ls.RemainingTokens = &remTok
+		}
+		if l.Calls != nil {
+			remCalls := max(*l.Calls-used.calls, 0)
+			ls.Calls, ls.SpentCalls, ls.RemainingCalls = l.Calls, &used.calls, &remCalls
 		}
 		out.Limits = append(out.Limits, ls)
 	}
