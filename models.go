@@ -23,9 +23,15 @@ type listed struct {
 }
 
 type modelList struct {
-	models []listed
-	at     time.Time
+	models   []listed
+	at       time.Time // zero until the backend has answered once
+	failedAt time.Time // when the backend last failed to answer, if it has not answered since
+	err      error
 }
+
+// listRetry is how long a backend that failed to list its models is left alone. Without it, every call
+// that looks at the list, even one for another backend, waits for the failing backend to time out.
+const listRetry = time.Minute
 
 // commonName is the name that different spellings of a model share: no maker, and hyphens for dots.
 // anthropic/claude-opus-5.5 and claude-opus-5-5 are both claude-opus-5-5.
@@ -352,8 +358,16 @@ func perMillion(perToken string) (usd, bool) {
 	return u, err == nil
 }
 
+// lastKnown is what to use while the backend does not answer.
+func (l modelList) lastKnown() ([]listed, error) {
+	if l.at.IsZero() {
+		return nil, l.err
+	}
+	return l.models, nil
+}
+
 // modelsOf returns the backend's models, asking again when the list is older than maxAge. When the
-// backend does not answer, the last list is used.
+// backend does not answer, the last list is used, and it is not asked again until listRetry has passed.
 func (s *server) modelsOf(ctx context.Context, b backend, maxAge time.Duration) ([]listed, error) {
 	s.mu.Lock()
 	have, ok := s.lists[b.Name]
@@ -361,16 +375,22 @@ func (s *server) modelsOf(ctx context.Context, b backend, maxAge time.Duration) 
 	if ok && s.now().Sub(have.at) < maxAge {
 		return have.models, nil
 	}
-	models, err := s.listModels(ctx, b)
+	if have.err != nil && s.now().Sub(have.failedAt) < listRetry {
+		return have.lastKnown()
+	}
+	// Every caller shares the result, so one that hangs up must not make the backend look down.
+	models, err := s.listModels(context.WithoutCancel(ctx), b)
 	if err != nil {
 		s.log.Warn("cannot list models", "backend", b.Name, "error", err)
-		if ok {
-			return have.models, nil
-		}
-		return nil, err
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		have = s.lists[b.Name]
+		have.failedAt, have.err = s.now(), err
+		s.lists[b.Name] = have
+		return have.lastKnown()
 	}
 	s.mu.Lock()
-	s.lists[b.Name] = modelList{models, s.now()}
+	s.lists[b.Name] = modelList{models: models, at: s.now()}
 	s.mu.Unlock()
 	return models, nil
 }

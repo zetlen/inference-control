@@ -634,7 +634,7 @@ func (s *server) checkDue(ctx context.Context) {
 		models, err := s.listModels(bctx, b)
 		if err == nil {
 			s.mu.Lock()
-			s.lists[b.Name] = modelList{models, s.now()}
+			s.lists[b.Name] = modelList{models: models, at: s.now()}
 			s.mu.Unlock()
 			err = s.checkBackend(bctx, b, models)
 		}

@@ -211,7 +211,7 @@ func (s *server) putBackend(r *http.Request) (int, any, error) {
 		return 0, nil, err
 	}
 	s.mu.Lock()
-	s.lists[b.Name] = modelList{models, s.now()}
+	s.lists[b.Name] = modelList{models: models, at: s.now()}
 	s.mu.Unlock()
 	return 200, b, nil
 }
