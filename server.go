@@ -299,7 +299,8 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 	expected := q.expected()
 	kid := k.ID
 	c := call{KeyID: &kid, Format: format, ModelAsked: q.model, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
-	if c.ID, err = s.store.hold(r.Context(), c, s.now()); err != nil {
+	var remainingUSD *usd
+	if c.ID, remainingUSD, err = s.store.hold(r.Context(), c, s.now()); err != nil {
 		s.refuse(w, k.Name, err)
 		return
 	}
@@ -309,7 +310,7 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 	// The call outlives the caller's connection, so hanging up does not hide what it used.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), maxCall)
 	defer cancel()
-	o := s.forward(ctx, w, r, k.Name, q, c, to)
+	o := s.forward(ctx, w, r, k.Name, q, c, to, remainingUSD)
 	if q.fast && !o.Fast {
 		o.Fast = true
 		if o.Speed == "" {
@@ -344,11 +345,20 @@ type outcome struct {
 	reported
 }
 
-func (s *server) forward(ctx context.Context, w http.ResponseWriter, r *http.Request, keyName string, q request, c call, to route) outcome {
-	return s.forwardAt(ctx, w, r, keyName, q, c, to, "")
+func setCallHeaders(w http.ResponseWriter, callID int64, remainingUSD *usd) {
+	w.Header().Set("X-Inference-Control-Call", fmt.Sprint(callID))
+	if remainingUSD != nil {
+		w.Header().Set("X-Inference-Control-Remaining-USD", remainingUSD.String())
+	} else {
+		w.Header().Del("X-Inference-Control-Remaining-USD")
+	}
 }
 
-func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.Request, keyName string, q request, c call, to route, upstreamSuffix string) outcome {
+func (s *server) forward(ctx context.Context, w http.ResponseWriter, r *http.Request, keyName string, q request, c call, to route, remainingUSD *usd) outcome {
+	return s.forwardAt(ctx, w, r, keyName, q, c, to, "", remainingUSD)
+}
+
+func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.Request, keyName string, q request, c call, to route, upstreamSuffix string, remainingUSD *usd) outcome {
 	body := q.body
 	if c.Format != formatGemini && to.model != q.model {
 		body = q.modelAt.replace(body, to.model)
@@ -385,7 +395,7 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 		err = s.authorize(req.Header, to.backend)
 	}
 	if err != nil {
-		w.Header().Set("X-Inference-Control-Call", fmt.Sprint(c.ID))
+		setCallHeaders(w, c.ID, remainingUSD)
 		if c.Format == formatGemini {
 			s.refuseGemini(w, keyName, err)
 		} else {
@@ -397,7 +407,7 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 	if err != nil {
 		s.log.Warn("the backend did not answer", "call", c.ID, "backend", to.backend.Name, "error", err)
 		apiErr := refusal{502, "api_error", to.backend.Name + " did not answer."}
-		w.Header().Set("X-Inference-Control-Call", fmt.Sprint(c.ID))
+		setCallHeaders(w, c.ID, remainingUSD)
 		if c.Format == formatGemini {
 			s.refuseGemini(w, keyName, apiErr)
 		} else {
@@ -415,7 +425,7 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 	for _, h := range []string{"Connection", "Keep-Alive", "Transfer-Encoding", "Set-Cookie"} {
 		w.Header().Del(h)
 	}
-	w.Header().Set("X-Inference-Control-Call", fmt.Sprint(c.ID))
+	setCallHeaders(w, c.ID, remainingUSD)
 	w.Header().Set("X-Inference-Backend", to.backend.Name)
 	w.Header().Set("X-Inference-Model", to.model)
 	w.WriteHeader(resp.StatusCode)
@@ -783,7 +793,8 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 	expected := q.expected()
 	kid := k.ID
 	c := call{KeyID: &kid, Format: formatGemini, ModelAsked: modelPart, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
-	if c.ID, err = s.store.hold(r.Context(), c, s.now()); err != nil {
+	var remainingUSD *usd
+	if c.ID, remainingUSD, err = s.store.hold(r.Context(), c, s.now()); err != nil {
 		s.refuseGemini(w, k.Name, err)
 		return
 	}
@@ -792,7 +803,7 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), maxCall)
 	defer cancel()
-	o := s.forwardAt(ctx, w, r, k.Name, q, c, to, upstreamSuffix)
+	o := s.forwardAt(ctx, w, r, k.Name, q, c, to, upstreamSuffix, remainingUSD)
 	if q.fast && !o.Fast && o.Speed == "" {
 		o.Fast = true
 		o.Speed = q.speed

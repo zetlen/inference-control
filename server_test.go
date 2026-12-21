@@ -1818,6 +1818,7 @@ func TestCallerAPIKeyCallsAndCallHeader(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Inference-Control-Remaining-USD", "999.000000000")
 		switch r.URL.Path {
 		case "/v1/responses":
 			io.WriteString(w, `{"model":"gpt-6.1-terra","usage":{"input_tokens":10,"output_tokens":20,"cost":0.00011}}`)
@@ -1881,8 +1882,10 @@ func TestCallerAPIKeyCallsAndCallHeader(t *testing.T) {
 		t.Fatalf("empty GET /v1/calls: got %d %s", resp.StatusCode, body)
 	}
 
-	// Non-streamed calls across Anthropic, Responses, and Chat carry X-Inference-Control-Call before body.
-	var k1CallIDs []int64
+	// Non-streamed calls across Anthropic, Responses, and Chat carry X-Inference-Control-Call and
+	// X-Inference-Control-Remaining-USD before body, overriding any upstream header of the same name.
+	limitUSD, _ := parseUSD("10")
+	settledBefore := usd(0)
 	for _, tc := range []struct{ path, body string }{
 		{"/v1/messages", opus},
 		{"/v1/responses", `{"model":"gpt-6.1-terra","max_output_tokens":50,"input":"hi"}`},
@@ -1899,15 +1902,18 @@ func TestCallerAPIKeyCallsAndCallHeader(t *testing.T) {
 		if resp.Header.Get("X-Inference-Call") != "" {
 			t.Fatalf("POST %s still set legacy X-Inference-Call header", tc.path)
 		}
+		remHdr := resp.Header.Get("X-Inference-Control-Remaining-USD")
+		rem, err := parseUSD(remHdr)
+		if remHdr == "" || err != nil {
+			t.Fatalf("POST %s bad X-Inference-Control-Remaining-USD %q: %v", tc.path, remHdr, err)
+		}
+		if rem >= limitUSD-settledBefore {
+			t.Fatalf("POST %s X-Inference-Control-Remaining-USD = %s, want < %s", tc.path, rem, limitUSD-settledBefore)
+		}
 		var id int64
 		if _, err := fmt.Sscan(h, &id); err != nil || id <= 0 {
 			t.Fatalf("POST %s bad X-Inference-Control-Call %q", tc.path, h)
 		}
-		k1CallIDs = append(k1CallIDs, id)
-	}
-
-	settledBefore := usd(0)
-	for _, id := range k1CallIDs {
 		c, err := x.s.store.settledCall(context.Background(), tokKeyID(t, x, k1), id)
 		if err != nil {
 			t.Fatal(err)
@@ -1925,26 +1931,31 @@ func TestCallerAPIKeyCallsAndCallHeader(t *testing.T) {
 		callID string
 		err    error
 	}
-	gotHeader := make(chan string, 1)
+	type streamHeaders struct {
+		callID       string
+		remainingUSD string
+	}
+	gotHeader := make(chan streamHeaders, 1)
 	done := make(chan streamDone, 1)
 	go func() {
 		req, _ := http.NewRequest("POST", x.url+"/v1/messages", strings.NewReader(`{"model":"claude-opus-5-5","max_tokens":1000,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
 		req.Header.Set("Authorization", "Bearer "+k1)
 		r, err := http.DefaultClient.Do(req)
 		if err != nil {
-			gotHeader <- ""
+			gotHeader <- streamHeaders{}
 			done <- streamDone{err: err}
 			return
 		}
 		defer r.Body.Close()
 		hdrID := r.Header.Get("X-Inference-Control-Call")
-		gotHeader <- hdrID
+		gotHeader <- streamHeaders{callID: hdrID, remainingUSD: r.Header.Get("X-Inference-Control-Remaining-USD")}
 		io.Copy(io.Discard, r.Body)
 		done <- streamDone{status: r.StatusCode, callID: hdrID}
 	}()
 	defer unblock()
 	<-entered
-	streamHdrID := <-gotHeader
+	streamHdr := <-gotHeader
+	streamHdrID := streamHdr.callID
 
 	// Find the in-flight call ID via GET /v1/calls while the stream is still open.
 	resp, body = x.do("GET", "/v1/calls?limit=1", k1, "")
@@ -1981,6 +1992,9 @@ func TestCallerAPIKeyCallsAndCallHeader(t *testing.T) {
 	}
 	if *tokKey.RemainingUSD != *tokKey.Limits[1].RemainingUSD {
 		t.Fatalf("top-level remaining_usd %v != min day remaining_usd %v", *tokKey.RemainingUSD, *tokKey.Limits[1].RemainingUSD)
+	}
+	if streamHdr.remainingUSD != tokKey.RemainingUSD.String() {
+		t.Fatalf("X-Inference-Control-Remaining-USD before EOF = %q, want %s", streamHdr.remainingUSD, tokKey.RemainingUSD.String())
 	}
 	if tokKey.Limits[0].ResetsAt == nil || !tokKey.Limits[0].ResetsAt.Equal(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)) {
 		t.Fatalf("month resets_at = %v, want 2026-04-01T00:00:00Z", tokKey.Limits[0].ResetsAt)
@@ -2021,12 +2035,20 @@ func TestCallerAPIKeyCallsAndCallHeader(t *testing.T) {
 		if resp.Header.Get("X-Inference-Control-Call") == "" {
 			t.Fatalf("streamed POST %s missing X-Inference-Control-Call", tc.path)
 		}
+		if remHdr := resp.Header.Get("X-Inference-Control-Remaining-USD"); remHdr == "" {
+			t.Fatalf("streamed POST %s missing X-Inference-Control-Remaining-USD", tc.path)
+		} else if _, err := parseUSD(remHdr); err != nil {
+			t.Fatalf("streamed POST %s bad X-Inference-Control-Remaining-USD %q: %v", tc.path, remHdr, err)
+		}
 	}
 
-	// Make a call with k2; verify key isolation and pagination on GET /v1/calls.
+	// Make a call with k2; verify key isolation, stripped remaining-USD header, and pagination on GET /v1/calls.
 	resp, body = x.do("POST", "/v1/chat/completions", k2, `{"model":"gpt-6.1-terra","max_tokens":50,"messages":[{"role":"user","content":"hi"}]}`)
 	if resp.StatusCode != 200 {
 		t.Fatalf("k2 call failed: %d %s", resp.StatusCode, body)
+	}
+	if remHdr := resp.Header.Get("X-Inference-Control-Remaining-USD"); remHdr != "" {
+		t.Fatalf("token-only key got X-Inference-Control-Remaining-USD = %q, want empty", remHdr)
 	}
 	k2CallID := resp.Header.Get("X-Inference-Control-Call")
 
@@ -2081,6 +2103,18 @@ func TestCallerAPIKeyCallsAndCallHeader(t *testing.T) {
 		if resp.StatusCode != 401 || !strings.Contains(b, "expired") {
 			t.Errorf("expired key on %s: got %d %s, want 401 expired", p, resp.StatusCode, b)
 		}
+	}
+
+	// Multi-limit key reports the tighter USD window in X-Inference-Control-Remaining-USD.
+	tight := x.key(`{"name":"tight-total","limits":[{"period":"day","usd":10},{"period":"total","usd":1}]}`)
+	resp, b := x.do("POST", "/v1/chat/completions", tight, `{"model":"gpt-6.1-terra","max_tokens":50,"messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != 200 {
+		t.Fatalf("tight key call failed: %d %s", resp.StatusCode, b)
+	}
+	tightLimit, _ := parseUSD("1")
+	remHdr := resp.Header.Get("X-Inference-Control-Remaining-USD")
+	if rem, err := parseUSD(remHdr); remHdr == "" || err != nil || rem >= tightLimit {
+		t.Fatalf("tight key X-Inference-Control-Remaining-USD = %q (err=%v), want < %s", remHdr, err, tightLimit)
 	}
 }
 

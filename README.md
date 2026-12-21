@@ -27,7 +27,7 @@ Requests pass through unchanged except for the credential and model name, preser
 - records what each call used and cost
 - serves Prometheus metrics at `/metrics`
 
-Not built: fallback chains, KDL rulesets, per-key modality and feature gating, RPM/TPM/concurrency limits, and remaining-budget response headers.
+Not built: fallback chains, KDL rulesets, per-key modality and feature gating, and RPM/TPM/concurrency limits.
 
 ## Run it
 
@@ -194,6 +194,9 @@ Callers can inspect their own key and calls with the same key:
 | `GET /v1/calls/{id}` | Returns one settled call record belonging to the key, or 404 until the call has settled |
 
 Every answer to a model call carries `X-Inference-Control-Call: <id>`, set before the body starts.
+When the key has a dollar limit, the answer also carries `X-Inference-Control-Remaining-USD: <amount>`
+with the key's minimum remaining dollars across its limits, counting in-flight holds (including the
+call's own hold).
 
 A call is refused when it could cost more than the key has left. Embedding calls (`/v1/embeddings`)
 have no output tokens and hold only for the input body and any linked images, settling from reported
