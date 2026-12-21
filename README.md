@@ -99,8 +99,9 @@ that it returns an embedding vector, input token usage, and the answering model.
 Add Anthropic. It uses `x-api-key` authentication and lists models across pages without prices, so its
 calls are estimated from OpenRouter's listed prices for the same models until you set per-model prices
 in `prices` (falling back to `estimate`). `position` decides which backend is asked first when more than
-one serves the same model; callers can still pick one explicitly with `anthropic/claude-opus-5-5` or
-`openrouter/claude-opus-5-5`.
+one serves the same model; callers can ask for one first with `anthropic/claude-opus-5-5` or
+`openrouter/claude-opus-5-5`. If that one fails, the call can move to another backend. To prevent that, list
+only the allowed ones in the key's `backends`.
 
 ```sh
 curl -X PUT localhost:8080/api/backends/anthropic -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
@@ -149,12 +150,16 @@ curl localhost:8080/api/keys -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
 
 `allow_model_fallback` defaults to `true` (set to `false` to allow only same-model failover across
 backends). `allow_paid_fallback` defaults to `false` (free backends never fall back to paid backends
-unless this is `true`).
+unless this is `true`). When a free backend comes first and its model list cannot be read, such as after a
+restart while it is down, a key without `allow_paid_fallback` is refused with a 502 for any model that a paid
+backend would have served.
 
 Configure fallback chains keyed by `backend/model`, model name, `backend/*`, or `default` (most
 specific wins; same-model backends are tried before different models). Failed backends cool down for
 30 seconds (respecting integer `Retry-After` up to 5 minutes). Multi-turn conversations stick to the
 backend that answered earlier turns for an hour using an in-memory hash of the conversation prefix.
+Embedding calls move only to another backend with the same model, because vectors from different models
+cannot be compared. When no other backend can be tried, the caller gets the last backend's error.
 
 ```sh
 curl -X PUT localhost:8080/api/fallbacks -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{

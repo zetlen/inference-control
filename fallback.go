@@ -19,7 +19,8 @@ const (
 	maxRetryAfter      = 5 * time.Minute
 	affinityTTL        = time.Hour
 	maxAffinityEntries = 10_000
-	peekErrorBytes     = 4096
+	peekErrorBytes     = 4096    // how much of an error is searched for the words of a backend out of credit
+	maxErrorBody       = 1 << 20 // how much of an error is kept, to count its use and to pass it on
 )
 
 type affinityEntry struct {
@@ -108,6 +109,35 @@ func writeHashPart(h hash.Hash, b []byte) {
 	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(b)))
 	h.Write(lenBuf[:])
 	h.Write(b)
+}
+
+// withoutCacheMarkers drops every cache_control from a part of a conversation before it is hashed. A
+// caller moves its marker to the newest message on each turn, and the turns must still hash the same.
+func withoutCacheMarkers(part []byte) []byte {
+	var v any
+	if json.Unmarshal(part, &v) != nil {
+		return part
+	}
+	var strip func(any)
+	strip = func(v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			delete(v, "cache_control")
+			for _, x := range v {
+				strip(x)
+			}
+		case []any:
+			for _, x := range v {
+				strip(x)
+			}
+		}
+	}
+	strip(v)
+	b, err := json.Marshal(v)
+	if err != nil {
+		return part
+	}
+	return b
 }
 
 func isSystemOrDeveloper(raw json.RawMessage) bool {
@@ -233,7 +263,7 @@ func conversationKey(keyID int64, format, asked string, body []byte) (sum [32]by
 	writeHashPart(h, []byte(format))
 	writeHashPart(h, []byte(asked))
 	for _, p := range parts {
-		writeHashPart(h, p)
+		writeHashPart(h, withoutCacheMarkers(p))
 	}
 	h.Sum(sum[:0])
 	return sum, true, isContinuation
@@ -338,7 +368,7 @@ func matchFallbackChain(chains map[string][]string, primaryBackend, primaryModel
 	return nil
 }
 
-func (s *server) resolveTarget(ctx context.Context, all []backend, k key, format, target, skipBackend string) (matches []route, unreachable []string, permErr error, ambigErr error) {
+func (s *server) resolveTarget(ctx context.Context, all []backend, k key, format, target, skipBackend string) (matches []route, unreachable []backend, permErr error, ambigErr error) {
 	backends := all
 	name := target
 	if bname, rest, pinned := splitBackendPrefix(all, target); pinned {
@@ -356,7 +386,7 @@ func (s *server) resolveTarget(ctx context.Context, all []backend, k key, format
 			}
 			models, err := s.modelsOf(ctx, b, age)
 			if err != nil {
-				unreachable = append(unreachable, b.Name)
+				unreachable = append(unreachable, b)
 				continue
 			}
 			m, ok, err := find(models, name)
@@ -380,6 +410,25 @@ func (s *server) resolveTarget(ctx context.Context, all []backend, k key, format
 		}
 	}
 	return nil, unreachable, permErr, nil
+}
+
+func namesOf(backends []backend) string {
+	names := make([]string, len(backends))
+	for i, b := range backends {
+		names[i] = b.Name
+	}
+	return strings.Join(names, ", ")
+}
+
+// mayBeFree reports whether a backend whose model list cannot be read would serve the model for nothing,
+// going by the prices the administrator set.
+func (b backend) mayBeFree(model string) bool {
+	for id, p := range b.Prices {
+		if sameModel(id, model) {
+			return p.free()
+		}
+	}
+	return b.Estimate.free()
 }
 
 func stablePartitionCooldown(in []route, isCooledDown func(string) bool) []route {
@@ -412,7 +461,7 @@ func (s *server) routes(ctx context.Context, k key, format, asked string, convKe
 		primary      route
 		primaryFound bool
 		sameModelAll []route
-		unreachable  []string
+		unreachable  []backend
 	)
 	if pinned {
 		idx := slices.IndexFunc(all, func(b backend) bool { return b.Name == pinnedBackend })
@@ -434,7 +483,7 @@ func (s *server) routes(ctx context.Context, k key, format, asked string, convKe
 			primary, primaryFound = matches[0], true
 			sameModelAll = append(sameModelAll, primary)
 		} else if len(unreach) > 0 {
-			unreachable = append(unreachable, unreach...)
+			unreachable = unreach
 		} else {
 			return nil, refusal{404, "not_found_error", fmt.Sprintf("No backend this key may use has %s in the %s format.", asked, format)}
 		}
@@ -451,12 +500,13 @@ func (s *server) routes(ctx context.Context, k key, format, asked string, convKe
 				return nil, permErr
 			}
 			if len(unreach) > 0 {
-				return nil, refusal{502, "api_error", "Cannot read the models of " + strings.Join(unreach, ", ") + "."}
+				return nil, refusal{502, "api_error", "Cannot read the models of " + namesOf(unreach) + "."}
 			}
 			return nil, refusal{404, "not_found_error", fmt.Sprintf("No backend this key may use has %s in the %s format.", asked, format)}
 		}
 		primary, primaryFound = matches[0], true
 		sameModelAll = matches
+		unreachable = unreach
 	}
 
 	primaryBackend := pinnedBackend
@@ -466,6 +516,22 @@ func (s *server) routes(ctx context.Context, k key, format, asked string, convKe
 		primaryModel = primary.model
 	}
 
+	// A free backend that comes first and cannot be read counts as the start of the call. Otherwise its
+	// outage would turn a free call into a paid one that the key does not allow.
+	startsFree := primaryFound && primary.price.free()
+	place := func(name string) int {
+		return slices.IndexFunc(all, func(b backend) bool { return b.Name == name })
+	}
+	for _, b := range unreachable {
+		if b.mayBeFree(askedModel) && (!primaryFound || place(b.Name) < place(primary.backend.Name)) {
+			startsFree = true
+		}
+	}
+
+	if format == formatEmbeddings {
+		// Vectors from different models cannot be compared, so another model's answer is a wrong one.
+		chains = nil
+	}
 	var chainRoutes []route
 	for _, target := range matchFallbackChain(chains, primaryBackend, primaryModel, askedModel) {
 		matches, _, _, _ := s.resolveTarget(ctx, all, k, format, target, "")
@@ -484,10 +550,11 @@ func (s *server) routes(ctx context.Context, k key, format, asked string, convKe
 		if !isPrimary && !k.AllowModelFallback && !isSame {
 			return
 		}
-		if !isPrimary && primaryFound && primary.price.free() && !r.price.free() && !k.AllowPaidFallback {
+		if startsFree && !r.price.free() && !k.AllowPaidFallback {
 			return
 		}
 		seen[ck] = true
+		r.primary = isPrimary
 		if isSame {
 			sameTier = append(sameTier, r)
 		} else {
@@ -503,7 +570,11 @@ func (s *server) routes(ctx context.Context, k key, format, asked string, convKe
 
 	if len(sameTier) == 0 && len(diffTier) == 0 {
 		if len(unreachable) > 0 {
-			return nil, refusal{502, "api_error", "Cannot read the models of " + strings.Join(unreachable, ", ") + "."}
+			msg := "Cannot read the models of " + namesOf(unreachable) + "."
+			if startsFree && !k.AllowPaidFallback {
+				msg += " This key may not move from a free backend to a paid one."
+			}
+			return nil, refusal{502, "api_error", msg}
 		}
 		return nil, refusal{404, "not_found_error", fmt.Sprintf("No backend this key may use has %s in the %s format.", asked, format)}
 	}

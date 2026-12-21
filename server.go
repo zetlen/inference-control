@@ -286,29 +286,37 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		s.refuse(w, k.Name, refusal{403, "permission_error", "This key is limited to certain models, so it cannot use " + q.picks + "."})
 		return
 	}
+	// The primary backend decides whether the request is allowed. Another one that cannot take it is
+	// skipped, wherever a cooldown or an earlier turn has put it in the order.
 	var eligible []route
-	for i, to := range candidates {
+	var unsuitable error
+	for _, to := range candidates {
+		var no error
 		if q.strictErr != nil && !to.backendHasPrices {
-			if i == 0 {
-				s.refuse(w, k.Name, refusal{400, "invalid_request_error", q.strictErr.Error()})
-				return
-			}
+			no = refusal{400, "invalid_request_error", q.strictErr.Error()}
+		} else if to.price.free() && !k.limitsTokens() {
+			no = freeNeedsTokenLimit(to.model)
+		}
+		if no == nil {
+			eligible = append(eligible, to)
 			continue
 		}
-		if to.price.free() && !k.limitsTokens() {
-			if i == 0 {
-				s.refuse(w, k.Name, refusal{403, "permission_error", to.model + " costs nothing, so a limit in dollars never stops it. This key needs a limit in tokens to use it."})
-				return
-			}
-			continue
+		unsuitable = no
+		if to.primary {
+			eligible = nil
+			break
 		}
-		eligible = append(eligible, to)
+	}
+	if len(eligible) == 0 {
+		s.refuse(w, k.Name, unsuitable)
+		return
 	}
 
 	most := q.most()
 	expected := q.expected()
 	kid := k.ID
-	var lastHoldErr error
+	var holdErr error
+	var passOn func() // writes the last backend's error, for when no other backend can be tried
 	for i, to := range eligible {
 		canFallback := i < len(eligible)-1
 		dearest := to.price.dearest(most.promptTokens())
@@ -318,11 +326,10 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		c := call{KeyID: &kid, Format: format, ModelAsked: q.model, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
 		var remainingUSD *usd
 		if c.ID, remainingUSD, err = s.store.hold(r.Context(), c, s.now()); err != nil {
-			if i == 0 {
-				s.refuse(w, k.Name, err)
-				return
+			holdErr = err
+			if to.primary || !overBudget(err) {
+				break
 			}
-			lastHoldErr = err
 			continue
 		}
 		s.running.Add(1)
@@ -351,6 +358,7 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		s.running.Done()
 		if o.retryable {
 			s.markCooldown(to.backend.Name, o.retryAfter)
+			passOn = o.passOn
 			continue
 		}
 		if o.status >= 200 && o.status < 300 {
@@ -361,9 +369,21 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		}
 		return
 	}
-	if lastHoldErr != nil {
-		s.refuse(w, k.Name, lastHoldErr)
+	if passOn != nil {
+		passOn()
+		return
 	}
+	s.refuse(w, k.Name, holdErr)
+}
+
+func freeNeedsTokenLimit(model string) error {
+	return refusal{403, "permission_error", model + " costs nothing, so a limit in dollars never stops it. This key needs a limit in tokens to use it."}
+}
+
+// overBudget reports whether a hold was refused because the call could cost more than the key has left.
+func overBudget(err error) bool {
+	var r refusal
+	return errors.As(err, &r) && r.status == http.StatusPaymentRequired
 }
 
 // program names the caller's software, for the record.
@@ -380,6 +400,7 @@ type outcome struct {
 	// retryable is set when no headers or body were sent to the caller and another candidate may be tried.
 	retryable  bool
 	retryAfter string
+	passOn     func() // writes the backend's error to the caller; set when retryable
 	reported
 }
 
@@ -432,17 +453,20 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 		}
 		err = s.authorize(req.Header, to.backend)
 	}
-	if err != nil {
-		if canFallback && r.Context().Err() == nil {
-			s.log.Warn("cannot prepare request for backend", "call", c.ID, "backend", to.backend.Name, "error", err)
-			return outcome{notRun: true, retryable: true}
-		}
+	refuse := func(err error) {
 		setCallHeaders(w, c.ID, remainingUSD)
 		if c.Format == formatGemini {
 			s.refuseGemini(w, keyName, err)
 		} else {
 			s.refuse(w, keyName, err)
 		}
+	}
+	if err != nil {
+		if canFallback && r.Context().Err() == nil {
+			s.log.Warn("cannot prepare request for backend", "call", c.ID, "backend", to.backend.Name, "error", err)
+			return outcome{notRun: true, retryable: true, passOn: func() { refuse(err) }}
+		}
+		refuse(err)
 		return outcome{notRun: true}
 	}
 	resp, err := s.client.Do(req)
@@ -451,46 +475,56 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 		// When the connection was never made, the backend did nothing. After that, it may have.
 		var op *net.OpError
 		notRun := errors.As(err, &op) && op.Op == "dial"
-		if canFallback && r.Context().Err() == nil {
-			return outcome{notRun: notRun, retryable: true}
-		}
 		apiErr := refusal{502, "api_error", to.backend.Name + " did not answer."}
-		setCallHeaders(w, c.ID, remainingUSD)
-		if c.Format == formatGemini {
-			s.refuseGemini(w, keyName, apiErr)
-		} else {
-			s.refuse(w, keyName, apiErr)
+		if canFallback && r.Context().Err() == nil {
+			return outcome{notRun: notRun, retryable: true, passOn: func() { refuse(apiErr) }}
 		}
+		refuse(apiErr)
 		return outcome{notRun: notRun}
 	}
 	defer resp.Body.Close()
 
-	var prefix []byte
-	if canFallback && r.Context().Err() == nil {
-		if isRetryableStatus(resp.StatusCode) {
-			io.CopyN(io.Discard, resp.Body, peekErrorBytes)
-			return outcome{status: resp.StatusCode, notRun: true, retryable: true, retryAfter: resp.Header.Get("Retry-After")}
+	writeHead := func() {
+		for n, v := range resp.Header {
+			w.Header()[n] = v
 		}
-		if resp.StatusCode == 400 || resp.StatusCode == 403 {
-			prefix, _ = io.ReadAll(io.LimitReader(resp.Body, peekErrorBytes))
-			if isOutOfCreditBody(prefix) {
-				return outcome{status: resp.StatusCode, notRun: true, retryable: true, retryAfter: resp.Header.Get("Retry-After")}
+		for _, h := range []string{"Connection", "Keep-Alive", "Transfer-Encoding", "Set-Cookie"} {
+			w.Header().Del(h)
+		}
+		setCallHeaders(w, c.ID, remainingUSD)
+		w.Header().Set("X-Inference-Backend", to.backend.Name)
+		w.Header().Set("X-Inference-Model", to.model)
+	}
+	read := &reader{format: c.Format, stream: c.Format != formatEmbeddings && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream"), status: resp.StatusCode}
+	result := func(broke bool) outcome {
+		o := outcome{status: resp.StatusCode, reported: read.done()}
+		o.finished = o.finished && !broke
+		o.notRun = resp.StatusCode >= 300 && !mayHaveRun(resp.StatusCode) && !o.hasUsage && !o.corruptUsage
+		return o
+	}
+
+	var prefix []byte
+	retryable := isRetryableStatus(resp.StatusCode)
+	if canFallback && r.Context().Err() == nil && (retryable || resp.StatusCode == 400 || resp.StatusCode == 403) {
+		var rerr error
+		prefix, rerr = io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+		if retryable || isOutOfCreditBody(prefix[:min(len(prefix), peekErrorBytes)]) {
+			read.Write(prefix)
+			o := result(rerr != nil)
+			o.retryable, o.retryAfter = true, resp.Header.Get("Retry-After")
+			o.passOn = func() {
+				writeHead()
+				w.Header().Del("Content-Length") // the body kept here can be shorter
+				w.WriteHeader(resp.StatusCode)
+				w.Write(prefix)
 			}
+			return o
 		}
 	}
 
-	for n, v := range resp.Header {
-		w.Header()[n] = v
-	}
-	for _, h := range []string{"Connection", "Keep-Alive", "Transfer-Encoding", "Set-Cookie"} {
-		w.Header().Del(h)
-	}
-	setCallHeaders(w, c.ID, remainingUSD)
-	w.Header().Set("X-Inference-Backend", to.backend.Name)
-	w.Header().Set("X-Inference-Model", to.model)
+	writeHead()
 	w.WriteHeader(resp.StatusCode)
 
-	read := &reader{format: c.Format, stream: c.Format != formatEmbeddings && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream"), status: resp.StatusCode}
 	flush := http.NewResponseController(w)
 	gone := false
 	broke := false
@@ -518,10 +552,7 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 			break
 		}
 	}
-	o := outcome{status: resp.StatusCode, reported: read.done()}
-	o.finished = o.finished && !broke
-	o.notRun = resp.StatusCode >= 300 && !mayHaveRun(resp.StatusCode) && !o.hasUsage && !o.corruptUsage
-	return o
+	return result(broke)
 }
 
 // mayHaveRun reports whether a backend can answer with this error after it, or a server behind it, has
@@ -842,31 +873,28 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 		req    request
 		suffix string
 	}
+	// As in serveCall, only the primary backend can refuse the request.
 	var eligible []geminiCandidate
-	for i, to := range candidates {
+	var unsuitable error
+	for _, to := range candidates {
+		var no error
 		if !validGeminiModelID(to.model) {
-			if i == 0 {
-				s.refuseGemini(w, k.Name, refusal{500, "api_error", "The routed model name is not valid."})
-				return
-			}
-			continue
+			no = refusal{500, "api_error", "The routed model name is not valid."}
+		} else if to.price.free() && !k.limitsTokens() {
+			no = freeNeedsTokenLimit(to.model)
+		} else if !q.hasMaxOutput && to.outputTokenLimit <= 0 {
+			no = refusal{400, "invalid_request_error", "The request sets no maxOutputTokens and the model lists no outputTokenLimit, so its output cannot be bounded."}
 		}
-		if to.price.free() && !k.limitsTokens() {
-			if i == 0 {
-				s.refuseGemini(w, k.Name, refusal{403, "permission_error", to.model + " costs nothing, so a limit in dollars never stops it. This key needs a limit in tokens to use it."})
-				return
+		if no != nil {
+			unsuitable = no
+			if to.primary {
+				eligible = nil
+				break
 			}
 			continue
 		}
 		cq := q
 		if !cq.hasMaxOutput {
-			if to.outputTokenLimit <= 0 {
-				if i == 0 {
-					s.refuseGemini(w, k.Name, refusal{400, "invalid_request_error", "The request sets no maxOutputTokens and the model lists no outputTokenLimit, so its output cannot be bounded."})
-					return
-				}
-				continue
-			}
 			cq.maxOutput = max(to.outputTokenLimit, cq.thinkingBudget) * cq.candidateCount
 		}
 		if cq.wantsImageOut {
@@ -878,9 +906,14 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 		}
 		eligible = append(eligible, geminiCandidate{to: to, req: cq, suffix: suffix})
 	}
+	if len(eligible) == 0 {
+		s.refuseGemini(w, k.Name, unsuitable)
+		return
+	}
 
 	kid := k.ID
-	var lastHoldErr error
+	var holdErr error
+	var passOn func()
 	for i, cand := range eligible {
 		to, cq := cand.to, cand.req
 		canFallback := i < len(eligible)-1
@@ -889,11 +922,10 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 		c := call{KeyID: &kid, Format: formatGemini, ModelAsked: modelPart, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
 		var remainingUSD *usd
 		if c.ID, remainingUSD, err = s.store.hold(r.Context(), c, s.now()); err != nil {
-			if i == 0 {
-				s.refuseGemini(w, k.Name, err)
-				return
+			holdErr = err
+			if to.primary || !overBudget(err) {
+				break
 			}
-			lastHoldErr = err
 			continue
 		}
 		s.running.Add(1)
@@ -909,6 +941,7 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 		s.running.Done()
 		if o.retryable {
 			s.markCooldown(to.backend.Name, o.retryAfter)
+			passOn = o.passOn
 			continue
 		}
 		if o.status >= 200 && o.status < 300 {
@@ -919,9 +952,11 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if lastHoldErr != nil {
-		s.refuseGemini(w, k.Name, lastHoldErr)
+	if passOn != nil {
+		passOn()
+		return
 	}
+	s.refuseGemini(w, k.Name, holdErr)
 }
 
 func (s *server) serveGeminiCountTokens(w http.ResponseWriter, r *http.Request, k key, modelPart string, body []byte) {

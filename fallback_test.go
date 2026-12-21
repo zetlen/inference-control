@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -581,5 +582,172 @@ func TestFallbackGeminiChain(t *testing.T) {
 	}
 	if g2Path != "/v1beta/models/gemini-argon:generateContent" {
 		t.Fatalf("g2 argon path = %q, want /v1beta/models/gemini-argon:generateContent", g2Path)
+	}
+}
+
+const (
+	opusOnly   = `{"data":[{"id":"claude-opus-5-5"}],"has_more":false}`
+	opusPriced = `{"data":[{"id":"claude-opus-5-5","pricing":{"prompt":"0.000005","completion":"0.000025"}}],"has_more":false}`
+	paidPrice  = `{"input":5,"output":25}`
+)
+
+func putOpenRouterBackend(x *setup, url, estimate string, position int) {
+	x.t.Helper()
+	x.admin("PUT", "/api/backends/openrouter", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_OPENROUTER","formats":["anthropic"],"check_models":{"anthropic":"claude-opus-5-5"},"estimate":%s,"position":%d}`, url, estimate, position), 200)
+}
+
+func answersOpus(w http.ResponseWriter, r *http.Request, body []byte) {
+	writeAnthropicOK(w, "claude-opus-5-5")
+}
+
+// newFailingBackend answers with status and body while down is set.
+func newFailingBackend(t *testing.T, models string, down *atomic.Bool, status int, body string) *fakeBackend {
+	t.Helper()
+	return newFallbackBackend(t, models, func(w http.ResponseWriter, r *http.Request, b []byte) {
+		if down.Load() {
+			w.Header().Set("Retry-After", "5")
+			w.WriteHeader(status)
+			io.WriteString(w, body)
+			return
+		}
+		answersOpus(w, r, b)
+	})
+}
+
+func TestFallbackUnreadableFreeBackendDoesNotBecomePaid(t *testing.T) {
+	x := newCleanGateway(t)
+	local := newFallbackBackend(t, opusOnly, answersOpus)
+	paid := newFallbackBackend(t, opusOnly, answersOpus)
+	x.admin("PUT", "/api/backends/local", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_ANTHROPIC","auth":"x-api-key","formats":["anthropic"],"check_models":{"anthropic":"claude-opus-5-5"},"estimate":{},"position":0}`, local.server.URL), 200)
+	putOpenRouterBackend(x, paid.server.URL, paidPrice, 1)
+	free := x.key(`{"name":"free-only","limits":[{"period":"month","usd":10,"tokens":100000}]}`)
+	paidOK := x.key(`{"name":"paid-ok","limits":[{"period":"month","usd":10,"tokens":100000}],"allow_paid_fallback":true}`)
+	local.server.Close()
+	x.s.mu.Lock()
+	x.s.lists = map[string]modelList{} // as after a restart
+	x.s.mu.Unlock()
+
+	for _, model := range []string{"claude-opus-5-5", "local/claude-opus-5-5"} {
+		body := strings.Replace(opus, "claude-opus-5-5", model, 1)
+		if resp, b := x.do("POST", "/v1/messages", free, body); resp.StatusCode != 502 || len(paid.recorded()) != 0 {
+			t.Errorf("%s without allow_paid_fallback: got %d with %d paid calls, want 502 and none: %s", model, resp.StatusCode, len(paid.recorded()), b)
+		}
+		if resp, b := x.do("POST", "/v1/messages", paidOK, body); resp.StatusCode != 200 || resp.Header.Get("X-Inference-Backend") != "openrouter" {
+			t.Errorf("%s with allow_paid_fallback: got %d from %q: %s", model, resp.StatusCode, resp.Header.Get("X-Inference-Backend"), b)
+		}
+		paid.reset()
+	}
+}
+
+func TestFallbackCountsUseReportedWithAnError(t *testing.T) {
+	x := newCleanGateway(t)
+	var down atomic.Bool
+	down.Store(true)
+	p := newFailingBackend(t, opusOnly, &down, 503, `{"error":{"message":"died"},"model":"claude-opus-5-5","usage":{"input_tokens":1000,"output_tokens":50}}`)
+	s := newFallbackBackend(t, opusOnly, answersOpus)
+	putAnthropicBackend(x, "anthropic", p.server.URL, "x-api-key", paidPrice, 0)
+	putOpenRouterBackend(x, s.server.URL, paidPrice, 1)
+	if resp, b := x.do("POST", "/v1/messages", x.key(roomy), opus); resp.StatusCode != 200 {
+		t.Fatalf("got %d %s, want the fallback's 200", resp.StatusCode, b)
+	}
+	want, _ := parseUSD("0.00625") // 1000 tokens at $5 and 50 at $25 a million
+	for _, c := range x.calls() {
+		if c.Backend == "anthropic" && c.Status == 503 {
+			if c.Cost != want || c.Input != 1000 || c.Output != 50 {
+				t.Fatalf("recorded %+v, want cost %s", c, want)
+			}
+			return
+		}
+	}
+	t.Fatal("the failed attempt has no record")
+}
+
+func TestFallbackCooldownDoesNotRefuseWhatThePrimaryAccepts(t *testing.T) {
+	x := newCleanGateway(t)
+	var down atomic.Bool
+	or := newFailingBackend(t, opusPriced, &down, 503, `{}`)
+	an := newFallbackBackend(t, opusOnly, answersOpus)
+	putOpenRouterBackend(x, or.server.URL, paidPrice, 0)
+	putAnthropicBackend(x, "anthropic", an.server.URL, "x-api-key", paidPrice, 1)
+	k := x.key(roomy)
+	down.Store(true)
+	x.do("POST", "/v1/messages", k, opus)
+	down.Store(false)
+	// The gateway cannot bound this tool's cost on a backend that lists no prices.
+	tool := `{"model":"claude-opus-5-5","max_tokens":100,"tools":[{"type":"code_execution_20250825","name":"code_execution"}],"messages":[{"role":"user","content":"hi"}]}`
+	resp, b := x.do("POST", "/v1/messages", k, tool)
+	if resp.StatusCode != 200 || resp.Header.Get("X-Inference-Backend") != "openrouter" {
+		t.Fatalf("got %d from %q: %s", resp.StatusCode, resp.Header.Get("X-Inference-Backend"), b)
+	}
+}
+
+func TestFallbackConversationStaysWhenItsCacheMarkerMoves(t *testing.T) {
+	x := newCleanGateway(t)
+	var down atomic.Bool
+	an := newFailingBackend(t, opusOnly, &down, 503, `{}`)
+	or := newFallbackBackend(t, opusOnly, answersOpus)
+	putAnthropicBackend(x, "anthropic", an.server.URL, "x-api-key", paidPrice, 0)
+	putOpenRouterBackend(x, or.server.URL, paidPrice, 1)
+	k := x.key(roomy)
+	down.Store(true)
+	x.do("POST", "/v1/messages", k, `{"model":"claude-opus-5-5","max_tokens":100,"messages":[{"role":"user","content":[{"type":"text","text":"one","cache_control":{"type":"ephemeral"}}]}]}`)
+	down.Store(false)
+	x.pass(31 * time.Second)
+	resp, b := x.do("POST", "/v1/messages", k, `{"model":"claude-opus-5-5","max_tokens":100,"messages":[{"role":"user","content":[{"type":"text","text":"one"}]},{"role":"assistant","content":"hi"},{"role":"user","content":[{"type":"text","text":"two","cache_control":{"type":"ephemeral"}}]}]}`)
+	if got := resp.Header.Get("X-Inference-Backend"); got != "openrouter" {
+		t.Fatalf("the second turn went to %q (%d %s), want openrouter", got, resp.StatusCode, b)
+	}
+}
+
+func TestFallbackKeepsEmbeddingsOnTheirModel(t *testing.T) {
+	x := newCleanGateway(t)
+	fc := newFakeChecks()
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/models":
+			io.WriteString(w, `{"data":[{"id":"gpt-6.1-terra"},{"id":"claude-sonnet-5-5"},{"id":"text-embedding-3-small"}]}`)
+		case r.URL.Path == "/v1/embeddings/models":
+			w.WriteHeader(404)
+		case r.URL.Path == "/v1/embeddings" && r.Header.Get("User-Agent") == checkProgram:
+			io.WriteString(w, `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"model":"text-embedding-3-small","usage":{"prompt_tokens":5,"total_tokens":5}}`)
+		case r.URL.Path == "/v1/embeddings":
+			if body, _ := io.ReadAll(r.Body); !strings.Contains(string(body), "text-embedding-3-small") {
+				t.Errorf("another model was asked for an embedding: %s", body)
+			}
+			w.WriteHeader(429)
+		default:
+			fc.ServeHTTP(w, r)
+		}
+	}))
+	defer b.Close()
+	x.admin("PUT", "/api/backends/openrouter", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_OPENROUTER","formats":["chat","embeddings"],"check_models":{"chat":"gpt-6.1-terra","embeddings":"text-embedding-3-small"},"estimate":{"input":1,"output":5}}`, b.URL), 200)
+	x.admin("PUT", "/api/fallbacks", `{"fallbacks":{"default":["claude-sonnet-5-5"]}}`, 200)
+	if resp, body := x.do("POST", "/v1/embeddings", x.key(roomy), `{"model":"text-embedding-3-small","input":["hi"]}`); resp.StatusCode != 429 {
+		t.Fatalf("got %d %s, want the backend's 429", resp.StatusCode, body)
+	}
+}
+
+func TestFallbackTooDearForTheKey(t *testing.T) {
+	x := newCleanGateway(t)
+	var down atomic.Bool
+	const overloaded = `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`
+	an := newFailingBackend(t, opusOnly, &down, 529, overloaded)
+	or := newFallbackBackend(t, opusOnly, answersOpus)
+	putAnthropicBackend(x, "anthropic", an.server.URL, "x-api-key", paidPrice, 0)
+	putOpenRouterBackend(x, or.server.URL, `{"input":500,"output":2500}`, 1)
+	k := x.key(`{"name":"small","limits":[{"period":"month","usd":0.05}]}`)
+
+	// The caller learns of the outage, which it can retry, and not of a limit it has not reached.
+	down.Store(true)
+	resp, b := x.do("POST", "/v1/messages", k, opus)
+	if resp.StatusCode != 529 || b != overloaded || resp.Header.Get("Retry-After") != "5" || resp.Header.Get("X-Inference-Backend") != "anthropic" {
+		t.Fatalf("got %d %q %v, want the first backend's own error", resp.StatusCode, b, resp.Header)
+	}
+
+	// While the first backend cools down, the dearer one is ahead of it and is skipped.
+	down.Store(false)
+	resp, b = x.do("POST", "/v1/messages", k, opus)
+	if resp.StatusCode != 200 || resp.Header.Get("X-Inference-Backend") != "anthropic" {
+		t.Fatalf("during the cooldown: got %d from %q: %s", resp.StatusCode, resp.Header.Get("X-Inference-Backend"), b)
 	}
 }
