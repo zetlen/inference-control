@@ -14,7 +14,7 @@ To do this job, an AI gateway project has to prioritize:
 
 It **does not** have to have, to improvise a list that isn't at all taken from featuresets of competing software, prompt-text guardrails, MCPs, plugins, its own caching that conflicts with provider-native caching, RBAC, ABAC, "Business Units", "Access Profiles", its own concept of agents, a "Prompt Repository", "Edge Control", "Relays" for stuff that isn't inference, a "Policy Flow Builder", "Memory Management", its own "Intelligence Layer", "Context Mesh", or a 25,000LOC web frontend that does CRUD on any of the aforementioned. It does not have to have a UI at all (and I love making UIs!)
 
-All of those features are impressive and some of them are even useful, but the gateway is the wrong place for them to live. Most of those things are already provided by proven enterprise-grade backplane software. In contrast, `inference-control` just does routing, keys, and cost control, so it doesn't need a UI. It is controlled by a JSON REST API, with human-authored routing, fallback, and feature-gating rulesets written in [KDL](https://github.com/kdl-org/kdl).
+All of those features are impressive and some of them are even useful, but the gateway is the wrong place for them to live. Most of those things are already provided by proven enterprise-grade backplane software. In contrast, `inference-control` just does routing, keys, and cost control, so it doesn't need a UI. It is controlled by a JSON REST API, with human-authored fallback and feature-gating rules written in [KDL](https://github.com/kdl-org/kdl).
 
 Requests pass through unchanged except for the credential and model name, preserving prompt caching and tool calls. Budget holds are taken transactionally before calls go upstream, so concurrent calls and hang-ups cannot get around a limit. A few features [can overshoot their hold](#call-it). Backends are live-checked before acceptance, and no prompt or response text is logged or stored.
 
@@ -28,8 +28,6 @@ Requests pass through unchanged except for the credential and model name, preser
 - refuses calls that use a feature the key may not use (web search, images, audio or PDFs), or that are larger than the key allows
 - records what each call used and cost
 - serves Prometheus metrics at `/metrics`
-
-Not built: KDL rulesets.
 
 ## Run it
 
@@ -171,7 +169,7 @@ curl -X PUT localhost:8080/api/keys/1/limits -H "Authorization: Bearer $IC_ADMIN
 - A call that is too fast is refused with a 429 and a `Retry-After` header. One that is larger than the whole
   limit is refused with a 402, because it can never fit. So is every other call that is over a limit in `usd`
   or `tokens`.
-- The key's `max_in_flight` limits its calls at the same time. It is one of the restrictions below.
+- `max-in-flight` limits the calls that a key makes at the same time. It is one of the restrictions below.
 
 `allow_model_fallback` defaults to `true` (set to `false` to allow only same-model failover across
 backends). `allow_paid_fallback` defaults to `false` (free backends never fall back to paid backends
@@ -179,20 +177,54 @@ unless this is `true`). When a free backend comes first and its model list canno
 restart while it is down, a key without `allow_paid_fallback` is refused with a 502 for any model that a paid
 backend would have served.
 
-Restrict what a key's calls may ask for, when making the key or later. This replaces all restrictions of key 1,
-and `{}` lifts them. The key keeps its secret.
+### Rules
 
-```sh
-curl -X PUT localhost:8080/api/keys/1/restrictions -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
-  "block": ["web_search", "images", "audio", "pdfs"],
-  "max_request_bytes": 2000000,
-  "max_output_tokens": 16000,
-  "max_in_flight": 8
-}'
+Fallback chains, and what a key's calls may not ask for, are written in one [KDL](https://github.com/kdl-org/kdl)
+document, such as this `rules.kdl`:
+
+```kdl
+// Opus drops to Sonnet first. GPT is the last resort, because the prompts were written for Claude.
+fallback "anthropic/claude-opus-5-5" {
+  try "openrouter/claude-sonnet-5-5"
+  try "openrouter/gpt-6.1-terra"
+}
+fallback default {
+  try claude-sonnet-5-5
+}
+
+// Candidates must not look answers up.
+rules interviews {
+  block web_search images audio pdfs
+  max-request-bytes 2_000_000
+  max-output-tokens 16_000
+  max-in-flight 8
+}
 ```
 
-A call that breaks a restriction is refused with a 403 that names it, or for `max_in_flight` with a 429. The gateway never removes a tool or
-lowers a maximum, because the body must not change.
+This replaces all of the rules with the file. The answer shows how they were read. `--data-binary` keeps the
+line breaks, which `-d` removes.
+
+```sh
+curl -X PUT localhost:8080/api/rules -H "Authorization: Bearer $IC_ADMIN_TOKEN" --data-binary @rules.kdl
+```
+
+`GET /api/rules` returns the document as it was written, with its comments. A mistake is refused with its line,
+and the rules stay as they were. A name with a slash needs quotes. `/-` in front of a `fallback`, a `try` or
+another line switches it off.
+
+#### Restrictions
+
+A key refers to a set of `rules` by name, from when it is made (`"rules": "interviews"`) or later. The key keeps its
+secret. This gives key 1 the set, and `null` in its place lifts it:
+
+```sh
+curl -X PUT localhost:8080/api/keys/1/rules -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '"interviews"'
+```
+
+A change to a set applies to every key that refers to it. A set that a key refers to cannot be removed.
+
+A call that breaks a restriction is refused with a 403 that names it, or for `max-in-flight`
+with a 429. The gateway never removes a tool or lowers a maximum, because the body must not change.
 
 - `images` and `audio` block both sending them and asking for them in the answer.
 - `pdfs` blocks a file unless the gateway recognises it as text, an image or audio, because no maker says how it
@@ -205,38 +237,33 @@ lowers a maximum, because the body must not change.
   is not Claude.
 - What a tool of the caller's own does is not seen. Neither are plugins that are switched on by default in the
   settings of an OpenRouter account. Leave web search off there.
-- `max_request_bytes` counts the bytes of the body. The number of tokens is not known before the call.
-- `max_output_tokens` is for the whole call. The answers of `n` or `candidateCount`, the extra answer that each of
+- `max-request-bytes` counts the bytes of the body. The number of tokens is not known before the call.
+- `max-output-tokens` is for the whole call. The answers of `n` or `candidateCount`, the extra answer that each of
   Claude's web searches allows, and the answers of `fallbacks` all count. A call that sets no maximum above zero is
   refused, and so is one with the unseen parts above or with a tool that OpenRouter runs. Codex sets no maximum,
   so it cannot use a key with this restriction.
-- `max_in_flight` counts the calls that are running. When the gateway is killed in the middle of a call, nobody
+- `max-in-flight` counts the calls that are running. When the gateway is killed in the middle of a call, nobody
   records its end. It then takes up room here for 31 minutes after it began, and its tokens count against a limit for
   a minute for an hour.
 
-Configure fallback chains keyed by `backend/model`, model name, `backend/*`, or `default` (most
-specific wins; same-model backends are tried before different models). Failed backends cool down for
-30 seconds (respecting integer `Retry-After` up to 5 minutes). Multi-turn conversations stick to the
-backend that answered earlier turns for an hour using an in-memory hash of the conversation prefix.
-Embedding calls move only to another backend with the same model, because vectors from different models
-cannot be compared. When no other backend can be tried, the caller gets the last backend's error.
+#### Fallback chains
 
-```sh
-curl -X PUT localhost:8080/api/fallbacks -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
-  "fallbacks": {
-    "anthropic/claude-opus-5-5": ["openrouter/claude-sonnet-5-5"],
-    "default": ["claude-sonnet-5-5"]
-  }
-}'
-```
+A `fallback` names what failed: `backend/model`, a model, `backend/*`, or `default`. The most specific one wins,
+whatever their order. Each `try` is a model, or `backend/model`, in the order to try them. Other backends that have the
+same model are always tried first. Failed backends cool down for 30 seconds (respecting integer `Retry-After` up to
+5 minutes). Multi-turn conversations stick to the backend that answered earlier turns for an hour using an in-memory
+hash of the conversation prefix. Embedding calls move only to another backend with the same model, because vectors from
+different models cannot be compared. When no other backend can be tried, the caller gets the last backend's error.
+
+### Every control call
 
 | Call | What it does |
 |---|---|
 | `GET /api/backends`, `PUT` and `DELETE /api/backends/{name}` | Lists, sets and removes backends |
-| `GET` and `PUT /api/fallbacks` | Lists and replaces fallback chains |
+| `GET`, `PUT` and `DELETE /api/rules` | Returns, replaces and removes the rules, in KDL |
 | `GET` and `POST /api/keys` | Lists and makes keys |
 | `PUT /api/keys/{id}/limits` | Replaces a key's limits |
-| `PUT /api/keys/{id}/restrictions` | Replaces what a key's calls may not ask for |
+| `PUT /api/keys/{id}/rules` | Changes which set of rules a key refers to |
 | `DELETE /api/keys/{id}` | Revokes a key |
 | `GET /api/calls?key_id=&before=&limit=` | Lists the records of calls, newest first |
 | `GET /metrics` | Serves Prometheus metrics in text exposition format |

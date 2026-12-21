@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -80,61 +79,6 @@ func writeAnthropicOK(w http.ResponseWriter, model string) {
 	fmt.Fprintf(w, `{"model":%q,"usage":{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":20}}`, model)
 }
 
-func TestFallbackAdminAPIValidation(t *testing.T) {
-	x := newCleanGateway(t)
-	b1 := newFallbackBackend(t, `{"data":[{"id":"claude-opus-5-5"},{"id":"claude-sonnet-5-5"}],"has_more":false}`, func(w http.ResponseWriter, r *http.Request, body []byte) {
-		writeAnthropicOK(w, "claude-opus-5-5")
-	})
-	putAnthropicBackend(x, "anthropic", b1.server.URL, "x-api-key", `{"input":5,"output":25}`, 0)
-
-	// Starts empty.
-	got := x.admin("GET", "/api/fallbacks", "", 200)
-	if strings.TrimSpace(got) != `{"fallbacks":{}}` {
-		t.Fatalf("initial GET /api/fallbacks = %s, want empty object", got)
-	}
-
-	// Valid save, read, replace, and clear.
-	valid := `{"fallbacks":{"anthropic/claude-opus-5-5":["claude-sonnet-5-5"],"claude-opus-5-5":["anthropic/claude-sonnet-5-5"],"anthropic/*":["claude-sonnet-5-5"],"default":["claude-sonnet-5-5"]}}`
-	x.admin("PUT", "/api/fallbacks", valid, 200)
-	var saved struct {
-		Fallbacks map[string][]string `json:"fallbacks"`
-	}
-	if err := json.Unmarshal([]byte(x.admin("GET", "/api/fallbacks", "", 200)), &saved); err != nil {
-		t.Fatal(err)
-	}
-	if len(saved.Fallbacks) != 4 || len(saved.Fallbacks["default"]) != 1 || saved.Fallbacks["default"][0] != "claude-sonnet-5-5" {
-		t.Fatalf("unexpected saved fallbacks: %+v", saved.Fallbacks)
-	}
-
-	// Invalid payloads are rejected.
-	for _, tc := range []struct {
-		name string
-		body string
-	}{
-		{"unknown field", `{"fallbacks":{},"extra":1}`},
-		{"null fallbacks", `{"fallbacks":null}`},
-		{"empty match", `{"fallbacks":{"":["claude-sonnet-5-5"]}}`},
-		{"bad wildcard", `{"fallbacks":{"*":["claude-sonnet-5-5"]}}`},
-		{"unknown backend wildcard", `{"fallbacks":{"missing/*":["claude-sonnet-5-5"]}}`},
-		{"bad match whitespace", `{"fallbacks":{"claude opus":["claude-sonnet-5-5"]}}`},
-		{"empty targets", `{"fallbacks":{"default":[]}}`},
-		{"wildcard target", `{"fallbacks":{"default":["anthropic/*"]}}`},
-		{"duplicate target", `{"fallbacks":{"default":["claude-sonnet-5-5","claude-sonnet-5-5"]}}`},
-		{"double slash target", `{"fallbacks":{"default":["a/b/c"]}}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			x.admin("PUT", "/api/fallbacks", tc.body, 400)
-		})
-	}
-
-	// Clear all chains.
-	x.admin("PUT", "/api/fallbacks", `{"fallbacks":{}}`, 200)
-	got = x.admin("GET", "/api/fallbacks", "", 200)
-	if strings.TrimSpace(got) != `{"fallbacks":{}}` {
-		t.Fatalf("cleared GET /api/fallbacks = %s, want empty object", got)
-	}
-}
-
 func TestFallbackSameModelBeforeDifferentModel(t *testing.T) {
 	x := newCleanGateway(t)
 	const models = `{"data":[{"id":"claude-opus-5-5","pricing":{"prompt":"0.000005","completion":"0.000025"}},{"id":"claude-sonnet-5-5","pricing":{"prompt":"0.000003","completion":"0.000015"}}],"has_more":false}`
@@ -147,7 +91,7 @@ func TestFallbackSameModelBeforeDifferentModel(t *testing.T) {
 	})
 	putAnthropicBackend(x, "anthropic", anth.server.URL, "x-api-key", `{"input":5,"output":25}`, 0)
 	x.admin("PUT", "/api/backends/openrouter", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_OPENROUTER","formats":["anthropic"],"check_models":{"anthropic":"claude-opus-5-5"},"estimate":{"input":5,"output":25},"position":1}`, or.server.URL), 200)
-	x.admin("PUT", "/api/fallbacks", `{"fallbacks":{"claude-opus-5-5":["claude-sonnet-5-5"]}}`, 200)
+	x.admin("PUT", "/api/rules", `fallback claude-opus-5-5 { try claude-sonnet-5-5 }`, 200)
 
 	k := x.key(roomy)
 	resp, b := x.do("POST", "/v1/messages", k, opus)
@@ -191,12 +135,10 @@ func TestFallbackSpecificityAndBodyPreservation(t *testing.T) {
 	})
 	putAnthropicBackend(x, "anthropic", b.server.URL, "x-api-key", `{"input":5,"output":25}`, 0)
 	// backend/model wins over model, backend/*, and default.
-	x.admin("PUT", "/api/fallbacks", `{"fallbacks":{
-		"anthropic/claude-opus-5-5":["claude-sonnet-5-5"],
-		"claude-opus-5-5":["claude-haiku-5-5"],
-		"anthropic/*":["claude-haiku-5-5"],
-		"default":["claude-haiku-5-5"]
-	}}`, 200)
+	x.admin("PUT", "/api/rules", `fallback "anthropic/claude-opus-5-5" { try claude-sonnet-5-5 }
+fallback claude-opus-5-5 { try claude-haiku-5-5 }
+fallback "anthropic/*" { try claude-haiku-5-5 }
+fallback default { try claude-haiku-5-5 }`, 200)
 
 	k := x.key(roomy)
 	before, after := "{ \"model\" :  ", ", \"max_tokens\":1e2, \"messages\":[{\"role\":\"user\",\"content\":\"caf\\u00e9\"}]}\n"
@@ -217,11 +159,9 @@ func TestFallbackSpecificityAndBodyPreservation(t *testing.T) {
 
 	// Removing backend/model lets model rule win over backend/* and default.
 	b.reset()
-	x.admin("PUT", "/api/fallbacks", `{"fallbacks":{
-		"claude-opus-5-5":["claude-sonnet-5-5"],
-		"anthropic/*":["claude-haiku-5-5"],
-		"default":["claude-haiku-5-5"]
-	}}`, 200)
+	x.admin("PUT", "/api/rules", `fallback claude-opus-5-5 { try claude-sonnet-5-5 }
+fallback "anthropic/*" { try claude-haiku-5-5 }
+fallback default { try claude-haiku-5-5 }`, 200)
 	resp, body = x.do("POST", "/v1/messages", k, opus)
 	if resp.StatusCode != 200 || resp.Header.Get("X-Inference-Model") != "claude-sonnet-5-5" {
 		t.Fatalf("model rule: got %d model=%q body=%s", resp.StatusCode, resp.Header.Get("X-Inference-Model"), body)
@@ -229,10 +169,8 @@ func TestFallbackSpecificityAndBodyPreservation(t *testing.T) {
 
 	// Removing model rule lets backend/* win over default.
 	b.reset()
-	x.admin("PUT", "/api/fallbacks", `{"fallbacks":{
-		"anthropic/*":["claude-sonnet-5-5"],
-		"default":["claude-haiku-5-5"]
-	}}`, 200)
+	x.admin("PUT", "/api/rules", `fallback "anthropic/*" { try claude-sonnet-5-5 }
+fallback default { try claude-haiku-5-5 }`, 200)
 	x.pass(time.Minute)
 	resp, body = x.do("POST", "/v1/messages", k, opus)
 	if resp.StatusCode != 200 || resp.Header.Get("X-Inference-Model") != "claude-sonnet-5-5" {
@@ -241,7 +179,7 @@ func TestFallbackSpecificityAndBodyPreservation(t *testing.T) {
 
 	// Removing backend/* lets default win.
 	b.reset()
-	x.admin("PUT", "/api/fallbacks", `{"fallbacks":{"default":["claude-sonnet-5-5"]}}`, 200)
+	x.admin("PUT", "/api/rules", `fallback default { try claude-sonnet-5-5 }`, 200)
 	x.pass(time.Minute)
 	resp, body = x.do("POST", "/v1/messages", k, opus)
 	if resp.StatusCode != 200 || resp.Header.Get("X-Inference-Model") != "claude-sonnet-5-5" {
@@ -260,7 +198,7 @@ func TestFallbackAllowModelFallbackFalse(t *testing.T) {
 		writeAnthropicOK(w, "claude-opus-5-5")
 	})
 	putAnthropicBackend(x, "anthropic", anth.server.URL, "x-api-key", `{"input":5,"output":25}`, 0)
-	x.admin("PUT", "/api/fallbacks", `{"fallbacks":{"claude-opus-5-5":["claude-sonnet-5-5"]}}`, 200)
+	x.admin("PUT", "/api/rules", `fallback claude-opus-5-5 { try claude-sonnet-5-5 }`, 200)
 
 	k := x.key(`{"name":"no-model-swap","limits":[{"period":"month","usd":100}],"allow_model_fallback":false}`)
 	// Only anthropic exists: must NOT fall back to claude-sonnet-5-5.
@@ -413,7 +351,7 @@ func TestFallbackRespectsKeyRestrictionsAndFormats(t *testing.T) {
 	})
 	putAnthropicBackend(x, "anthropic", anth.server.URL, "x-api-key", `{"input":5,"output":25}`, 0)
 	x.admin("PUT", "/api/backends/openrouter", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_OPENROUTER","formats":["anthropic"],"check_models":{"anthropic":"claude-opus-5-5"},"estimate":{"input":5,"output":25},"position":1}`, or.server.URL), 200)
-	x.admin("PUT", "/api/fallbacks", `{"fallbacks":{"claude-opus-5-5":["claude-sonnet-5-5"]}}`, 200)
+	x.admin("PUT", "/api/rules", `fallback claude-opus-5-5 { try claude-sonnet-5-5 }`, 200)
 
 	// Key limited to backend anthropic and model claude-opus-5-5 cannot fail over to openrouter or sonnet.
 	k := x.key(`{"name":"locked","limits":[{"period":"month","usd":100}],"backends":["anthropic"],"models":["claude-opus-*"]}`)
@@ -546,7 +484,7 @@ func TestFallbackGeminiChain(t *testing.T) {
 	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
 	x.admin("PUT", "/api/backends/g1", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":4,"cache_read":0.4,"cache_write":4,"output":20},"position":0}`, g1.server.URL), 200)
 	x.admin("PUT", "/api/backends/g2", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":4,"cache_read":0.4,"cache_write":4,"output":20},"position":1}`, g2.server.URL), 200)
-	x.admin("PUT", "/api/fallbacks", `{"fallbacks":{"g1/gemini-helium":["g2/gemini-argon"]}}`, 200)
+	x.admin("PUT", "/api/rules", `fallback "g1/gemini-helium" { try "g2/gemini-argon" }`, 200)
 
 	k := x.key(roomy)
 	hdr := map[string]string{"x-goog-api-key": k, "Content-Type": "application/json"}
@@ -573,7 +511,7 @@ func TestFallbackGeminiChain(t *testing.T) {
 	})
 	g2Argon.pages = []string{`{"models":[{"name":"models/gemini-argon","outputTokenLimit":8192,"supportedGenerationMethods":["generateContent"]}]}`}
 	x.admin("PUT", "/api/backends/g2", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-argon"},"estimate":{"input":4,"cache_read":0.4,"cache_write":4,"output":20},"position":1}`, g2Argon.server.URL), 200)
-	x.admin("PUT", "/api/fallbacks", `{"fallbacks":{"g1/gemini-helium":["g2/gemini-argon"]}}`, 200)
+	x.admin("PUT", "/api/rules", `fallback "g1/gemini-helium" { try "g2/gemini-argon" }`, 200)
 	x.pass(time.Minute)
 
 	resp, body = x.doRaw("POST", "/v1beta/models/gemini-helium:generateContent", hdr, `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":64}}`)
@@ -721,7 +659,7 @@ func TestFallbackKeepsEmbeddingsOnTheirModel(t *testing.T) {
 	}))
 	defer b.Close()
 	x.admin("PUT", "/api/backends/openrouter", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_OPENROUTER","formats":["chat","embeddings"],"check_models":{"chat":"gpt-6.1-terra","embeddings":"text-embedding-3-small"},"estimate":{"input":1,"output":5}}`, b.URL), 200)
-	x.admin("PUT", "/api/fallbacks", `{"fallbacks":{"default":["claude-sonnet-5-5"]}}`, 200)
+	x.admin("PUT", "/api/rules", `fallback default { try claude-sonnet-5-5 }`, 200)
 	if resp, body := x.do("POST", "/v1/embeddings", x.key(roomy), `{"model":"text-embedding-3-small","input":["hi"]}`); resp.StatusCode != 429 {
 		t.Fatalf("got %d %s, want the backend's 429", resp.StatusCode, body)
 	}

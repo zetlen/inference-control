@@ -23,30 +23,13 @@ const (
 var features = []string{featureWebSearch, featureImages, featureAudio, featurePDFs}
 
 // restrictions are what a key's calls may not ask for, and how many may run at once. A call that breaks one
-// is refused and never changed. The zero value restricts nothing.
+// is refused and never changed. The zero value restricts nothing. A named set of them is written in the
+// rules, and a key refers to it.
 type restrictions struct {
 	Block           []string `json:"block,omitempty"`
-	MaxRequestBytes *int64   `json:"max_request_bytes,omitempty"`
-	MaxOutputTokens *int64   `json:"max_output_tokens,omitempty"`
-	MaxInFlight     *int64   `json:"max_in_flight,omitempty"` // the calls that run at the same time; store.hold checks it
-}
-
-func (r restrictions) valid() error {
-	for _, f := range r.Block {
-		if !contains(features, f) {
-			return bad("%q is not a feature that can be blocked. Use %s.", f, strings.Join(features, ", "))
-		}
-	}
-	if r.MaxRequestBytes != nil && *r.MaxRequestBytes < 1 {
-		return bad("max_request_bytes must be at least 1.")
-	}
-	if r.MaxOutputTokens != nil && *r.MaxOutputTokens < 1 {
-		return bad("max_output_tokens must be at least 1.")
-	}
-	if r.MaxInFlight != nil && *r.MaxInFlight < 1 {
-		return bad("max_in_flight must be at least 1.")
-	}
-	return nil
+	MaxRequestBytes *int64   `json:"max-request-bytes,omitempty"`
+	MaxOutputTokens *int64   `json:"max-output-tokens,omitempty"`
+	MaxInFlight     *int64   `json:"max-in-flight,omitempty"` // the calls that run at the same time; store.hold checks it
 }
 
 func forbidden(format string, a ...any) error {
@@ -56,7 +39,7 @@ func forbidden(format string, a ...any) error {
 // allowBody checks everything but the length of the answer.
 func (r restrictions) allowBody(format string, body []byte) error {
 	if r.MaxRequestBytes != nil && int64(len(body)) > *r.MaxRequestBytes {
-		return forbidden("This request has %d bytes, and this key's max_request_bytes is %d.", len(body), *r.MaxRequestBytes)
+		return forbidden("This request has %d bytes, and this key's max-request-bytes is %d.", len(body), *r.MaxRequestBytes)
 	}
 	if len(r.Block) == 0 {
 		return nil
@@ -90,21 +73,21 @@ func (r restrictions) allowOutput(format string, q request) error {
 		return err
 	}
 	if what := cmp.Or(u.unknown, u.runs); what != "" {
-		return forbidden("This key's max_output_tokens is %d, and the gateway cannot tell how much %s would write.", *r.MaxOutputTokens, what)
+		return forbidden("This key's max-output-tokens is %d, and the gateway cannot tell how much %s would write.", *r.MaxOutputTokens, what)
 	}
 	if !q.hasMaxOutput {
 		name := "maxOutputTokens"
 		if format != formatGemini {
 			name = strings.Join(outputFields[format], " or ")
 		}
-		return forbidden("This key's max_output_tokens is %d, so a call must set %s.", *r.MaxOutputTokens, name)
+		return forbidden("This key's max-output-tokens is %d, so a call must set %s.", *r.MaxOutputTokens, name)
 	}
 	most := q.most("").Output
 	if q.wantsImageOut {
 		most = max(most, geminiImageTokens*q.candidateCount)
 	}
 	if most > *r.MaxOutputTokens {
-		return forbidden("This call allows %d output tokens in all of its answers, searches and fallbacks, and this key's max_output_tokens is %d.", most, *r.MaxOutputTokens)
+		return forbidden("This call allows %d output tokens in all of its answers, searches and fallbacks, and this key's max-output-tokens is %d.", most, *r.MaxOutputTokens)
 	}
 	return nil
 }

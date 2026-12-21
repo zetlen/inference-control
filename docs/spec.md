@@ -28,11 +28,11 @@ One address for every AI model its owner uses, hosted or local, with a key and l
    inspecting prompt prose), and the backends and models it may use. A spending limit is in dollars, in
    tokens, or both, for each period it names, such as a day and a month. An hour is the last
    60 minutes, not a clock hour, so a burst cannot spend the limit twice around a reset.
-4. **Routing and fallback.** A chain of models to try when a backend cannot answer. Routing, fallback,
-   and feature-gating rulesets are written in KDL.
+4. **Routing and fallback.** A chain of models to try when a backend cannot answer. The chains, and the
+   named sets of feature-gating rules that keys refer to, are written in one KDL document.
 
-Control is through a JSON HTTP API, with human-authored routing, fallback, and gating rulesets sent as
-raw KDL bodies on dedicated ruleset endpoints. If it ever has a web page, the page is static files that
+Control is through a JSON HTTP API, with the KDL document sent as a raw body to an endpoint of its own. The
+gateway keeps it as it was written, so that its comments come back. If it ever has a web page, the page is static files that
 call the same API, and the server renders nothing.
 
 ## The first four backends
@@ -152,7 +152,8 @@ The gateway holds each key to its limits:
   audio, or PDFs, or caps the bytes of a request and the tokens of an answer, without inspecting or
   mutating prompt prose. Images and audio are blocked in the request and in the answer. A part of a
   request that could use a blocked feature unseen, such as an unknown tool that runs at the backend, is
-  refused too.
+  refused too. These rules are a named set that keys refer to. A set in use cannot be removed, because its
+  keys would then be restricted by nothing.
 - **A key can be narrowed** to certain backends or models. A key with no such setting can use
   everything.
 

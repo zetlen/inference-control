@@ -78,7 +78,8 @@ func TestALimitOnTokensInAMinuteCountsWhatIsHeld(t *testing.T) {
 
 func TestACallThatNeverEndedDoesNotTakeUpRoomForever(t *testing.T) {
 	x := start(t, answer)
-	k := x.key(`{"name":"lost","limits":[{"period":"day","usd":9}],"restrictions":{"max_in_flight":1}}`)
+	x.addRules("rules single { max-in-flight 1 }")
+	k := x.key(`{"name":"lost","limits":[{"period":"day","usd":9}],"rules":"single"}`)
 	// As the gateway leaves it when it stops in the middle of a call.
 	id := tokKeyID(t, x, k)
 	if _, _, err := x.s.store.hold(t.Context(), call{KeyID: &id, Tokens: 1}, x.now()); err != nil {
@@ -115,7 +116,8 @@ func TestFallbackCountsEveryAttemptAsACall(t *testing.T) {
 	x.callAs("no room for an attempt", one, opus, 429, "61")
 	x.pass(time.Minute)
 	first.reset()
-	two := x.key(`{"name":"two","limits":[{"period":"day","usd":9},{"period":"minute","calls":2}],"restrictions":{"max_in_flight":1}}`)
+	x.addRules("rules single { max-in-flight 1 }")
+	two := x.key(`{"name":"two","limits":[{"period":"day","usd":9},{"period":"minute","calls":2}],"rules":"single"}`)
 	x.callAs("room for two attempts, one at a time", two, opus, 200, "")
 	if len(first.recorded()) != 1 {
 		t.Errorf("the first backend got %d calls, want 1", len(first.recorded()))
