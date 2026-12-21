@@ -26,7 +26,8 @@ One address for every AI model its owner uses, hosted or local, with a key and l
    minute, and maximum in-flight calls), an expiry date, modality and feature gating (blocking
    capabilities such as web search, images, audio, or PDFs, or capping request and output sizes without
    inspecting prompt prose), and the backends and models it may use. A spending limit is in dollars, in
-   tokens, or both, for each period it names, such as a day and a month.
+   tokens, or both, for each period it names, such as a day and a month. An hour is the last
+   60 minutes, not a clock hour, so a burst cannot spend the limit twice around a reset.
 4. **Routing and fallback.** A chain of models to try when a backend cannot answer. Routing, fallback,
    and feature-gating rulesets are written in KDL.
 
@@ -140,7 +141,7 @@ The gateway holds each key to its limits:
   call counts the most it could have used, because the backend may have done the work. Other errors
   without reported use count nothing.
 - **When a limit is reached**, the next call is refused with a message that names the limit and the time
-  it resets.
+  it resets, or for an hour, the time room starts to come back.
 - **An expired or revoked key** is refused from that moment.
 - **Rate and concurrency limits** cap requests per minute (RPM), tokens per minute (TPM), and
   simultaneous in-flight calls per key, so one runaway caller cannot exhaust a shared backend's quota.

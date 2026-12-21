@@ -900,6 +900,66 @@ func TestAFreeModelNeedsALimitInTokens(t *testing.T) {
 	}
 }
 
+func TestAnHourLimitCountsTheLastSixtyMinutes(t *testing.T) {
+	x := start(t, answer)
+	// A call holds under 0.0025 dollars and uses 0.00114, so an hour has room for two.
+	k := x.key(`{"name":"hourly","limits":[{"period":"hour","usd":0.0035}]}`)
+	expect := func(when string, want int) string {
+		t.Helper()
+		resp, body := x.do("POST", "/v1/messages", k, opus)
+		x.s.running.Wait()
+		if resp.StatusCode != want {
+			t.Fatalf("%s: got %d %s, want %d", when, resp.StatusCode, body, want)
+		}
+		return body
+	}
+	begin := x.now()
+	expect("the first call", 200)
+	x.pass(50 * time.Minute)
+	expect("the second call", 200)
+	// A clock hour or two has begun since the first call, and it still counts.
+	x.pass(9 * time.Minute)
+	if body, frees := expect("59 minutes after the first call", 402), begin.Add(time.Hour).UTC().Format(time.RFC3339); !strings.Contains(body, frees) {
+		t.Errorf("the refusal %s does not say that room comes back at %s", body, frees)
+	}
+	x.pass(2 * time.Minute)
+	expect("61 minutes after the first call", 200)
+	expect("with two calls in the last hour again", 402)
+}
+
+func TestAnHourLimitCountsACallThatRanIntoTheHour(t *testing.T) {
+	// Buffered, so that a later call that gets through does not wait for a reader.
+	arrived, release := make(chan struct{}, 3), make(chan struct{})
+	x := start(t, func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		<-release
+		answer(w, r)
+	})
+	// Room for one call: it uses 0.00114 dollars, and another would hold over 0.0014.
+	k := x.key(`{"name":"hourly","limits":[{"period":"hour","usd":0.0025}]}`)
+	done := make(chan int)
+	go func() {
+		resp, _ := x.do("POST", "/v1/messages", k, opus)
+		done <- resp.StatusCode
+	}()
+	<-arrived
+	x.pass(25 * time.Minute)
+	close(release)
+	if got := <-done; got != 200 {
+		t.Fatalf("the long call got %d", got)
+	}
+	x.s.running.Wait()
+	// It began 80 minutes ago and ended 55 minutes ago.
+	x.pass(55 * time.Minute)
+	if resp, body := x.do("POST", "/v1/messages", k, opus); resp.StatusCode != 402 {
+		t.Fatalf("55 minutes after the long call ended: got %d %s, want 402", resp.StatusCode, body)
+	}
+	x.pass(6 * time.Minute)
+	if resp, body := x.do("POST", "/v1/messages", k, opus); resp.StatusCode != 200 {
+		t.Fatalf("61 minutes after the long call ended: got %d %s, want 200", resp.StatusCode, body)
+	}
+}
+
 func TestAKeyIsNotMadeWithoutALimitThatHolds(t *testing.T) {
 	x := start(t, answer)
 	for _, body := range []string{
