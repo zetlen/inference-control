@@ -91,12 +91,9 @@ type rawUsage struct {
 	CompletionTokens *int64   `json:"completion_tokens"`
 	PromptDetails    *details `json:"prompt_tokens_details"`
 
-	// OpenRouter adds this to both OpenAI formats.
-	ToolDetails *toolDetails `json:"server_tool_use_details"`
-}
-
-type toolDetails struct {
-	WebSearches *int64 `json:"web_search_requests"`
+	// OpenRouter adds this to both OpenAI formats. It is read apart from the rest, so that a count in a
+	// form this program does not know leaves the tokens and the cost readable.
+	ToolDetails json.RawMessage `json:"server_tool_use_details"`
 }
 
 type rawIteration struct {
@@ -177,7 +174,7 @@ func (dst *rawUsage) merge(next rawUsage) {
 	if next.PromptDetails != nil {
 		dst.PromptDetails = next.PromptDetails
 	}
-	if next.ToolDetails != nil {
+	if !isNullRaw(next.ToolDetails) {
 		dst.ToolDetails = next.ToolDetails
 	}
 }
@@ -318,8 +315,11 @@ func (r *reader) done() reported {
 		g.CacheRead, g.CacheWrite = v(d.Cached), v(d.Write)
 		g.CacheWrite1h = g.CacheWrite
 		g.WebSearches = r.searches
-		if u.ToolDetails != nil {
-			g.WebSearches = max(g.WebSearches, v(u.ToolDetails.WebSearches))
+		var tools struct {
+			WebSearches int64 `json:"web_search_requests"`
+		}
+		if !isNullRaw(u.ToolDetails) && json.Unmarshal(u.ToolDetails, &tools) == nil {
+			g.WebSearches = max(g.WebSearches, tools.WebSearches)
 		}
 		g.Input = max(v(u.InputTokens, u.PromptTokens)-g.CacheRead-g.CacheWrite, 0)
 		if r.format == formatEmbeddings {

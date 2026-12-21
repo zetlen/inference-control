@@ -734,6 +734,8 @@ func TestWebSearchesAreCountedFromTheAnswer(t *testing.T) {
 		{"items sent one by one and repeated", formatResponses, true, `data: {"type":"response.output_item.done","item":{"type":"web_search_call","action":{"type":"search"}}}` + "\n\n" + `data: {"type":"response.completed","response":{"output":[` + items + `],"usage":{` + tokens + `}}}` + "\n\n", 1},
 		{"items sent one by one only", formatResponses, true, `data: {"type":"response.output_item.done","item":{"type":"web_search_call","action":{"type":"search"}}}` + "\n\n" + `data: {"type":"response.completed","response":{"output":[],"usage":{` + tokens + `}}}` + "\n\n", 1},
 		{"OpenRouter's count", formatResponses, false, `{"output":[],"usage":{` + tokens + `,"server_tool_use_details":{"web_search_requests":2}}}`, 2},
+		{"a count that is not a whole number", formatResponses, false, `{"output":[` + items + `],"usage":{` + tokens + `,"server_tool_use_details":{"web_search_requests":"two"}}}`, 1},
+		{"details that are not an object", formatResponses, false, `{"output":[` + items + `],"usage":{` + tokens + `,"server_tool_use_details":[2]}}`, 1},
 		{"OpenRouter's count in Chat", formatChat, false, `{"usage":{"prompt_tokens":10,"completion_tokens":20,"server_tool_use_details":{"web_search_requests":2}}}`, 2},
 	} {
 		r := &reader{format: c.format, stream: c.stream}
