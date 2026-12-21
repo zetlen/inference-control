@@ -473,7 +473,7 @@ func (s *server) sendCheck(ctx context.Context, format, asked string, body []byt
 	}
 
 	started := s.now()
-	most := q.most()
+	most := q.most(to.model)
 	dearest := to.price.dearest(most.promptTokens())
 	c := call{
 		StartedAt:  started,

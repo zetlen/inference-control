@@ -620,7 +620,7 @@ func TestARequestReachesTheBackendWithOnlyItsModelNameAndCredentialChanged(t *te
 
 func TestCallsSentAtOnceCannotPassALimitTogether(t *testing.T) {
 	x := start(t, answer)
-	// One call holds about 130 tokens, so there is room for one and not for two.
+	// One call holds about 190 tokens, so there is room for one and not for two.
 	k := x.key(`{"name":"tight","limits":[{"period":"total","tokens":200}]}`)
 	ctx := context.Background()
 	// With the key's row locked here, every call gets as far as it can without the row, and they all
@@ -672,6 +672,27 @@ func TestCallsSentAtOnceCannotPassALimitTogether(t *testing.T) {
 	}
 }
 
+func TestACallIsHeldForTheMostItCouldUse(t *testing.T) {
+	x := start(t, answer)
+	screenshot := strings.Repeat("a", 1_000_000)
+	claude := `{"model":"claude-opus-5-5","max_tokens":100,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + screenshot + `"}}]}]}`
+	gpt := `{"model":"gpt-6.1-terra","max_completion_tokens":100,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + screenshot + `"}}]}]}`
+	for _, c := range []struct {
+		what, path, body string
+		limit, want      int
+	}{
+		{"dense text that could pass the limit", "/v1/messages", opus, len(opus) + 99, 402},
+		{"dense text that cannot", "/v1/messages", opus, len(opus) + 100, 200},
+		{"a large screenshot for Claude", "/v1/messages", claude, 6_000, 200},
+		{"a large screenshot for a model whose images can use more", "/v1/chat/completions", gpt, 36_000, 402},
+	} {
+		k := x.key(fmt.Sprintf(`{"name":"most","limits":[{"period":"total","tokens":%d}]}`, c.limit))
+		if resp, body := x.do("POST", c.path, k, c.body); resp.StatusCode != c.want {
+			t.Errorf("%s: got %d %s, want %d", c.what, resp.StatusCode, body, c.want)
+		}
+	}
+}
+
 func TestACallerCannotUnderstateHowLongAnAnswerMayBe(t *testing.T) {
 	for _, c := range []struct {
 		what, format, body string
@@ -692,33 +713,37 @@ func TestACallerCannotUnderstateHowLongAnAnswerMayBe(t *testing.T) {
 	}
 }
 
-func TestLinkedContentIsHeldForOrRefused(t *testing.T) {
+func TestMediaIsHeldAtItsMostOrRefused(t *testing.T) {
 	for _, c := range []struct {
 		what, format, content string
-		images                int64
+		media                 media
 		refused               bool
 	}{
-		{"an image in the body", formatAnthropic, `{"type":"image","source":{"type":"base64","data":"aaaa"}}`, 0, false},
-		{"an image by address", formatAnthropic, `{"type":"image","source":{"type":"url","url":"https://x/y.png"}}`, imageTokens, false},
-		{"an image by address in a tool's result", formatAnthropic, `{"type":"tool_result","content":[{"type":"image","source":{"type":"url","url":"https://x/y.png"}}]}`, imageTokens, false},
-		{"an image by address in Chat", formatChat, `{"type":"image_url","image_url":{"url":"https://x/y.png"}}`, imageTokens, false},
-		{"a document by address", formatAnthropic, `{"type":"document","source":{"type":"url","url":"https://x/y.pdf"}}`, 0, true},
-		{"a stored file", formatAnthropic, `{"type":"document","source":{"type":"file","file_id":"f1"}}`, 0, true},
-		{"a stored file in Chat", formatChat, `{"type":"file","file":{"file_id":"f1"}}`, 0, true},
-		{"a file whose name is in capitals", formatResponses, `{"type":"input_file","FILE_ID":"f1"}`, 0, true},
-		{"a file whose data is an address", formatChat, `{"type":"file","file":{"file_data":"https://x/y.pdf"}}`, 0, true},
-		{"an address hidden behind a file in the body", formatChat, `{"type":"file","file_data":"https://x/y.pdf","file":{"file_data":"aaaa"}}`, 0, true},
-		{"a file in the body", formatChat, `{"type":"file","file":{"file_data":"data:application/pdf;base64,aaaa"}}`, 0, false},
-		{"an address written with escapes", formatChat, `{"type":"image_url","image_url":{"url":"\u0068ttps://x/y.png"}}`, imageTokens, false},
-		{"an image inside a document", formatAnthropic, `{"type":"document","source":{"type":"content","content":[{"type":"image","source":{"type":"url","url":"https://x"}}]}}`, imageTokens, false},
-		{"a video by address", formatChat, `{"type":"video_url","video_url":{"url":"https://x/y.mp4"}}`, 0, true},
-		{"an earlier answer", formatResponses, `{"type":"item_reference","id":"msg_1"}`, 0, true},
-		{"an earlier answer with no type", formatResponses, `{"id":"msg_1"}`, 0, true},
-		{"a tool whose argument is called file_id", formatAnthropic, `{"type":"tool_use","name":"open","input":{"file_id":"f1","file_url":"https://x"}}`, 0, false},
+		{"an image in the body", formatAnthropic, `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aaaa"}}`, media{1, -6}, false},
+		{"an image in the body in Chat", formatChat, `{"type":"image_url","image_url":{"url":"data:image/png;base64,aaaa"}}`, media{1, -28}, false},
+		{"an image in the body in Responses", formatResponses, `{"type":"input_image","image_url":"data:image/JPEG;base64,aaaa"}`, media{1, -29}, false},
+		{"text that calls itself an image", formatChat, `{"type":"image_url","image_url":{"url":"data:text/plain;base64,aaaa"}}`, media{1, 0}, false},
+		{"text in the place of an image", formatAnthropic, `{"type":"image","source":{"type":"text","media_type":"image/png","data":"aaaa"}}`, media{1, 0}, false},
+		{"an image by address", formatAnthropic, `{"type":"image","source":{"type":"url","url":"https://x/y.png"}}`, media{1, 0}, false},
+		{"an image by address in a tool's result", formatAnthropic, `{"type":"tool_result","content":[{"type":"image","source":{"type":"url","url":"https://x/y.png"}}]}`, media{1, 0}, false},
+		{"an image by address in Chat", formatChat, `{"type":"image_url","image_url":{"url":"https://x/y.png"}}`, media{1, 0}, false},
+		{"a document by address", formatAnthropic, `{"type":"document","source":{"type":"url","url":"https://x/y.pdf"}}`, media{}, true},
+		{"a stored file", formatAnthropic, `{"type":"document","source":{"type":"file","file_id":"f1"}}`, media{}, true},
+		{"a stored file in Chat", formatChat, `{"type":"file","file":{"file_id":"f1"}}`, media{}, true},
+		{"a file whose name is in capitals", formatResponses, `{"type":"input_file","FILE_ID":"f1"}`, media{}, true},
+		{"a file whose data is an address", formatChat, `{"type":"file","file":{"file_data":"https://x/y.pdf"}}`, media{}, true},
+		{"an address hidden behind a file in the body", formatChat, `{"type":"file","file_data":"https://x/y.pdf","file":{"file_data":"aaaa"}}`, media{}, true},
+		{"a file in the body", formatChat, `{"type":"file","file":{"file_data":"data:application/pdf;base64,aaaa"}}`, media{}, false},
+		{"an address written with escapes", formatChat, `{"type":"image_url","image_url":{"url":"\u0068ttps://x/y.png"}}`, media{1, 0}, false},
+		{"an image inside a document", formatAnthropic, `{"type":"document","source":{"type":"content","content":[{"type":"image","source":{"type":"url","url":"https://x"}}]}}`, media{1, 0}, false},
+		{"a video by address", formatChat, `{"type":"video_url","video_url":{"url":"https://x/y.mp4"}}`, media{}, true},
+		{"an earlier answer", formatResponses, `{"type":"item_reference","id":"msg_1"}`, media{}, true},
+		{"an earlier answer with no type", formatResponses, `{"id":"msg_1"}`, media{}, true},
+		{"a tool whose argument is called file_id", formatAnthropic, `{"type":"tool_use","name":"open","input":{"file_id":"f1","file_url":"https://x"}}`, media{}, false},
 	} {
 		r, err := readRequest(c.format, []byte(`{"model":"m","max_tokens":1,"messages":[{"role":"user","content":[`+c.content+`]},{"role":"user","content":"text"}]}`))
-		if r.images != c.images || (err != nil) != c.refused {
-			t.Errorf("%s: held %d, %v", c.what, r.images, err)
+		if r.media != c.media || (err != nil) != c.refused {
+			t.Errorf("%s: held %+v, %v", c.what, r.media, err)
 		}
 	}
 }
@@ -802,8 +827,8 @@ func TestACallTheBackendRefusesCostsNothing(t *testing.T) {
 
 func TestALimitResetsWithItsPeriod(t *testing.T) {
 	x := start(t, answer)
-	// A call holds under 0.0025 dollars and uses 0.00114, so a day has room for two.
-	k := x.key(`{"name":"daily","limits":[{"period":"day","usd":0.0035}]}`)
+	// A call holds under 0.003 dollars and uses 0.00114, so a day has room for two.
+	k := x.key(`{"name":"daily","limits":[{"period":"day","usd":0.0042}]}`)
 	status := func() int {
 		resp, _ := x.do("POST", "/v1/messages", k, opus)
 		x.s.running.Wait()
@@ -1551,9 +1576,9 @@ func TestAnthropicPricingHoldsEstimatesCacheSplitOverridesAndToolFees(t *testing
 	}
 
 	// 6. Hold before a call covers:
-	// (a) 1-hour cache write price: Opus 5.5 1000-token input costs $0.005 at 5m write and $0.008 at 1h write.
-	bigPrompt := strings.Repeat("a", 3000) // expected().Input = 1001 + body overhead ~1020
-	k1h := x.key(`{"name":"hold-1h","limits":[{"period":"total","usd":0.007}]}`)
+	// (a) 1-hour cache write price: Opus 5.5 3000-token input costs $0.015 at 5m write and $0.024 at 1h write.
+	bigPrompt := strings.Repeat("a", 3000) // 3,000 tokens at most
+	k1h := x.key(`{"name":"hold-1h","limits":[{"period":"total","usd":0.02}]}`)
 	if resp, b := x.do("POST", "/v1/messages", k1h, `{"model":"claude-opus-5-5","max_tokens":1,"messages":[{"role":"user","content":"`+bigPrompt+`"}]}`); resp.StatusCode != 402 {
 		t.Fatalf("hold did not cover 1h cache write rate: got %d %s, want 402", resp.StatusCode, b)
 	}

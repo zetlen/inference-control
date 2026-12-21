@@ -34,9 +34,9 @@ CREATE TABLE IF NOT EXISTS fallbacks (
     targets text[] NOT NULL
 );
 
--- One row per call. A row starts with what the call is expected to use, and gets what it did use when the
+-- One row per call. A row starts with the most the call could use, and gets what it did use when the
 -- call ends. A call whose end is never seen, such as one running when the program stops, keeps counting
--- what it was expected to use.
+-- the most it could use.
 CREATE TABLE IF NOT EXISTS calls (
     id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     key_id       bigint REFERENCES keys,

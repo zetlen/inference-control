@@ -87,7 +87,7 @@ type request struct {
 	hasMaxOutput   bool
 	candidateCount int64
 	thinkingBudget int64
-	images         int64 // tokens to hold for images/media the body links or embeds
+	media          media // images and audio the body links or embeds
 	webSearches    int64 // maximum billed web searches held for the request
 	fast           bool  // speed: "fast" or Gemini serviceTier "priority" (up to 2x token pricing)
 	flex           bool  // Gemini serviceTier "flex"
@@ -144,11 +144,11 @@ func readRequest(format string, body []byte) (request, error) {
 		}
 	}
 	for _, name := range []string{"messages", "input"} {
-		n, err := linked(fields[name].raw)
+		m, err := linked(fields[name].raw)
 		if err != nil {
 			return request{}, err
 		}
-		r.images += n
+		r.media.add(m)
 	}
 	r.picks = picksModel(fields)
 	if f, ok := fields["fallbacks"]; ok && string(bytes.TrimSpace(f.raw)) != "null" {
@@ -204,23 +204,13 @@ func readRequest(format string, body []byte) (request, error) {
 	return r, nil
 }
 
-// expected is what is held for the call while it runs. Ordinary text has three bytes or more to a token.
-// Dense text can use up to three times more. The calls running at that moment can then take a key past
-// its limit, and they are counted in full for what the backend reports.
-func (r request) expected() usage {
+// most is held for the call to a model while it runs, and counted when the backend does not say what the
+// call used. No text has more tokens than bytes.
+func (r request) most(model string) usage {
 	out := r.maxOutput
 	if !r.geminiSearch {
 		// On Anthropic, max_tokens bounds each sampling iteration; web_search can run up to 1+max_uses iterations.
 		out *= 1 + r.webSearches
 	}
-	return usage{Input: int64(len(r.body))/3 + 1 + r.images, Output: out, WebSearches: r.webSearches, Fast: r.fast, Flex: r.flex, USGeo: r.usGeo, Speed: r.speed, InferenceGeo: r.inferenceGeo, GeminiSearch: r.geminiSearch}
-}
-
-// most is counted when the backend does not say what the call used. No text has more tokens than bytes.
-func (r request) most() usage {
-	out := r.maxOutput
-	if !r.geminiSearch {
-		out *= 1 + r.webSearches
-	}
-	return usage{Input: int64(len(r.body)) + r.images, Output: out, WebSearches: r.webSearches, Fast: r.fast, Flex: r.flex, USGeo: r.usGeo, Speed: r.speed, InferenceGeo: r.inferenceGeo, GeminiSearch: r.geminiSearch}
+	return usage{Input: int64(len(r.body)) + r.media.bytes + r.media.images*imageTokens(model), Output: out, WebSearches: r.webSearches, Fast: r.fast, Flex: r.flex, USGeo: r.usGeo, Speed: r.speed, InferenceGeo: r.inferenceGeo, GeminiSearch: r.geminiSearch}
 }
