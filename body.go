@@ -89,6 +89,7 @@ type request struct {
 	thinkingBudget int64
 	media          media // images and audio the body links or embeds
 	webSearches    int64 // maximum billed web searches held for the request
+	searchTurns    int64 // searches that each allow another answer of maxOutput tokens
 	fast           bool  // speed: "fast" or Gemini serviceTier "priority" (up to 2x token pricing)
 	flex           bool  // Gemini serviceTier "flex"
 	usGeo          bool  // inference_geo: "us" (1.1x token pricing)
@@ -178,7 +179,12 @@ func readRequest(format string, body []byte) (request, error) {
 			}
 		}
 		r.webSearches, r.strictErr = anthropicValidate(fields)
+		// On Anthropic, max_tokens bounds each sampling iteration; web_search can run up to 1+max_uses iterations.
+		r.searchTurns = r.webSearches
+	} else {
+		r.webSearches = openAISearches(fields)
 	}
+	r.webSearches += searchesFirst(fields)
 	var bound int64
 	for _, name := range outputFields[format] {
 		if f, ok := fields[name]; ok && string(f.raw) != "null" {
@@ -207,10 +213,6 @@ func readRequest(format string, body []byte) (request, error) {
 // most is held for the call to a model while it runs, and counted when the backend does not say what the
 // call used. No text has more tokens than bytes.
 func (r request) most(model string) usage {
-	out := r.maxOutput
-	if !r.geminiSearch {
-		// On Anthropic, max_tokens bounds each sampling iteration; web_search can run up to 1+max_uses iterations.
-		out *= 1 + r.webSearches
-	}
+	out := r.maxOutput * (1 + r.searchTurns)
 	return usage{Input: int64(len(r.body)) + r.media.bytes + r.media.images*imageTokens(model), Output: out, WebSearches: r.webSearches, Fast: r.fast, Flex: r.flex, USGeo: r.usGeo, Speed: r.speed, InferenceGeo: r.inferenceGeo, GeminiSearch: r.geminiSearch}
 }

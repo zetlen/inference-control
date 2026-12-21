@@ -507,19 +507,102 @@ func anthropicTool(raw json.RawMessage) (int64, error) {
 		strings.HasPrefix(kind, "tool_search_tool_"),
 		strings.HasPrefix(kind, "wait_"):
 		return 0, nil
+	case kind == openRouterSearch:
+		return openRouterSearches(fields), fmt.Errorf("tool type %q works only on OpenRouter", kind)
 	case kind == "web_search" || strings.HasPrefix(kind, "web_search_"):
 		f, ok := fields["max_uses"]
 		if !ok || string(bytes.TrimSpace(f.raw)) == "null" {
-			return 0, fmt.Errorf("tool %q requires max_uses so its fee can be held before the call", kind)
+			return uncappedSearches, fmt.Errorf("tool %q requires max_uses so its fee can be held before the call", kind)
 		}
 		n, ok := f.count()
 		if !ok || n < 1 || n > 1000 {
-			return 0, fmt.Errorf("tool %q max_uses must be a whole number from 1 to 1000", kind)
+			if n < 1 {
+				n = uncappedSearches
+			}
+			return min(n, 1000), fmt.Errorf("tool %q max_uses must be a whole number from 1 to 1000", kind)
 		}
 		return n, nil
 	default:
 		return 0, fmt.Errorf("tool type %q is not supported on this backend because its cost cannot be bounded", kind)
 	}
+}
+
+// uncappedSearches is the number of web searches held for a call that does not limit them. OpenRouter stops
+// its own tools after this many steps.
+const uncappedSearches = 30
+
+// openAISearches returns the most web searches that the tools of a Responses or Chat Completions request
+// allow. All of the backend's tools share the limit in max_tool_calls.
+func openAISearches(fields map[string]field) int64 {
+	most := int64(uncappedSearches)
+	if f := fields["max_tool_calls"]; !isNullRaw(f.raw) {
+		if n, ok := f.count(); ok {
+			most = n
+		}
+	}
+	searches := toolSearches(fields["tools"].raw, most)
+	// Codex can send its tools as an item of the input.
+	var items []json.RawMessage
+	if first(fields["input"].raw) == '[' {
+		json.Unmarshal(fields["input"].raw, &items)
+	}
+	for _, it := range items {
+		if item, err := topFields(it); err == nil && text(item["type"].raw) == "additional_tools" {
+			searches += toolSearches(item["tools"].raw, most)
+		}
+	}
+	return min(searches, most)
+}
+
+// toolSearches adds up the web searches that a list of tools allows, at most `most` for each tool.
+func toolSearches(raw json.RawMessage, most int64) int64 {
+	var tools []json.RawMessage
+	if first(raw) != '[' || json.Unmarshal(raw, &tools) != nil {
+		return 0
+	}
+	var searches int64
+	for _, t := range tools {
+		tool, err := topFields(t)
+		if err != nil {
+			continue
+		}
+		switch kind := text(tool["type"].raw); {
+		case kind == openRouterSearch:
+			searches += min(openRouterSearches(tool), most)
+		case kind == "web_search" || strings.HasPrefix(kind, "web_search_"):
+			searches += most
+		}
+	}
+	return searches
+}
+
+// openRouterSearch is OpenRouter's own search tool, which it takes in every format.
+const openRouterSearch = "openrouter:web_search"
+
+func openRouterSearches(tool map[string]field) int64 {
+	if settings, err := topFields(tool["parameters"].raw); err == nil {
+		if n, ok := settings["max_uses"].count(); ok && n > 0 {
+			return min(n, uncappedSearches)
+		}
+	}
+	return uncappedSearches
+}
+
+// searchesFirst counts the searches that OpenRouter runs once before the model answers.
+func searchesFirst(fields map[string]field) int64 {
+	var plugins []json.RawMessage
+	if first(fields["plugins"].raw) == '[' {
+		json.Unmarshal(fields["plugins"].raw, &plugins)
+	}
+	for _, p := range plugins {
+		if plugin, err := topFields(p); err == nil && text(plugin["id"].raw) == "web" {
+			return 1
+		}
+	}
+	if !isNullRaw(fields["web_search_options"].raw) {
+		return 1
+	}
+	return 0
 }
 
 // geminiSearchHold is the number of Google Search grounding queries held per call when googleSearch

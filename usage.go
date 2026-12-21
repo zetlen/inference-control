@@ -59,6 +59,7 @@ type reader struct {
 	buf                 []byte
 	got                 reported
 	raw                 rawUsage
+	searches            int64 // web searches among the items of a Responses answer
 	gem                 geminiUsage
 	geminiFinished      bool
 	geminiBlocked       bool
@@ -89,6 +90,10 @@ type rawUsage struct {
 	PromptTokens     *int64   `json:"prompt_tokens"`
 	CompletionTokens *int64   `json:"completion_tokens"`
 	PromptDetails    *details `json:"prompt_tokens_details"`
+
+	// OpenRouter adds this to both OpenAI formats. It is read apart from the rest, so that a count in a
+	// form this program does not know leaves the tokens and the cost readable.
+	ToolDetails json.RawMessage `json:"server_tool_use_details"`
 }
 
 type rawIteration struct {
@@ -168,6 +173,9 @@ func (dst *rawUsage) merge(next rawUsage) {
 	}
 	if next.PromptDetails != nil {
 		dst.PromptDetails = next.PromptDetails
+	}
+	if !isNullRaw(next.ToolDetails) {
+		dst.ToolDetails = next.ToolDetails
 	}
 }
 
@@ -306,6 +314,13 @@ func (r *reader) done() reported {
 		}
 		g.CacheRead, g.CacheWrite = v(d.Cached), v(d.Write)
 		g.CacheWrite1h = g.CacheWrite
+		g.WebSearches = r.searches
+		var tools struct {
+			WebSearches int64 `json:"web_search_requests"`
+		}
+		if !isNullRaw(u.ToolDetails) && json.Unmarshal(u.ToolDetails, &tools) == nil {
+			g.WebSearches = max(g.WebSearches, tools.WebSearches)
+		}
 		g.Input = max(v(u.InputTokens, u.PromptTokens)-g.CacheRead-g.CacheWrite, 0)
 		if r.format == formatEmbeddings {
 			g.hasUsage = u.InputTokens != nil || u.PromptTokens != nil
@@ -333,14 +348,16 @@ func (r *reader) line(l []byte) {
 
 func (r *reader) event(b []byte) {
 	type box struct {
-		Model string          `json:"model"`
-		Usage json.RawMessage `json:"usage"`
+		Model  string          `json:"model"`
+		Usage  json.RawMessage `json:"usage"`
+		Output json.RawMessage `json:"output"`
 	}
 	var e struct {
 		box
-		Type     string `json:"type"`
-		Message  *box   `json:"message"`
-		Response *box   `json:"response"`
+		Type     string          `json:"type"`
+		Message  *box            `json:"message"`
+		Response *box            `json:"response"`
+		Item     json.RawMessage `json:"item"`
 	}
 	if json.Unmarshal(b, &e) != nil {
 		if bytes.Contains(b, []byte(`"usage"`)) {
@@ -355,6 +372,16 @@ func (r *reader) event(b []byte) {
 		if x.Model != "" {
 			r.got.model = x.Model
 		}
+		if r.format == formatResponses {
+			var items []json.RawMessage
+			json.Unmarshal(x.Output, &items)
+			var n int64
+			for _, it := range items {
+				n += searchItem(it)
+			}
+			// The end of a stream repeats the items that it sent one by one.
+			r.searches = max(r.searches, n)
+		}
 		if len(x.Usage) > 0 && string(bytes.TrimSpace(x.Usage)) != "null" {
 			var next rawUsage
 			if json.Unmarshal(x.Usage, &next) != nil {
@@ -366,10 +393,28 @@ func (r *reader) event(b []byte) {
 			r.got.finished = r.got.finished || r.format == formatChat
 		}
 	}
+	if r.format == formatResponses && e.Type == "response.output_item.done" {
+		r.searches += searchItem(e.Item)
+	}
 	switch e.Type {
 	case "message_stop", "response.completed", "response.incomplete", "response.failed":
 		r.got.finished = true
 	}
+}
+
+// searchItem returns 1 for an item of a Responses answer that is a billed search. Opening a page and
+// finding text in it have the same type and no fee.
+func searchItem(raw json.RawMessage) int64 {
+	var item struct {
+		Type   string `json:"type"`
+		Action struct {
+			Type string `json:"type"`
+		} `json:"action"`
+	}
+	if json.Unmarshal(raw, &item) != nil || item.Type != "web_search_call" || item.Action.Type == "open_page" || item.Action.Type == "find_in_page" {
+		return 0
+	}
+	return 1
 }
 
 type geminiModalityCount struct {

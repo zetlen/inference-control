@@ -693,6 +693,79 @@ func TestACallIsHeldForTheMostItCouldUse(t *testing.T) {
 	}
 }
 
+func TestEveryWebSearchACallAllowsIsHeld(t *testing.T) {
+	for _, c := range []struct {
+		what, format, fields string
+		want                 int64
+	}{
+		{"no search tool", formatResponses, `"tools":[{"type":"function","name":"web_search"}],"max_tool_calls":9`, 0},
+		{"no limit", formatResponses, `"tools":[{"type":"web_search","external_web_access":false}]`, uncappedSearches},
+		{"an empty limit", formatResponses, `"tools":[{"type":"web_search"}],"max_tool_calls":null`, uncappedSearches},
+		{"a low limit", formatResponses, `"tools":[{"type":"web_search_preview_2025_03_11"}],"max_tool_calls":4`, 4},
+		{"a high limit", formatResponses, `"tools":[{"type":"web_search"}],"max_tool_calls":100`, 100},
+		{"two tools that share a limit", formatResponses, `"tools":[{"type":"web_search"},{"type":"openrouter:web_search"}],"max_tool_calls":4`, 4},
+		{"a tool sent in the input", formatResponses, `"input":[{"type":"additional_tools","role":"developer","tools":[{"type":"web_search"}]}]`, uncappedSearches},
+		{"OpenRouter's tool", formatChat, `"tools":[{"type":"openrouter:web_search","parameters":{"max_uses":3}}]`, 3},
+		{"OpenRouter's tool with no limit", formatChat, `"tools":[{"type":"openrouter:web_search"}]`, uncappedSearches},
+		{"OpenRouter's tool in Messages", formatAnthropic, `"tools":[{"type":"openrouter:web_search","parameters":{"max_uses":3}}]`, 3},
+		{"OpenRouter's plugin", formatChat, `"plugins":[{"id":"web"}]`, 1},
+		{"search options", formatChat, `"web_search_options":{}`, 1},
+		{"Claude's tool", formatAnthropic, `"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}]`, 5},
+		{"Claude's tool with no limit", formatAnthropic, `"tools":[{"type":"web_search_20250305","name":"web_search"}]`, uncappedSearches},
+		{"Claude's tool with a limit that is too high", formatAnthropic, `"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5000}]`, 1000},
+	} {
+		r, err := readRequest(c.format, []byte(`{"model":"m",`+c.fields+`}`))
+		if err != nil || r.webSearches != c.want {
+			t.Errorf("%s: held %d searches, %v, want %d", c.what, r.webSearches, err, c.want)
+		}
+	}
+}
+
+func TestWebSearchesAreCountedFromTheAnswer(t *testing.T) {
+	const items = `{"type":"web_search_call","action":{"type":"search","query":"heron"}},{"type":"web_search_call","action":{"type":"open_page"}},{"type":"web_search_call","action":{"type":"find_in_page"}},{"type":"message","content":[]}`
+	const tokens = `"input_tokens":10,"output_tokens":20`
+	for _, c := range []struct {
+		what, format string
+		stream       bool
+		answer       string
+		want         int64
+	}{
+		{"items", formatResponses, false, `{"output":[` + items + `],"usage":{` + tokens + `}}`, 1},
+		{"items sent one by one and repeated", formatResponses, true, `data: {"type":"response.output_item.done","item":{"type":"web_search_call","action":{"type":"search"}}}` + "\n\n" + `data: {"type":"response.completed","response":{"output":[` + items + `],"usage":{` + tokens + `}}}` + "\n\n", 1},
+		{"items sent one by one only", formatResponses, true, `data: {"type":"response.output_item.done","item":{"type":"web_search_call","action":{"type":"search"}}}` + "\n\n" + `data: {"type":"response.completed","response":{"output":[],"usage":{` + tokens + `}}}` + "\n\n", 1},
+		{"OpenRouter's count", formatResponses, false, `{"output":[],"usage":{` + tokens + `,"server_tool_use_details":{"web_search_requests":2}}}`, 2},
+		{"a count that is not a whole number", formatResponses, false, `{"output":[` + items + `],"usage":{` + tokens + `,"server_tool_use_details":{"web_search_requests":"two"}}}`, 1},
+		{"details that are not an object", formatResponses, false, `{"output":[` + items + `],"usage":{` + tokens + `,"server_tool_use_details":[2]}}`, 1},
+		{"OpenRouter's count in Chat", formatChat, false, `{"usage":{"prompt_tokens":10,"completion_tokens":20,"server_tool_use_details":{"web_search_requests":2}}}`, 2},
+	} {
+		r := &reader{format: c.format, stream: c.stream}
+		r.Write([]byte(c.answer))
+		if got := r.done(); got.WebSearches != c.want || !got.hasUsage || !got.finished {
+			t.Errorf("%s: read %+v, want %d searches", c.what, got, c.want)
+		}
+	}
+}
+
+func TestSearchesInResponsesCountTowardsTheLimit(t *testing.T) {
+	x := start(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"model":"openai/gpt-6.1-terra","output":[{"type":"web_search_call","action":{"type":"search"}}],"usage":{"input_tokens":10,"output_tokens":20}}`)
+	})
+	const body = `{"model":"gpt-6.1-terra","max_output_tokens":100,"tools":[{"type":"web_search"}],"input":"hi"`
+	k := x.key(`{"name":"search","limits":[{"period":"total","usd":0.25}]}`)
+	if resp, b := x.do("POST", "/v1/responses", k, body+`}`); resp.StatusCode != 402 {
+		t.Errorf("30 searches at $0.01 against $0.25: got %d %s, want 402", resp.StatusCode, b)
+	}
+	if resp, b := x.do("POST", "/v1/responses", k, body+`,"max_tool_calls":5}`); resp.StatusCode != 200 {
+		t.Fatalf("5 searches at $0.01 against $0.25: got %d %s, want 200", resp.StatusCode, b)
+	}
+	// The answer states no cost: 10 tokens at $1 and 20 at $5 a million, and one search at $0.01.
+	if c := x.calls()[0]; c.WebSearches != 1 || c.Cost.String() != "0.010110000" {
+		t.Errorf("recorded %+v, want one search and $0.01011", c)
+	}
+}
+
 func TestACallerCannotUnderstateHowLongAnAnswerMayBe(t *testing.T) {
 	for _, c := range []struct {
 		what, format, body string
