@@ -168,10 +168,25 @@ func picksModel(fields map[string]field) string {
 			return name
 		}
 	}
-	if toolsPickModel(fields["tools"].raw) || messagesPickModel(fields["messages"].raw) {
+	if toolsPickModel(fields["tools"].raw) || messagesPickModel(fields["messages"].raw) || slices.ContainsFunc(inputTools(fields), toolsPickModel) {
 		return "a tool with its own model"
 	}
 	return ""
+}
+
+// inputTools returns the lists of tools in the input of a Responses request. Codex can send its tools
+// there, and a tool search can add the tools it found.
+func inputTools(fields map[string]field) []json.RawMessage {
+	var items, lists []json.RawMessage
+	if first(fields["input"].raw) == '[' {
+		json.Unmarshal(fields["input"].raw, &items)
+	}
+	for _, it := range items {
+		if item, err := topFields(it); err == nil {
+			lists = append(lists, item["tools"].raw)
+		}
+	}
+	return lists
 }
 
 func toolsPickModel(raw json.RawMessage) bool {
@@ -541,15 +556,8 @@ func openAISearches(fields map[string]field) int64 {
 		}
 	}
 	searches := toolSearches(fields["tools"].raw, most)
-	// Codex can send its tools as an item of the input.
-	var items []json.RawMessage
-	if first(fields["input"].raw) == '[' {
-		json.Unmarshal(fields["input"].raw, &items)
-	}
-	for _, it := range items {
-		if item, err := topFields(it); err == nil && text(item["type"].raw) == "additional_tools" {
-			searches += toolSearches(item["tools"].raw, most)
-		}
+	for _, tools := range inputTools(fields) {
+		searches += toolSearches(tools, most)
 	}
 	return min(searches, most)
 }
