@@ -239,7 +239,12 @@ service tiers, and billed server tool fees. On Anthropic (where the backend does
 `web_fetch` and `code_execution` are refused because their token or container costs cannot be bounded;
 `web_search` requires `max_uses` and holds the per-search fee plus `1 + max_uses` output turns, though
 search result input tokens cannot be bounded ahead of time and can overshoot the hold until the call
-settles. On Gemini, `cachedContent`, `fileData`, inline video, and unbounded server tools (`codeExecution`,
+settles. On Responses and Chat Completions, a web search tool holds the per-search fee for the number of
+searches in `max_tool_calls`, or for 30 when the call does not set it. Codex does not set it, so each of its
+calls with web search on holds $0.30 for searches at $0.01 each until it settles. OpenRouter's own search
+tool holds for its `max_uses`, and its `web` plugin and `web_search_options` for one search. An uncapped
+call that searches more than 30 times, the text that searches add to the input, and a search that costs more than the
+model's listed price can overshoot the hold until the call settles. On Gemini, `cachedContent`, `fileData`, inline video, and unbounded server tools (`codeExecution`,
 `urlContext`, `googleMaps`, `fileSearch`, `computerUse`, `mcpServers`) are refused; `googleSearch` is
 allowed and holds for 5 search queries per call before settling for the number reported in the answer, so
 a call that executes more than 5 search queries can overshoot the hold until it settles. Inline PDFs are
