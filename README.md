@@ -25,10 +25,11 @@ Requests pass through unchanged except for the credential and model name, preser
 - falls back on rate limits, outages, or out-of-credit errors before any answer bytes are sent, trying the same model on other backends first and then configured fallback chains, with cooldowns and sticky conversation affinity
 - checks each backend for streamed tool calls, caching, token usage and complete call records before saving it, and again every day
 - makes keys with limits in dollars and tokens, an expiry date, fallback permissions, and the backends and models they may use
+- refuses calls that use a feature the key may not use (web search, images, audio or PDFs), or that are larger than the key allows
 - records what each call used and cost
 - serves Prometheus metrics at `/metrics`
 
-Not built: KDL rulesets, per-key modality and feature gating, and RPM/TPM/concurrency limits.
+Not built: KDL rulesets, and RPM/TPM/concurrency limits.
 
 ## Run it
 
@@ -158,6 +159,37 @@ unless this is `true`). When a free backend comes first and its model list canno
 restart while it is down, a key without `allow_paid_fallback` is refused with a 502 for any model that a paid
 backend would have served.
 
+Restrict what a key's calls may ask for, when making the key or later. This replaces all restrictions of key 1,
+and `{}` lifts them. The key keeps its secret.
+
+```sh
+curl -X PUT localhost:8080/api/keys/1/restrictions -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
+  "block": ["web_search", "images", "audio", "pdfs"],
+  "max_request_bytes": 2000000,
+  "max_output_tokens": 16000
+}'
+```
+
+A call that breaks a restriction is refused with a 403 that names it. The gateway never removes a tool or
+lowers a maximum, because the body must not change.
+
+- `images` and `audio` block both sending them and asking for them in the answer.
+- `pdfs` blocks a file unless the gateway recognises it as text, an image or audio, because no maker says how it
+  recognises a PDF.
+- `web_search` blocks search tools, plugins and settings, and models that search by themselves. No list of
+  models says which ones do, so it goes by name: any with `sonar`, `search` or `deep-research` in it.
+- Any blocked feature also blocks what could use it unseen: tools that run at the backend and are not known to be
+  harmless (such as `web_fetch`, code execution and remote MCP servers), unknown plugins, OpenRouter's presets
+  and `provider.options`, models that pick another model (such as `openrouter/auto`), and `fallbacks` to a model that
+  is not Claude.
+- What a tool of the caller's own does is not seen. Neither are plugins that are switched on by default in the
+  settings of an OpenRouter account. Leave web search off there.
+- `max_request_bytes` counts the bytes of the body. The number of tokens is not known before the call.
+- `max_output_tokens` is for the whole call. The answers of `n` or `candidateCount`, the extra answer that each of
+  Claude's web searches allows, and the answers of `fallbacks` all count. A call that sets no maximum above zero is
+  refused, and so is one with the unseen parts above. Codex sets no maximum, so it cannot use a key with this
+  restriction.
+
 Configure fallback chains keyed by `backend/model`, model name, `backend/*`, or `default` (most
 specific wins; same-model backends are tried before different models). Failed backends cool down for
 30 seconds (respecting integer `Retry-After` up to 5 minutes). Multi-turn conversations stick to the
@@ -180,6 +212,7 @@ curl -X PUT localhost:8080/api/fallbacks -H "Authorization: Bearer $IC_ADMIN_TOK
 | `GET` and `PUT /api/fallbacks` | Lists and replaces fallback chains |
 | `GET` and `POST /api/keys` | Lists and makes keys |
 | `PUT /api/keys/{id}/limits` | Replaces a key's limits |
+| `PUT /api/keys/{id}/restrictions` | Replaces what a key's calls may not ask for |
 | `DELETE /api/keys/{id}` | Revokes a key |
 | `GET /api/calls?key_id=&before=&limit=` | Lists the records of calls, newest first |
 | `GET /metrics` | Serves Prometheus metrics in text exposition format |

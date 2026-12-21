@@ -17,9 +17,11 @@ import (
 // listed is a model a backend says it has.
 type listed struct {
 	ID               string
-	price            *price // nil when the list gives none
-	outputTokenLimit int64  // Gemini Model.outputTokenLimit when reported
+	price            *price   // nil when the list gives none
+	outputTokenLimit int64    // Gemini Model.outputTokenLimit when reported
+	outputs          []string // what the model answers with, such as text and image, when the list says so
 	geminiRaw        json.RawMessage
+	router           bool // the list gives it no price of its own, because it picks another model for each call
 }
 
 type modelList struct {
@@ -103,7 +105,10 @@ func (s *server) fetchModelPages(ctx context.Context, b backend, listPath string
 	}
 	type modelPage struct {
 		Data []struct {
-			ID      string `json:"id"`
+			ID           string `json:"id"`
+			Architecture struct {
+				Outputs []string `json:"output_modalities"`
+			} `json:"architecture"`
 			Pricing *struct {
 				Prompt      string        `json:"prompt"`
 				Audio       string        `json:"audio"`
@@ -161,8 +166,9 @@ func (s *server) fetchModelPages(ctx context.Context, b backend, listPath string
 			return nil, status, decodeErr
 		}
 		for _, m := range list.Data {
-			l := listed{ID: m.ID}
+			l := listed{ID: m.ID, outputs: m.Architecture.Outputs}
 			if p := m.Pricing; p != nil {
+				l.router = p.Prompt == "-1"
 				in, ok1 := perMillion(p.Prompt)
 				out, ok2 := perMillion(p.Completion)
 				if allowMissingOutputPrice && p.Completion == "" {
@@ -403,6 +409,7 @@ type route struct {
 	source           string // where the price is from
 	backendHasPrices bool   // true when the backend's model list carries prices (such as OpenRouter)
 	outputTokenLimit int64  // model's own output limit when listed by the backend (Gemini)
+	listing          listed // what the backend's list says of the model
 	primary          bool   // where the call goes when nothing is wrong
 }
 
@@ -451,7 +458,7 @@ func listHasPrices(models []listed) bool {
 
 // routeTo builds the route to a listed model using the highest-priority price on b itself.
 func (b backend) routeTo(m listed) route {
-	r := route{backend: b, model: m.ID, price: *b.Estimate, source: costBackend, outputTokenLimit: m.outputTokenLimit}
+	r := route{backend: b, model: m.ID, price: *b.Estimate, source: costBackend, outputTokenLimit: m.outputTokenLimit, listing: m}
 	if m.price != nil {
 		r.price, r.source = *m.price, costListed
 	}

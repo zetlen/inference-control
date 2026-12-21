@@ -76,6 +76,17 @@ func (s *server) adminRoutes(mux *http.ServeMux) {
 		id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 		return found(s.store.setLimits(r.Context(), id, l))
 	})
+	route("PUT /api/keys/{id}/restrictions", func(r *http.Request) (int, any, error) {
+		var in restrictions
+		if err := readJSON(r, &in); err != nil {
+			return 0, nil, err
+		}
+		if err := in.valid(); err != nil {
+			return 0, nil, err
+		}
+		id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+		return found(s.store.setRestrictions(r.Context(), id, in))
+	})
 	// A revoked key stays, because its calls name it.
 	route("DELETE /api/keys/{id}", func(r *http.Request) (int, any, error) {
 		id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -131,13 +142,14 @@ func checkLimits(limits []limit) error {
 
 func (s *server) postKey(r *http.Request) (int, any, error) {
 	var in struct {
-		Name               string     `json:"name"`
-		Limits             []limit    `json:"limits"`
-		Backends           []string   `json:"backends"`
-		Models             []string   `json:"models"`
-		ExpiresAt          *time.Time `json:"expires_at"`
-		AllowModelFallback *bool      `json:"allow_model_fallback"`
-		AllowPaidFallback  bool       `json:"allow_paid_fallback"`
+		Name               string       `json:"name"`
+		Limits             []limit      `json:"limits"`
+		Backends           []string     `json:"backends"`
+		Models             []string     `json:"models"`
+		ExpiresAt          *time.Time   `json:"expires_at"`
+		AllowModelFallback *bool        `json:"allow_model_fallback"`
+		AllowPaidFallback  bool         `json:"allow_paid_fallback"`
+		Restrictions       restrictions `json:"restrictions"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		return 0, nil, err
@@ -146,6 +158,9 @@ func (s *server) postKey(r *http.Request) (int, any, error) {
 		return 0, nil, bad("A key needs a name.")
 	}
 	if err := checkLimits(in.Limits); err != nil {
+		return 0, nil, err
+	}
+	if err := in.Restrictions.valid(); err != nil {
 		return 0, nil, err
 	}
 	if in.ExpiresAt != nil && !in.ExpiresAt.After(s.now()) {
@@ -178,6 +193,7 @@ func (s *server) postKey(r *http.Request) (int, any, error) {
 		ExpiresAt:          in.ExpiresAt,
 		AllowModelFallback: allowModel,
 		AllowPaidFallback:  in.AllowPaidFallback,
+		Restrictions:       in.Restrictions,
 	})
 	return 201, struct {
 		key

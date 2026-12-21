@@ -147,7 +147,10 @@ The gateway holds each key to its limits:
 - **Rate and concurrency limits** cap requests per minute (RPM), tokens per minute (TPM), and
   simultaneous in-flight calls per key, so one runaway caller cannot exhaust a shared backend's quota.
 - **Modality and feature gating** forbids specific request capabilities such as web search, images,
-  audio, or PDFs, or caps request and output token sizes, without inspecting or mutating prompt prose.
+  audio, or PDFs, or caps the bytes of a request and the tokens of an answer, without inspecting or
+  mutating prompt prose. Images and audio are blocked in the request and in the answer. A part of a
+  request that could use a blocked feature unseen, such as an unknown tool that runs at the backend, is
+  refused too.
 - **A key can be narrowed** to certain backends or models. A key with no such setting can use
   everything.
 
