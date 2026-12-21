@@ -456,8 +456,14 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 	}
 	o := outcome{status: resp.StatusCode, reported: read.done()}
 	o.finished = o.finished && !broke
-	o.notRun = resp.StatusCode >= 300 && !o.hasUsage && !o.corruptUsage
+	o.notRun = resp.StatusCode >= 300 && !mayHaveRun(resp.StatusCode) && !o.hasUsage && !o.corruptUsage
 	return o
+}
+
+// mayHaveRun reports whether a backend can answer with this error after it, or a server behind it, has
+// done work that it bills for.
+func mayHaveRun(status int) bool {
+	return status == http.StatusRequestTimeout || status == http.StatusInternalServerError || status == http.StatusGatewayTimeout
 }
 
 // finish records what the call used and returns the settled record. c comes with the most it could

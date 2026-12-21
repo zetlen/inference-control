@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -2132,4 +2133,22 @@ func tokKeyID(t *testing.T, x *setup, secret string) int64 {
 	var k struct{ ID int64 }
 	json.Unmarshal([]byte(x.doBody("GET", "/v1/key", secret)), &k)
 	return k.ID
+}
+
+func TestAnErrorThatMayFollowBilledWorkCountsTheMost(t *testing.T) {
+	status := 0
+	x := start(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.WriteHeader(status)
+		io.WriteString(w, `{"error":{"message":"no use reported"}}`)
+	})
+	k := x.key(roomy)
+	for _, status = range []int{408, 500, 504} {
+		if resp, b := x.do("POST", "/v1/messages", k, opus); resp.StatusCode != status {
+			t.Fatalf("backend status %d: got %d %s", status, resp.StatusCode, b)
+		}
+		if c := x.calls()[0]; c.Status != status || c.CostSource != costHeld || c.Cost <= 0 || c.Tokens <= 0 {
+			t.Errorf("backend status %d recorded %+v, want the most it could use", status, c)
+		}
+	}
 }
