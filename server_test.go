@@ -902,8 +902,8 @@ func TestAFreeModelNeedsALimitInTokens(t *testing.T) {
 
 func TestAnHourLimitCountsTheLastSixtyMinutes(t *testing.T) {
 	x := start(t, answer)
-	// A call holds under 0.0025 dollars and uses 0.00114, so an hour has room for two.
-	k := x.key(`{"name":"hourly","limits":[{"period":"hour","usd":0.0035}]}`)
+	// A call holds under 0.003 dollars and uses 0.00114, so an hour has room for two.
+	k := x.key(`{"name":"hourly","limits":[{"period":"hour","usd":0.0042}]}`)
 	expect := func(when string, want int) string {
 		t.Helper()
 		resp, body := x.do("POST", "/v1/messages", k, opus)
@@ -935,8 +935,8 @@ func TestAnHourLimitCountsACallThatRanIntoTheHour(t *testing.T) {
 		<-release
 		answer(w, r)
 	})
-	// Room for one call: it uses 0.00114 dollars, and another would hold over 0.0014.
-	k := x.key(`{"name":"hourly","limits":[{"period":"hour","usd":0.0025}]}`)
+	// Room for one call: it uses 0.00114 dollars, and another would hold over 0.002.
+	k := x.key(`{"name":"hourly","limits":[{"period":"hour","usd":0.003}]}`)
 	done := make(chan int)
 	go func() {
 		resp, _ := x.do("POST", "/v1/messages", k, opus)
