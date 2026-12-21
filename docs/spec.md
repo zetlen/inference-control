@@ -19,14 +19,19 @@ One address for every AI model its owner uses, hosted or local, with a key and l
 
 1. **Backends.** A backend is an address, a key, the request formats it speaks, and how its calls are
    priced. The formats are Anthropic Messages, OpenAI Responses, OpenAI Chat Completions, OpenAI
-   Embeddings and Gemini.
+   Embeddings and Gemini. Non-LLM endpoints and format translation are out of scope.
 2. **Models.** It asks each backend which models it has, gives each model one name, and says which
    backends and formats serve it. There is no hand-kept model list.
-3. **Keys.** A key has spending limits, an expiry date, and the backends and models it may use. A limit
-   is in dollars, in tokens, or both, for each period it names, such as a day and a month.
-4. **Fallback.** A chain of models to try when a backend cannot answer.
+3. **Keys.** A key has spending limits, rate and concurrency limits (requests per minute, tokens per
+   minute, and maximum in-flight calls), an expiry date, modality and feature gating (blocking
+   capabilities such as web search, images, audio, or PDFs, or capping request and output sizes without
+   inspecting prompt prose), and the backends and models it may use. A spending limit is in dollars, in
+   tokens, or both, for each period it names, such as a day and a month.
+4. **Routing and fallback.** A chain of models to try when a backend cannot answer. Routing, fallback,
+   and feature-gating rulesets are written in KDL.
 
-All of it is controlled through an HTTP API. If it ever has a web page, the page is static files that
+Control is through a JSON HTTP API, with human-authored routing, fallback, and gating rulesets sent as
+raw KDL bodies on dedicated ruleset endpoints. If it ever has a web page, the page is static files that
 call the same API, and the server renders nothing.
 
 ## The first four backends
@@ -131,6 +136,10 @@ The gateway holds each key to its limits:
 - **When a limit is reached**, the next call is refused with a message that names the limit and the time
   it resets.
 - **An expired or revoked key** is refused from that moment.
+- **Rate and concurrency limits** cap requests per minute (RPM), tokens per minute (TPM), and
+  simultaneous in-flight calls per key, so one runaway caller cannot exhaust a shared backend's quota.
+- **Modality and feature gating** forbids specific request capabilities such as web search, images,
+  audio, or PDFs, or caps request and output token sizes, without inspecting or mutating prompt prose.
 - **A key can be narrowed** to certain backends or models. A key with no such setting can use
   everything.
 
@@ -148,12 +157,17 @@ or answer text. A check call has no key.
 ## Reporting
 
 `/metrics` serves counts, tokens, costs, refusals, cache reads and the results of the backend checks in
-Prometheus format. The API serves the records of calls. Alarms are the job of a monitoring system.
+Prometheus format. The API serves the records of calls (`/api/calls`, `/v1/calls`) and live caller
+budget inspection (`/v1/key`, counting in-flight holds). Model responses carry
+`X-Inference-Control-Call` and `X-Inference-Control-Remaining-USD` headers so callers can see limits
+approaching without waiting for a scrape. Observability is pull-based; alarms and push notifications
+belong to a monitoring system or the calling application.
 
 ## What it does not do
 
-It has no format conversion, MCP, agent sandboxes, guardrails, alerting, answer cache, prompt storage
-or plugins. A feature is added only when one of our own programs needs it.
+It has no format conversion, non-LLM endpoints, prompt-text filtering or guardrails, MCP, plugins,
+agent sandboxes, answer or semantic caching, RBAC or ABAC, prompt storage, outbound alerting or
+webhooks, or web UI. A feature is added only when one of our own programs needs it.
 
 ## First version
 
