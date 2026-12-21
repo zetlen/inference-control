@@ -51,14 +51,16 @@ func (l limit) window(now time.Time) (from, to time.Time) {
 }
 
 type key struct {
-	ID        int64      `json:"id"`
-	Name      string     `json:"name"`
-	Limits    []limit    `json:"limits"`
-	Backends  []string   `json:"backends"` // none means every backend
-	Models    []string   `json:"models"`   // none means every model
-	CreatedAt time.Time  `json:"created_at"`
-	ExpiresAt *time.Time `json:"expires_at"`
-	RevokedAt *time.Time `json:"revoked_at"`
+	ID                 int64      `json:"id"`
+	Name               string     `json:"name"`
+	Limits             []limit    `json:"limits"`
+	Backends           []string   `json:"backends"` // none means every backend
+	Models             []string   `json:"models"`   // none means every model
+	CreatedAt          time.Time  `json:"created_at"`
+	ExpiresAt          *time.Time `json:"expires_at"`
+	RevokedAt          *time.Time `json:"revoked_at"`
+	AllowModelFallback bool       `json:"allow_model_fallback"`
+	AllowPaidFallback  bool       `json:"allow_paid_fallback"`
 }
 
 func (k key) limitsTokens() bool {
@@ -70,10 +72,10 @@ func (k key) limitsTokens() bool {
 	return false
 }
 
-const keyColumns = "id, name, limits, backends, models, created_at, expires_at, revoked_at"
+const keyColumns = "id, name, limits, backends, models, created_at, expires_at, revoked_at, allow_model_fallback, allow_paid_fallback"
 
 func scanKey(row pgx.CollectableRow) (k key, err error) {
-	err = row.Scan(&k.ID, &k.Name, &k.Limits, &k.Backends, &k.Models, &k.CreatedAt, &k.ExpiresAt, &k.RevokedAt)
+	err = row.Scan(&k.ID, &k.Name, &k.Limits, &k.Backends, &k.Models, &k.CreatedAt, &k.ExpiresAt, &k.RevokedAt, &k.AllowModelFallback, &k.AllowPaidFallback)
 	return
 }
 
@@ -84,9 +86,9 @@ func (s *store) mint(ctx context.Context, k key) (key, string, error) {
 	b := make([]byte, 32)
 	rand.Read(b)
 	secret := "ic-" + hex.EncodeToString(b)
-	rows, _ := s.db.Query(ctx, `INSERT INTO keys (name, hash, limits, backends, models, created_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING `+keyColumns,
-		k.Name, hashOf(secret), k.Limits, k.Backends, k.Models, k.CreatedAt, k.ExpiresAt)
+	rows, _ := s.db.Query(ctx, `INSERT INTO keys (name, hash, limits, backends, models, created_at, expires_at, allow_model_fallback, allow_paid_fallback)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING `+keyColumns,
+		k.Name, hashOf(secret), k.Limits, k.Backends, k.Models, k.CreatedAt, k.ExpiresAt, k.AllowModelFallback, k.AllowPaidFallback)
 	made, err := pgx.CollectExactlyOneRow(rows, scanKey)
 	return made, secret, err
 }
@@ -153,6 +155,41 @@ func (s *store) recordCheck(ctx context.Context, name string, prevCheckedAt, che
 func (s *store) deleteBackend(ctx context.Context, name string) (bool, error) {
 	t, err := s.db.Exec(ctx, "DELETE FROM backends WHERE name = $1", name)
 	return t.RowsAffected() == 1, err
+}
+
+func (s *store) fallbacks(ctx context.Context) (map[string][]string, error) {
+	rows, err := s.db.Query(ctx, "SELECT match, targets FROM fallbacks")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	chains := map[string][]string{}
+	for rows.Next() {
+		var match string
+		var targets []string
+		if err := rows.Scan(&match, &targets); err != nil {
+			return nil, err
+		}
+		chains[match] = targets
+	}
+	return chains, rows.Err()
+}
+
+func (s *store) setFallbacks(ctx context.Context, chains map[string][]string) error {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, "DELETE FROM fallbacks"); err != nil {
+		return err
+	}
+	for match, targets := range chains {
+		if _, err := tx.Exec(ctx, "INSERT INTO fallbacks (match, targets) VALUES ($1, $2)", match, targets); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // call is the record of one call. It holds no text of the request or the answer.

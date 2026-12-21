@@ -50,7 +50,15 @@ func (s *server) adminRoutes(mux *http.ServeMux) {
 	})
 	route("PUT /api/backends/{name}", s.putBackend)
 	route("DELETE /api/backends/{name}", func(r *http.Request) (int, any, error) {
-		return found(s.store.deleteBackend(r.Context(), r.PathValue("name")))
+		name := r.PathValue("name")
+		ok, err := s.store.deleteBackend(r.Context(), name)
+		if err == nil && ok {
+			s.mu.Lock()
+			delete(s.lists, name)
+			delete(s.cooldowns, name)
+			s.mu.Unlock()
+		}
+		return found(ok, err)
 	})
 	route("GET /api/keys", func(r *http.Request) (int, any, error) {
 		k, err := s.store.keys(r.Context())
@@ -79,6 +87,11 @@ func (s *server) adminRoutes(mux *http.ServeMux) {
 		c, err := s.store.calls(r.Context(), num("key_id"), before, n)
 		return 200, map[string]any{"calls": c}, err
 	})
+	route("GET /api/fallbacks", func(r *http.Request) (int, any, error) {
+		chains, err := s.store.fallbacks(r.Context())
+		return 200, map[string]any{"fallbacks": chains}, err
+	})
+	route("PUT /api/fallbacks", s.putFallbacks)
 }
 
 func found(ok bool, err error) (int, any, error) {
@@ -118,11 +131,13 @@ func checkLimits(limits []limit) error {
 
 func (s *server) postKey(r *http.Request) (int, any, error) {
 	var in struct {
-		Name      string     `json:"name"`
-		Limits    []limit    `json:"limits"`
-		Backends  []string   `json:"backends"`
-		Models    []string   `json:"models"`
-		ExpiresAt *time.Time `json:"expires_at"`
+		Name               string     `json:"name"`
+		Limits             []limit    `json:"limits"`
+		Backends           []string   `json:"backends"`
+		Models             []string   `json:"models"`
+		ExpiresAt          *time.Time `json:"expires_at"`
+		AllowModelFallback *bool      `json:"allow_model_fallback"`
+		AllowPaidFallback  bool       `json:"allow_paid_fallback"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		return 0, nil, err
@@ -150,11 +165,89 @@ func (s *server) postKey(r *http.Request) (int, any, error) {
 			return 0, nil, bad("%q is not a model or a pattern such as claude-*.", m)
 		}
 	}
-	k, secret, err := s.store.mint(r.Context(), key{Name: in.Name, Limits: in.Limits, Backends: append([]string{}, in.Backends...), Models: append([]string{}, in.Models...), CreatedAt: s.now(), ExpiresAt: in.ExpiresAt})
+	allowModel := true
+	if in.AllowModelFallback != nil {
+		allowModel = *in.AllowModelFallback
+	}
+	k, secret, err := s.store.mint(r.Context(), key{
+		Name:               in.Name,
+		Limits:             in.Limits,
+		Backends:           append([]string{}, in.Backends...),
+		Models:             append([]string{}, in.Models...),
+		CreatedAt:          s.now(),
+		ExpiresAt:          in.ExpiresAt,
+		AllowModelFallback: allowModel,
+		AllowPaidFallback:  in.AllowPaidFallback,
+	})
 	return 201, struct {
 		key
 		Secret string `json:"secret"`
 	}{k, secret}, err
+}
+
+func validFallbackModelOrRef(s string) bool {
+	if s == "" || strings.ContainsAny(s, " \t\r\n*") {
+		return false
+	}
+	if strings.Count(s, "/") > 1 {
+		return false
+	}
+	if first, rest, ok := strings.Cut(s, "/"); ok {
+		return first != "" && rest != ""
+	}
+	return true
+}
+
+func (s *server) putFallbacks(r *http.Request) (int, any, error) {
+	var in struct {
+		Fallbacks map[string][]string `json:"fallbacks"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return 0, nil, err
+	}
+	if in.Fallbacks == nil {
+		return 0, nil, bad("fallbacks must be a JSON object.")
+	}
+	have, err := s.store.backends(r.Context())
+	if err != nil {
+		return 0, nil, err
+	}
+	for match, targets := range in.Fallbacks {
+		if match == "" || strings.TrimSpace(match) != match || strings.ContainsAny(match, " \t\r\n") {
+			return 0, nil, bad("%q is not a valid fallback match pattern.", match)
+		}
+		switch {
+		case match == "default":
+		case strings.HasSuffix(match, "/*"):
+			bname := strings.TrimSuffix(match, "/*")
+			if !backendName.MatchString(bname) {
+				return 0, nil, bad("%q is not a valid backend wildcard pattern.", match)
+			}
+			if !slices.ContainsFunc(have, func(b backend) bool { return b.Name == bname }) {
+				return 0, nil, bad("There is no backend %q.", bname)
+			}
+		case validFallbackModelOrRef(match):
+		default:
+			return 0, nil, bad("%q is not a valid fallback match pattern.", match)
+		}
+		if len(targets) == 0 {
+			return 0, nil, bad("Fallback chain %q needs at least one target.", match)
+		}
+		seen := make(map[string]bool, len(targets))
+		for _, target := range targets {
+			if !validFallbackModelOrRef(target) {
+				return 0, nil, bad("%q is not a valid fallback target.", target)
+			}
+			if seen[target] {
+				return 0, nil, bad("Fallback chain %q lists %q more than once.", match, target)
+			}
+			seen[target] = true
+		}
+	}
+	if err := s.store.setFallbacks(r.Context(), in.Fallbacks); err != nil {
+		return 0, nil, err
+	}
+	return 200, map[string]any{"fallbacks": in.Fallbacks}, nil
 }
 
 var backendName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
@@ -212,6 +305,7 @@ func (s *server) putBackend(r *http.Request) (int, any, error) {
 	}
 	s.mu.Lock()
 	s.lists[b.Name] = modelList{models: models, at: s.now()}
+	delete(s.cooldowns, b.Name)
 	s.mu.Unlock()
 	return 200, b, nil
 }

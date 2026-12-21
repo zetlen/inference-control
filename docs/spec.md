@@ -75,7 +75,10 @@ key wins and the model that failed is skipped.
 - It moves on only before any of the answer has been sent.
 - It tries only backends that speak the caller's format.
 - **It never moves from a free or prepaid backend to one that charges per token**, unless the key
-  allows it. Every step counts against the same key's limits.
+  allows it. Every step counts against the same key's limits. A free backend that comes first and whose
+  models cannot be read counts as the start.
+- An embedding call never moves to a different model, because vectors from different models cannot be
+  compared.
 - It tries the same model on another backend before a different model. A key can forbid a different
   model. An interview tool would, when the candidate chose the model.
 - A conversation stays on the backend that answered it, because moving loses its cache.

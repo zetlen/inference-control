@@ -403,6 +403,7 @@ type route struct {
 	source           string // where the price is from
 	backendHasPrices bool   // true when the backend's model list carries prices (such as OpenRouter)
 	outputTokenLimit int64  // model's own output limit when listed by the backend (Gemini)
+	primary          bool   // where the call goes when nothing is wrong
 }
 
 // find matches a name with the backend's models. An exact match wins over a shared common name.
