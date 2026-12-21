@@ -24,10 +24,12 @@ CREATE TABLE IF NOT EXISTS keys (
     expires_at           timestamptz,
     revoked_at           timestamptz,
     allow_model_fallback boolean NOT NULL DEFAULT true,
-    allow_paid_fallback  boolean NOT NULL DEFAULT false
+    allow_paid_fallback  boolean NOT NULL DEFAULT false,
+    restrictions         jsonb NOT NULL DEFAULT '{}'
 );
 ALTER TABLE keys ADD COLUMN IF NOT EXISTS allow_model_fallback boolean NOT NULL DEFAULT true;
 ALTER TABLE keys ADD COLUMN IF NOT EXISTS allow_paid_fallback boolean NOT NULL DEFAULT false;
+ALTER TABLE keys ADD COLUMN IF NOT EXISTS restrictions jsonb NOT NULL DEFAULT '{}';
 
 CREATE TABLE IF NOT EXISTS fallbacks (
     match   text PRIMARY KEY,

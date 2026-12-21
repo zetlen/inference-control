@@ -75,16 +75,17 @@ func (l limit) used(ctx context.Context, tx pgx.Tx, keyID int64, now time.Time) 
 }
 
 type key struct {
-	ID                 int64      `json:"id"`
-	Name               string     `json:"name"`
-	Limits             []limit    `json:"limits"`
-	Backends           []string   `json:"backends"` // none means every backend
-	Models             []string   `json:"models"`   // none means every model
-	CreatedAt          time.Time  `json:"created_at"`
-	ExpiresAt          *time.Time `json:"expires_at"`
-	RevokedAt          *time.Time `json:"revoked_at"`
-	AllowModelFallback bool       `json:"allow_model_fallback"`
-	AllowPaidFallback  bool       `json:"allow_paid_fallback"`
+	ID                 int64        `json:"id"`
+	Name               string       `json:"name"`
+	Limits             []limit      `json:"limits"`
+	Backends           []string     `json:"backends"` // none means every backend
+	Models             []string     `json:"models"`   // none means every model
+	CreatedAt          time.Time    `json:"created_at"`
+	ExpiresAt          *time.Time   `json:"expires_at"`
+	RevokedAt          *time.Time   `json:"revoked_at"`
+	AllowModelFallback bool         `json:"allow_model_fallback"`
+	AllowPaidFallback  bool         `json:"allow_paid_fallback"`
+	Restrictions       restrictions `json:"restrictions"`
 }
 
 func (k key) limitsTokens() bool {
@@ -96,10 +97,10 @@ func (k key) limitsTokens() bool {
 	return false
 }
 
-const keyColumns = "id, name, limits, backends, models, created_at, expires_at, revoked_at, allow_model_fallback, allow_paid_fallback"
+const keyColumns = "id, name, limits, backends, models, created_at, expires_at, revoked_at, allow_model_fallback, allow_paid_fallback, restrictions"
 
 func scanKey(row pgx.CollectableRow) (k key, err error) {
-	err = row.Scan(&k.ID, &k.Name, &k.Limits, &k.Backends, &k.Models, &k.CreatedAt, &k.ExpiresAt, &k.RevokedAt, &k.AllowModelFallback, &k.AllowPaidFallback)
+	err = row.Scan(&k.ID, &k.Name, &k.Limits, &k.Backends, &k.Models, &k.CreatedAt, &k.ExpiresAt, &k.RevokedAt, &k.AllowModelFallback, &k.AllowPaidFallback, &k.Restrictions)
 	return
 }
 
@@ -110,9 +111,9 @@ func (s *store) mint(ctx context.Context, k key) (key, string, error) {
 	b := make([]byte, 32)
 	rand.Read(b)
 	secret := "ic-" + hex.EncodeToString(b)
-	rows, _ := s.db.Query(ctx, `INSERT INTO keys (name, hash, limits, backends, models, created_at, expires_at, allow_model_fallback, allow_paid_fallback)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING `+keyColumns,
-		k.Name, hashOf(secret), k.Limits, k.Backends, k.Models, k.CreatedAt, k.ExpiresAt, k.AllowModelFallback, k.AllowPaidFallback)
+	rows, _ := s.db.Query(ctx, `INSERT INTO keys (name, hash, limits, backends, models, created_at, expires_at, allow_model_fallback, allow_paid_fallback, restrictions)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING `+keyColumns,
+		k.Name, hashOf(secret), k.Limits, k.Backends, k.Models, k.CreatedAt, k.ExpiresAt, k.AllowModelFallback, k.AllowPaidFallback, k.Restrictions)
 	made, err := pgx.CollectExactlyOneRow(rows, scanKey)
 	return made, secret, err
 }
@@ -135,6 +136,11 @@ func (s *store) revoke(ctx context.Context, id int64, now time.Time) (bool, erro
 
 func (s *store) setLimits(ctx context.Context, id int64, l []limit) (bool, error) {
 	t, err := s.db.Exec(ctx, "UPDATE keys SET limits = $2 WHERE id = $1", id, l)
+	return t.RowsAffected() == 1, err
+}
+
+func (s *store) setRestrictions(ctx context.Context, id int64, r restrictions) (bool, error) {
+	t, err := s.db.Exec(ctx, "UPDATE keys SET restrictions = $2 WHERE id = $1", id, r)
 	return t.RowsAffected() == 1, err
 }
 
