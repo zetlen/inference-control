@@ -57,14 +57,17 @@ type server struct {
 	client     *http.Client
 	log        *slog.Logger
 
-	running  sync.WaitGroup // the calls whose use is not recorded yet
-	mu       sync.Mutex
-	lists    map[string]modelList
-	refusals map[refusalKey]int64
+	running   sync.WaitGroup // the calls whose use is not recorded yet
+	mu        sync.Mutex
+	lists     map[string]modelList
+	refusals  map[refusalKey]int64
+	cooldowns map[string]time.Time
+	affinity  map[[32]byte]affinityEntry
 }
 
 func newServer(st *store, adminToken string, env func(string) string, now func() time.Time, log *slog.Logger) *server {
 	return &server{store: st, adminToken: adminToken, env: env, now: now, log: log, lists: map[string]modelList{}, refusals: map[refusalKey]int64{},
+		cooldowns: map[string]time.Time{}, affinity: map[[32]byte]affinityEntry{},
 		// A redirect could carry the backend's credential to another host.
 		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
@@ -273,7 +276,8 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		s.refuse(w, k.Name, refusal{400, "invalid_request_error", err.Error()})
 		return
 	}
-	to, err := s.route(r.Context(), k, format, q.model)
+	convKey, hasConv, useAffinity := conversationKey(k.ID, format, q.model, body)
+	candidates, err := s.routes(r.Context(), k, format, q.model, convKey, useAffinity)
 	if err != nil {
 		s.refuse(w, k.Name, err)
 		return
@@ -282,53 +286,84 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		s.refuse(w, k.Name, refusal{403, "permission_error", "This key is limited to certain models, so it cannot use " + q.picks + "."})
 		return
 	}
-	if q.strictErr != nil && !to.backendHasPrices {
-		s.refuse(w, k.Name, refusal{400, "invalid_request_error", q.strictErr.Error()})
-		return
-	}
-	if to.price.free() && !k.limitsTokens() {
-		s.refuse(w, k.Name, refusal{403, "permission_error", to.model + " costs nothing, so a limit in dollars never stops it. This key needs a limit in tokens to use it."})
-		return
+	var eligible []route
+	for i, to := range candidates {
+		if q.strictErr != nil && !to.backendHasPrices {
+			if i == 0 {
+				s.refuse(w, k.Name, refusal{400, "invalid_request_error", q.strictErr.Error()})
+				return
+			}
+			continue
+		}
+		if to.price.free() && !k.limitsTokens() {
+			if i == 0 {
+				s.refuse(w, k.Name, refusal{403, "permission_error", to.model + " costs nothing, so a limit in dollars never stops it. This key needs a limit in tokens to use it."})
+				return
+			}
+			continue
+		}
+		eligible = append(eligible, to)
 	}
 
 	most := q.most()
-	dearest := to.price.dearest(most.promptTokens())
-	if q.hasFallbacks && to.backend.Estimate != nil {
-		dearest = maxDearest(dearest, to.backend.Estimate.dearest(most.promptTokens()))
-	}
 	expected := q.expected()
 	kid := k.ID
-	c := call{KeyID: &kid, Format: format, ModelAsked: q.model, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
-	var remainingUSD *usd
-	if c.ID, remainingUSD, err = s.store.hold(r.Context(), c, s.now()); err != nil {
-		s.refuse(w, k.Name, err)
+	var lastHoldErr error
+	for i, to := range eligible {
+		canFallback := i < len(eligible)-1
+		dearest := to.price.dearest(most.promptTokens())
+		if q.hasFallbacks && to.backend.Estimate != nil {
+			dearest = maxDearest(dearest, to.backend.Estimate.dearest(most.promptTokens()))
+		}
+		c := call{KeyID: &kid, Format: format, ModelAsked: q.model, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
+		var remainingUSD *usd
+		if c.ID, remainingUSD, err = s.store.hold(r.Context(), c, s.now()); err != nil {
+			if i == 0 {
+				s.refuse(w, k.Name, err)
+				return
+			}
+			lastHoldErr = err
+			continue
+		}
+		s.running.Add(1)
+		// The call outlives the caller's connection, so hanging up does not hide what it used.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), maxCall)
+		o := s.forward(ctx, w, r, k.Name, q, c, to, remainingUSD, canFallback)
+		if q.fast && !o.Fast {
+			o.Fast = true
+			if o.Speed == "" {
+				o.Speed = q.speed
+			}
+		}
+		if q.usGeo && !o.USGeo {
+			o.USGeo = true
+			if o.InferenceGeo == "" {
+				o.InferenceGeo = q.inferenceGeo
+			}
+		}
+		for j := range o.iterations {
+			o.iterations[j].Fast = o.Fast
+			o.iterations[j].USGeo = o.USGeo
+		}
+		c.Tokens, c.Cost = q.most().total(), dearest.cost(q.most())
+		s.finish(ctx, c, to, o)
+		cancel()
+		s.running.Done()
+		if o.retryable {
+			s.markCooldown(to.backend.Name, o.retryAfter)
+			continue
+		}
+		if o.status >= 200 && o.status < 300 {
+			s.clearCooldown(to.backend.Name)
+			if hasConv {
+				s.setAffinity(convKey, to.backend.Name, to.model)
+			}
+		}
 		return
 	}
-	s.running.Add(1)
-	defer s.running.Done()
-
-	// The call outlives the caller's connection, so hanging up does not hide what it used.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), maxCall)
-	defer cancel()
-	o := s.forward(ctx, w, r, k.Name, q, c, to, remainingUSD)
-	if q.fast && !o.Fast {
-		o.Fast = true
-		if o.Speed == "" {
-			o.Speed = q.speed
-		}
+	if lastHoldErr != nil {
+		s.refuse(w, k.Name, lastHoldErr)
 	}
-	if q.usGeo && !o.USGeo {
-		o.USGeo = true
-		if o.InferenceGeo == "" {
-			o.InferenceGeo = q.inferenceGeo
-		}
-	}
-	for i := range o.iterations {
-		o.iterations[i].Fast = o.Fast
-		o.iterations[i].USGeo = o.USGeo
-	}
-	c.Tokens, c.Cost = q.most().total(), dearest.cost(q.most())
-	s.finish(ctx, c, to, o)
 }
 
 // program names the caller's software, for the record.
@@ -342,6 +377,9 @@ type outcome struct {
 	status int
 	// notRun is set when the backend cannot have done any work for the call.
 	notRun bool
+	// retryable is set when no headers or body were sent to the caller and another candidate may be tried.
+	retryable  bool
+	retryAfter string
 	reported
 }
 
@@ -354,11 +392,11 @@ func setCallHeaders(w http.ResponseWriter, callID int64, remainingUSD *usd) {
 	}
 }
 
-func (s *server) forward(ctx context.Context, w http.ResponseWriter, r *http.Request, keyName string, q request, c call, to route, remainingUSD *usd) outcome {
-	return s.forwardAt(ctx, w, r, keyName, q, c, to, "", remainingUSD)
+func (s *server) forward(ctx context.Context, w http.ResponseWriter, r *http.Request, keyName string, q request, c call, to route, remainingUSD *usd, canFallback bool) outcome {
+	return s.forwardAt(ctx, w, r, keyName, q, c, to, "", remainingUSD, canFallback)
 }
 
-func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.Request, keyName string, q request, c call, to route, upstreamSuffix string, remainingUSD *usd) outcome {
+func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.Request, keyName string, q request, c call, to route, upstreamSuffix string, remainingUSD *usd, canFallback bool) outcome {
 	body := q.body
 	if c.Format != formatGemini && to.model != q.model {
 		body = q.modelAt.replace(body, to.model)
@@ -395,6 +433,10 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 		err = s.authorize(req.Header, to.backend)
 	}
 	if err != nil {
+		if canFallback && r.Context().Err() == nil {
+			s.log.Warn("cannot prepare request for backend", "call", c.ID, "backend", to.backend.Name, "error", err)
+			return outcome{notRun: true, retryable: true}
+		}
 		setCallHeaders(w, c.ID, remainingUSD)
 		if c.Format == formatGemini {
 			s.refuseGemini(w, keyName, err)
@@ -406,6 +448,12 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 	resp, err := s.client.Do(req)
 	if err != nil {
 		s.log.Warn("the backend did not answer", "call", c.ID, "backend", to.backend.Name, "error", err)
+		// When the connection was never made, the backend did nothing. After that, it may have.
+		var op *net.OpError
+		notRun := errors.As(err, &op) && op.Op == "dial"
+		if canFallback && r.Context().Err() == nil {
+			return outcome{notRun: notRun, retryable: true}
+		}
 		apiErr := refusal{502, "api_error", to.backend.Name + " did not answer."}
 		setCallHeaders(w, c.ID, remainingUSD)
 		if c.Format == formatGemini {
@@ -413,11 +461,23 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 		} else {
 			s.refuse(w, keyName, apiErr)
 		}
-		// When the connection was never made, the backend did nothing. After that, it may have.
-		var op *net.OpError
-		return outcome{notRun: errors.As(err, &op) && op.Op == "dial"}
+		return outcome{notRun: notRun}
 	}
 	defer resp.Body.Close()
+
+	var prefix []byte
+	if canFallback && r.Context().Err() == nil {
+		if isRetryableStatus(resp.StatusCode) {
+			io.CopyN(io.Discard, resp.Body, peekErrorBytes)
+			return outcome{status: resp.StatusCode, notRun: true, retryable: true, retryAfter: resp.Header.Get("Retry-After")}
+		}
+		if resp.StatusCode == 400 || resp.StatusCode == 403 {
+			prefix, _ = io.ReadAll(io.LimitReader(resp.Body, peekErrorBytes))
+			if isOutOfCreditBody(prefix) {
+				return outcome{status: resp.StatusCode, notRun: true, retryable: true, retryAfter: resp.Header.Get("Retry-After")}
+			}
+		}
+	}
 
 	for n, v := range resp.Header {
 		w.Header()[n] = v
@@ -434,9 +494,13 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 	flush := http.NewResponseController(w)
 	gone := false
 	broke := false
+	var bodyReader io.Reader = resp.Body
+	if len(prefix) > 0 {
+		bodyReader = io.MultiReader(bytes.NewReader(prefix), resp.Body)
+	}
 	buf := make([]byte, 32<<10)
 	for {
-		n, err := resp.Body.Read(buf)
+		n, err := bodyReader.Read(buf)
 		if n > 0 {
 			read.Write(buf[:n])
 			// A caller that has hung up gets nothing more, and the answer is still read to its end.
@@ -763,59 +827,101 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 		s.refuseGemini(w, k.Name, refusal{400, "invalid_request_error", "The model in the body does not match the model in the URL path."})
 		return
 	}
-	to, err := s.route(r.Context(), k, formatGemini, modelPart)
+	convKey, hasConv, useAffinity := conversationKey(k.ID, formatGemini, modelPart, body)
+	candidates, err := s.routes(r.Context(), k, formatGemini, modelPart, convKey, useAffinity)
 	if err != nil {
 		s.refuseGemini(w, k.Name, err)
-		return
-	}
-	if !validGeminiModelID(to.model) {
-		s.refuseGemini(w, k.Name, refusal{500, "api_error", "The routed model name is not valid."})
 		return
 	}
 	if len(k.Models) > 0 && q.picks != "" {
 		s.refuseGemini(w, k.Name, refusal{403, "permission_error", "This key is limited to certain models, so it cannot use " + q.picks + "."})
 		return
 	}
-	if to.price.free() && !k.limitsTokens() {
-		s.refuseGemini(w, k.Name, refusal{403, "permission_error", to.model + " costs nothing, so a limit in dollars never stops it. This key needs a limit in tokens to use it."})
-		return
+	type geminiCandidate struct {
+		to     route
+		req    request
+		suffix string
 	}
-	if !q.hasMaxOutput {
-		if to.outputTokenLimit <= 0 {
-			s.refuseGemini(w, k.Name, refusal{400, "invalid_request_error", "The request sets no maxOutputTokens and the model lists no outputTokenLimit, so its output cannot be bounded."})
-			return
+	var eligible []geminiCandidate
+	for i, to := range candidates {
+		if !validGeminiModelID(to.model) {
+			if i == 0 {
+				s.refuseGemini(w, k.Name, refusal{500, "api_error", "The routed model name is not valid."})
+				return
+			}
+			continue
 		}
-		q.maxOutput = max(to.outputTokenLimit, q.thinkingBudget) * q.candidateCount
-	}
-	if q.wantsImageOut {
-		q.maxOutput = max(q.maxOutput, geminiImageTokens*q.candidateCount)
+		if to.price.free() && !k.limitsTokens() {
+			if i == 0 {
+				s.refuseGemini(w, k.Name, refusal{403, "permission_error", to.model + " costs nothing, so a limit in dollars never stops it. This key needs a limit in tokens to use it."})
+				return
+			}
+			continue
+		}
+		cq := q
+		if !cq.hasMaxOutput {
+			if to.outputTokenLimit <= 0 {
+				if i == 0 {
+					s.refuseGemini(w, k.Name, refusal{400, "invalid_request_error", "The request sets no maxOutputTokens and the model lists no outputTokenLimit, so its output cannot be bounded."})
+					return
+				}
+				continue
+			}
+			cq.maxOutput = max(to.outputTokenLimit, cq.thinkingBudget) * cq.candidateCount
+		}
+		if cq.wantsImageOut {
+			cq.maxOutput = max(cq.maxOutput, geminiImageTokens*cq.candidateCount)
+		}
+		suffix := upstreamSuffix + to.model + ":" + action
+		if altSSE {
+			suffix += "?alt=sse"
+		}
+		eligible = append(eligible, geminiCandidate{to: to, req: cq, suffix: suffix})
 	}
 
-	upstreamSuffix += to.model + ":" + action
-	if altSSE {
-		upstreamSuffix += "?alt=sse"
-	}
-	dearest := to.price.dearest(q.most().promptTokens())
-	expected := q.expected()
 	kid := k.ID
-	c := call{KeyID: &kid, Format: formatGemini, ModelAsked: modelPart, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
-	var remainingUSD *usd
-	if c.ID, remainingUSD, err = s.store.hold(r.Context(), c, s.now()); err != nil {
-		s.refuseGemini(w, k.Name, err)
+	var lastHoldErr error
+	for i, cand := range eligible {
+		to, cq := cand.to, cand.req
+		canFallback := i < len(eligible)-1
+		dearest := to.price.dearest(cq.most().promptTokens())
+		expected := cq.expected()
+		c := call{KeyID: &kid, Format: formatGemini, ModelAsked: modelPart, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
+		var remainingUSD *usd
+		if c.ID, remainingUSD, err = s.store.hold(r.Context(), c, s.now()); err != nil {
+			if i == 0 {
+				s.refuseGemini(w, k.Name, err)
+				return
+			}
+			lastHoldErr = err
+			continue
+		}
+		s.running.Add(1)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), maxCall)
+		o := s.forwardAt(ctx, w, r, k.Name, cq, c, to, cand.suffix, remainingUSD, canFallback)
+		if cq.fast && !o.Fast && o.Speed == "" {
+			o.Fast = true
+			o.Speed = cq.speed
+		}
+		c.Tokens, c.Cost = cq.most().total(), dearest.cost(cq.most())
+		s.finish(ctx, c, to, o)
+		cancel()
+		s.running.Done()
+		if o.retryable {
+			s.markCooldown(to.backend.Name, o.retryAfter)
+			continue
+		}
+		if o.status >= 200 && o.status < 300 {
+			s.clearCooldown(to.backend.Name)
+			if hasConv {
+				s.setAffinity(convKey, to.backend.Name, to.model)
+			}
+		}
 		return
 	}
-	s.running.Add(1)
-	defer s.running.Done()
-
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), maxCall)
-	defer cancel()
-	o := s.forwardAt(ctx, w, r, k.Name, q, c, to, upstreamSuffix, remainingUSD)
-	if q.fast && !o.Fast && o.Speed == "" {
-		o.Fast = true
-		o.Speed = q.speed
+	if lastHoldErr != nil {
+		s.refuseGemini(w, k.Name, lastHoldErr)
 	}
-	c.Tokens, c.Cost = q.most().total(), dearest.cost(q.most())
-	s.finish(ctx, c, to, o)
 }
 
 func (s *server) serveGeminiCountTokens(w http.ResponseWriter, r *http.Request, k key, modelPart string, body []byte) {

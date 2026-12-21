@@ -22,12 +22,13 @@ Requests pass through unchanged except for the credential and model name, preser
 
 - takes calls in the formats of Anthropic Messages, OpenAI Responses, OpenAI Chat Completions, OpenAI Embeddings (`/v1/embeddings`) and Gemini (`/v1beta/models`: `generateContent`, `streamGenerateContent` with or without `alt=sse`, `countTokens`, and model listing)
 - sends each to a backend that has the model and speaks the format
+- falls back on rate limits, outages, or out-of-credit errors before any answer bytes are sent, trying the same model on other backends first and then configured fallback chains, with cooldowns and sticky conversation affinity
 - checks each backend for streamed tool calls, caching, token usage and complete call records before saving it, and again every day
-- makes keys with limits in dollars and tokens, an expiry date, and the backends and models they may use
+- makes keys with limits in dollars and tokens, an expiry date, fallback permissions, and the backends and models they may use
 - records what each call used and cost
 - serves Prometheus metrics at `/metrics`
 
-Not built: fallback chains, KDL rulesets, per-key modality and feature gating, and RPM/TPM/concurrency limits.
+Not built: KDL rulesets, per-key modality and feature gating, and RPM/TPM/concurrency limits.
 
 ## Run it
 
@@ -140,13 +141,34 @@ curl localhost:8080/api/keys -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
   "name": "interviews",
   "limits": [{"period": "day", "usd": 20}, {"period": "month", "usd": 100, "tokens": 500000000}],
   "models": ["claude-*", "gpt-*"],
+  "allow_model_fallback": false,
+  "allow_paid_fallback": false,
   "expires_at": "2027-06-30T00:00:00Z"
+}'
+```
+
+`allow_model_fallback` defaults to `true` (set to `false` to allow only same-model failover across
+backends). `allow_paid_fallback` defaults to `false` (free backends never fall back to paid backends
+unless this is `true`).
+
+Configure fallback chains keyed by `backend/model`, model name, `backend/*`, or `default` (most
+specific wins; same-model backends are tried before different models). Failed backends cool down for
+30 seconds (respecting integer `Retry-After` up to 5 minutes). Multi-turn conversations stick to the
+backend that answered earlier turns for an hour using an in-memory hash of the conversation prefix.
+
+```sh
+curl -X PUT localhost:8080/api/fallbacks -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
+  "fallbacks": {
+    "anthropic/claude-opus-5-5": ["openrouter/claude-sonnet-5-5"],
+    "default": ["claude-sonnet-5-5"]
+  }
 }'
 ```
 
 | Call | What it does |
 |---|---|
 | `GET /api/backends`, `PUT` and `DELETE /api/backends/{name}` | Lists, sets and removes backends |
+| `GET` and `PUT /api/fallbacks` | Lists and replaces fallback chains |
 | `GET` and `POST /api/keys` | Lists and makes keys |
 | `PUT /api/keys/{id}/limits` | Replaces a key's limits |
 | `DELETE /api/keys/{id}` | Revokes a key |

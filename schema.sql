@@ -20,9 +20,18 @@ CREATE TABLE IF NOT EXISTS keys (
     limits     jsonb NOT NULL,
     backends   text[] NOT NULL,
     models     text[] NOT NULL,
-    created_at timestamptz NOT NULL,
-    expires_at timestamptz,
-    revoked_at timestamptz
+    created_at           timestamptz NOT NULL,
+    expires_at           timestamptz,
+    revoked_at           timestamptz,
+    allow_model_fallback boolean NOT NULL DEFAULT true,
+    allow_paid_fallback  boolean NOT NULL DEFAULT false
+);
+ALTER TABLE keys ADD COLUMN IF NOT EXISTS allow_model_fallback boolean NOT NULL DEFAULT true;
+ALTER TABLE keys ADD COLUMN IF NOT EXISTS allow_paid_fallback boolean NOT NULL DEFAULT false;
+
+CREATE TABLE IF NOT EXISTS fallbacks (
+    match   text PRIMARY KEY,
+    targets text[] NOT NULL
 );
 
 -- One row per call. A row starts with what the call is expected to use, and gets what it did use when the
