@@ -282,6 +282,11 @@ func (r *request) readFallbacks(raw json.RawMessage) error {
 	if json.Unmarshal(raw, &entries) != nil {
 		return fmt.Errorf("fallbacks is not \"default\" or a list")
 	}
+	// Anthropic and OpenRouter allow no more. The hold grows with the square of the number, so a long list
+	// could make it overflow.
+	if len(entries) > 3 {
+		return fmt.Errorf("fallbacks has %d models, and it can have 3", len(entries))
+	}
 	for _, e := range entries {
 		entry, err := topFields(e)
 		if err != nil {

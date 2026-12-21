@@ -724,7 +724,7 @@ func TestEveryAttemptOfACallWithFallbacksIsHeld(t *testing.T) {
 			t.Errorf("%s: the call itself counts as fast", c.what)
 		}
 	}
-	for _, fields := range []string{`,"fallbacks":7`, `,"fallbacks":[{"model":"a","max_tokens":"many"}]`, `,"fallbacks":[{"model":"a","Max_Tokens":9}]`, `,"fallbacks":["a"]`} {
+	for _, fields := range []string{`,"fallbacks":7`, `,"fallbacks":[{"model":"a","max_tokens":"many"}]`, `,"fallbacks":[{"model":"a","Max_Tokens":9}]`, `,"fallbacks":["a"]`, `,"fallbacks":[{},{},{},{}]`} {
 		if _, err := readRequest(formatAnthropic, []byte(`{"model":"m","max_tokens":100`+fields+`}`)); err == nil {
 			t.Errorf("%s was accepted, and its cost cannot be held", fields)
 		}
