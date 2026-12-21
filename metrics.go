@@ -22,6 +22,8 @@ func refusalReason(kind string) string {
 	switch kind {
 	case "billing_error":
 		return "budget"
+	case "rate_limit_error":
+		return "rate_limit"
 	case "authentication_error":
 		return "auth"
 	case "permission_error":

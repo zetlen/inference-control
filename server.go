@@ -115,6 +115,7 @@ func (s *server) writeRefusal(w http.ResponseWriter, err error) refusal {
 	if !errors.As(err, &r) {
 		s.log.Error("request failed", "error", err)
 	}
+	setRetryAfter(w, err)
 	writeJSON(w, r.status, map[string]any{"type": "error", "error": map[string]string{"type": r.kind, "message": r.msg}})
 	return r
 }
@@ -132,6 +133,7 @@ func (s *server) refuseGemini(w http.ResponseWriter, keyName string, err error) 
 		s.log.Error("request failed", "error", err)
 	}
 	s.recordRefusal(keyName, r.kind)
+	setRetryAfter(w, err)
 	writeJSON(w, r.status, map[string]any{
 		"error": map[string]any{
 			"code":    r.status,
@@ -139,6 +141,15 @@ func (s *server) refuseGemini(w http.ResponseWriter, keyName string, err error) 
 			"status":  geminiErrorStatus(r.status),
 		},
 	})
+}
+
+// setRetryAfter tells a caller that is too fast when to try again. The header has whole seconds, and it
+// names the one after the time, because a call still counts at the very end of its period.
+func setRetryAfter(w http.ResponseWriter, err error) {
+	var t tooFast
+	if errors.As(err, &t) {
+		w.Header().Set("Retry-After", strconv.FormatInt(int64(t.after/time.Second)+1, 10))
+	}
 }
 
 func geminiErrorStatus(code int) string {
@@ -332,7 +343,7 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		var remainingUSD *usd
 		if c.ID, remainingUSD, err = s.store.hold(r.Context(), c, s.now()); err != nil {
 			holdErr = err
-			if to.primary || !overBudget(err) {
+			if to.primary || !overLimit(err) {
 				break
 			}
 			continue
@@ -373,7 +384,7 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		}
 		return
 	}
-	if passOn != nil && (holdErr == nil || overBudget(holdErr)) {
+	if passOn != nil && (holdErr == nil || overLimit(holdErr)) {
 		passOn()
 		return
 	}
@@ -384,10 +395,10 @@ func freeNeedsTokenLimit(model string) error {
 	return refusal{403, "permission_error", model + " costs nothing, so a limit in dollars never stops it. This key needs a limit in tokens to use it."}
 }
 
-// overBudget reports whether a hold was refused because the call could cost more than the key has left.
-func overBudget(err error) bool {
+// overLimit reports whether a hold was refused because the call does not fit in what the key has left.
+func overLimit(err error) bool {
 	var r refusal
-	return errors.As(err, &r) && r.status == http.StatusPaymentRequired
+	return errors.As(err, &r) && (r.status == http.StatusPaymentRequired || r.status == http.StatusTooManyRequests)
 }
 
 // program names the caller's software, for the record.
@@ -933,7 +944,7 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 		var remainingUSD *usd
 		if c.ID, remainingUSD, err = s.store.hold(r.Context(), c, s.now()); err != nil {
 			holdErr = err
-			if to.primary || !overBudget(err) {
+			if to.primary || !overLimit(err) {
 				break
 			}
 			continue
@@ -961,7 +972,7 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if passOn != nil && (holdErr == nil || overBudget(holdErr)) {
+	if passOn != nil && (holdErr == nil || overLimit(holdErr)) {
 		passOn()
 		return
 	}

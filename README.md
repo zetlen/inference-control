@@ -24,12 +24,12 @@ Requests pass through unchanged except for the credential and model name, preser
 - sends each to a backend that has the model and speaks the format
 - falls back on rate limits, outages, or out-of-credit errors before any answer bytes are sent, trying the same model on other backends first and then configured fallback chains, with cooldowns and sticky conversation affinity
 - checks each backend for streamed tool calls, caching, token usage and complete call records before saving it, and again every day
-- makes keys with limits in dollars and tokens, an expiry date, fallback permissions, and the backends and models they may use
+- makes keys with limits in dollars, tokens and calls, for periods from a minute to forever, and on calls at the same time, an expiry date, fallback permissions, and the backends and models they may use
 - refuses calls that use a feature the key may not use (web search, images, audio or PDFs), or that are larger than the key allows
 - records what each call used and cost
 - serves Prometheus metrics at `/metrics`
 
-Not built: KDL rulesets, and RPM/TPM/concurrency limits.
+Not built: KDL rulesets.
 
 ## Run it
 
@@ -149,9 +149,29 @@ curl localhost:8080/api/keys -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
 }'
 ```
 
-A limit's `period` is `day`, `month` or `total`, in UTC, or `hour`. An hour is always the last 60 minutes, so
-a burst cannot spend the limit twice around a reset. It counts a call until 60 minutes after the call ended,
-and `GET /v1/key` gives no reset time for it.
+A limit's `period` is `day`, `month` or `total`, in UTC, or `hour` or `minute`. An hour is always the last 60
+minutes and a minute the last 60 seconds, so a burst cannot spend the limit twice around a reset. They count
+what a call used until that long after the call ended, and `GET /v1/key` gives no reset time for them.
+
+A limit has `usd`, `tokens`, `calls`, or several of them. For requests and tokens per minute, add a limit for a
+minute:
+
+```sh
+curl -X PUT localhost:8080/api/keys/1/limits -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '[
+  {"period": "day", "usd": 20},
+  {"period": "minute", "calls": 60, "tokens": 400000}
+]'
+```
+
+- A key still needs a limit in `usd` or `tokens` for an hour or longer. The others do not bound what it spends.
+- `calls` counts the calls that began in the period. When one backend fails and another is tried, each attempt
+  counts, because each uses the quota of a backend.
+- `tokens` counts a running call as the most it could use. A call that allows an answer of 64,000 tokens
+  does not fit a limit of 60,000 tokens in a minute, however short its answer would be.
+- A call that is too fast is refused with a 429 and a `Retry-After` header. One that is larger than the whole
+  limit is refused with a 402, because it can never fit. So is every other call that is over a limit in `usd`
+  or `tokens`.
+- The key's `max_in_flight` limits its calls at the same time. It is one of the restrictions below.
 
 `allow_model_fallback` defaults to `true` (set to `false` to allow only same-model failover across
 backends). `allow_paid_fallback` defaults to `false` (free backends never fall back to paid backends
@@ -166,11 +186,12 @@ and `{}` lifts them. The key keeps its secret.
 curl -X PUT localhost:8080/api/keys/1/restrictions -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
   "block": ["web_search", "images", "audio", "pdfs"],
   "max_request_bytes": 2000000,
-  "max_output_tokens": 16000
+  "max_output_tokens": 16000,
+  "max_in_flight": 8
 }'
 ```
 
-A call that breaks a restriction is refused with a 403 that names it. The gateway never removes a tool or
+A call that breaks a restriction is refused with a 403 that names it, or for `max_in_flight` with a 429. The gateway never removes a tool or
 lowers a maximum, because the body must not change.
 
 - `images` and `audio` block both sending them and asking for them in the answer.
@@ -189,6 +210,9 @@ lowers a maximum, because the body must not change.
   Claude's web searches allows, and the answers of `fallbacks` all count. A call that sets no maximum above zero is
   refused, and so is one with the unseen parts above or with a tool that OpenRouter runs. Codex sets no maximum,
   so it cannot use a key with this restriction.
+- `max_in_flight` counts the calls that are running. When the gateway is killed in the middle of a call, nobody
+  records its end. It then takes up room here for 31 minutes after it began, and its tokens count against a limit for
+  a minute for an hour.
 
 Configure fallback chains keyed by `backend/model`, model name, `backend/*`, or `default` (most
 specific wins; same-model backends are tried before different models). Failed backends cool down for
@@ -228,7 +252,7 @@ missing or wrong. It makes no calls to AI backends and responds with
 | `inference_control_calls_total` | counter | `backend`, `format`, `key`, `status` | Settled calls from Postgres (`key=""` for backend check calls) |
 | `inference_control_tokens_total` | counter | `backend`, `format`, `key`, `kind` | Settled tokens by `kind` (`input`, `cache_read`, `cache_write`, `cache_write_1h`, `output`) |
 | `inference_control_cost_usd_total` | counter | `backend`, `format`, `key`, `estimated` | Settled cost in USD, split by whether the cost is estimated (`true` or `false`) |
-| `inference_control_refusals_total` | counter | `key`, `reason` | In-memory count of gateway refusals (`budget`, `auth`, `permission`, `invalid_request`, `not_found`, `backend_error`) |
+| `inference_control_refusals_total` | counter | `key`, `reason` | In-memory count of gateway refusals (`budget`, `rate_limit`, `auth`, `permission`, `invalid_request`, `not_found`, `backend_error`) |
 | `inference_control_backend_check_ok` | gauge | `backend` | `1` when the latest backend check succeeded, `0` when it failed |
 | `inference_control_backend_check_timestamp_seconds` | gauge | `backend` | Unix timestamp in seconds of the latest backend check |
 
@@ -253,7 +277,7 @@ Callers can inspect their own key and calls with the same key:
 
 | Call | What it does |
 |---|---|
-| `GET /v1/key` | Returns the key's id, name, limits with spent/remaining amounts and reset times, and minimum `remaining_usd` (counting in-flight holds as spent) |
+| `GET /v1/key` | Returns the key's id, name, limits with spent/remaining dollars, tokens and calls and reset times, and minimum `remaining_usd` (counting in-flight holds as spent) |
 | `GET /v1/calls?limit=&before=` | Lists the key's call records, newest first, in the same shape as `GET /api/calls` |
 | `GET /v1/calls/{id}` | Returns one settled call record belonging to the key, or 404 until the call has settled |
 
