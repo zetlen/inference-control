@@ -18,10 +18,18 @@ const (
 	pathCount     = "/v1beta/models/gemini-helium:countTokens"
 )
 
-// restrictedKey makes a key with the restrictions given and room for any call of these tests.
-func restrictedKey(x *setup, restrictions string) string {
+// addRules adds to the rules that the gateway has, because keys may refer to them.
+func (x *setup) addRules(kdl string) {
 	x.t.Helper()
-	return x.key(`{"name":"restricted","limits":[{"period":"total","usd":1000,"tokens":1000000000}],"restrictions":` + restrictions + `}`)
+	x.admin("PUT", "/api/rules", x.admin("GET", "/api/rules", "", 200)+"\n"+kdl, 200)
+}
+
+// restrictedKey makes a key whose rules are the lines given, and that has room for any call of these tests.
+func restrictedKey(x *setup, lines string) string {
+	x.t.Helper()
+	name := fmt.Sprintf("set-%d", len(x.admin("GET", "/api/rules", "", 200)))
+	x.addRules(fmt.Sprintf("rules %s {\n%s\n}", name, lines))
+	return x.key(`{"name":"restricted","limits":[{"period":"total","usd":1000,"tokens":1000000000}],"rules":"` + name + `"}`)
 }
 
 func startWithGoogle(t *testing.T, h http.HandlerFunc) (*setup, *fakeGoogle) {
@@ -67,7 +75,7 @@ func TestABlockedFeatureIsRefusedInEveryFormItTakes(t *testing.T) {
 	x, _ := startWithGoogle(t, answer)
 	keys := map[string]string{}
 	for _, f := range features {
-		keys[f] = restrictedKey(x, `{"block":["`+f+`"]}`)
+		keys[f] = restrictedKey(x, "block "+f)
 	}
 	for _, c := range []struct {
 		what, path, body string
@@ -191,7 +199,7 @@ func TestABlockedFeatureIsRefusedInAModelThatHasItByItself(t *testing.T) {
 	putOpenRouterBackend(x, back.server.URL, paidPrice, 0)
 	body := func(model string) string { return strings.Replace(opus, "claude-opus-5-5", model, 1) }
 
-	open := restrictedKey(x, `{}`)
+	open := x.key(`{"name":"open","limits":[{"period":"total","usd":1000,"tokens":1000000000}]}`)
 	for model, uses := range map[string][]string{
 		"claude-opus-5-5":             nil,
 		"perplexity/sonar":            {featureWebSearch},
@@ -204,7 +212,7 @@ func TestABlockedFeatureIsRefusedInAModelThatHasItByItself(t *testing.T) {
 			t.Errorf("%s with nothing blocked: got %d %s", model, resp.StatusCode, b)
 		}
 		for _, f := range features {
-			k := restrictedKey(x, `{"block":["`+f+`"]}`)
+			k := restrictedKey(x, "block "+f)
 			blocked := slices.Contains(uses, f)
 			if resp, b := x.do("POST", pathMessages, k, body(model)); (resp.StatusCode == 403) != blocked {
 				t.Errorf("%s with %s blocked: got %d %s", model, f, resp.StatusCode, b)
@@ -222,18 +230,18 @@ func TestABlockedFeatureIsRefusedInAModelThatHasItByItself(t *testing.T) {
 		}
 	}
 
-	x.admin("PUT", "/api/fallbacks", `{"fallbacks":{"claude-opus-5-5":["perplexity/sonar"]}}`, 200)
+	x.addRules(`fallback claude-opus-5-5 { try "perplexity/sonar" }`)
 	down.Store(true)
 	back.reset()
-	if resp, b := x.do("POST", pathMessages, restrictedKey(x, `{"block":["web_search"]}`), opus); resp.StatusCode != 429 || len(back.recorded()) != 1 {
+	if resp, b := x.do("POST", pathMessages, restrictedKey(x, "block web_search"), opus); resp.StatusCode != 429 || len(back.recorded()) != 1 {
 		t.Errorf("a fallback to a model that searches: got %d %s after %d calls, want the first backend's 429", resp.StatusCode, b, len(back.recorded()))
 	}
 }
 
 func TestACallLargerThanItsKeyAllowsIsRefused(t *testing.T) {
 	x, _ := startWithGoogle(t, answer)
-	small := restrictedKey(x, fmt.Sprintf(`{"max_request_bytes":%d}`, len(opus)))
-	short := restrictedKey(x, `{"max_output_tokens":100}`)
+	small := restrictedKey(x, fmt.Sprintf("max-request-bytes %d", len(opus)))
+	short := restrictedKey(x, "max-output-tokens 100")
 	const gem = `{"contents":[{"parts":[{"text":"hi"}]}]`
 	for _, c := range []struct {
 		what, path, key, body string
@@ -272,42 +280,15 @@ func TestAnEmbeddingCallObeysItsKeysRestrictions(t *testing.T) {
 	x := startEmbeddingsGateway(t)
 	fb := newFakeEmbeddingsBackend(t, nil)
 	x.admin("PUT", "/api/backends/openrouter", `{"base_url":"`+fb.server.URL+`","credential_env":"IC_CREDENTIAL_OPENROUTER","formats":["embeddings"],"check_models":{"embeddings":"text-embedding-3-small"},"estimate":{"input":10,"output":50}}`, 200)
-	k := restrictedKey(x, `{"block":["images"],"max_output_tokens":1}`)
+	k := restrictedKey(x, "block images; max-output-tokens 1")
 	if resp, b := x.do("POST", "/v1/embeddings", k, `{"model":"text-embedding-3-small","input":"hi"}`); resp.StatusCode != 200 {
 		t.Errorf("text: got %d %s", resp.StatusCode, b)
 	}
 	if resp, b := x.do("POST", "/v1/embeddings", k, `{"model":"text-embedding-3-small","input":[{"content":[{"type":"image_url","image_url":{"url":"https://x/y.png"}}]}]}`); resp.StatusCode != 403 {
 		t.Errorf("an image: got %d %s, want 403", resp.StatusCode, b)
 	}
-	pdfless := restrictedKey(x, `{"block":["pdfs"]}`)
+	pdfless := restrictedKey(x, "block pdfs")
 	if resp, b := x.do("POST", "/v1/embeddings", pdfless, `{"model":"text-embedding-3-small","input":[{"content":[{"type":"input_file","input_file":{"data":"data:application/pdf;base64,JVBERi0x"}}]}]}`); resp.StatusCode != 403 {
 		t.Errorf("a PDF: got %d %s, want 403", resp.StatusCode, b)
 	}
-}
-
-func TestAnAdministratorChangesAKeysRestrictions(t *testing.T) {
-	x := start(t, answer)
-	k := x.key(roomy)
-	const searching = `{"model":"gpt-6.1-terra","tools":[{"type":"web_search"}],"input":"hi"}`
-	path := fmt.Sprintf("/api/keys/%d/restrictions", tokKeyID(t, x, k))
-	expect := func(what string, want int) {
-		t.Helper()
-		if resp, b := x.do("POST", pathResponses, k, searching); resp.StatusCode != want {
-			t.Errorf("%s: got %d %s, want %d", what, resp.StatusCode, b, want)
-		}
-	}
-	expect("a key with no restrictions", 200)
-	x.admin("PUT", path, `{"block":["web_search"]}`, 200)
-	expect("the same key after web search is blocked", 403)
-	if list := x.admin("GET", "/api/keys", "", 200); !strings.Contains(list, `"restrictions":{"block":["web_search"]}`) {
-		t.Errorf("the list of keys is %s", list)
-	}
-	for _, body := range []string{`{"block":["web_serach"]}`, `{"blocks":["images"]}`, `{"max_output_tokens":0}`, `{"max_request_bytes":-1}`} {
-		x.admin("PUT", path, body, 400)
-		x.admin("POST", "/api/keys", `{"name":"wrong","limits":[{"period":"day","usd":5}],"restrictions":`+body+`}`, 400)
-	}
-	expect("the same key after changes that were refused", 403)
-	x.admin("PUT", path, `{}`, 200)
-	expect("the same key after its restrictions are lifted", 200)
-	x.admin("PUT", "/api/keys/999999/restrictions", `{}`, 404)
 }

@@ -13,6 +13,19 @@ CREATE TABLE IF NOT EXISTS backends (
     check_error    text NOT NULL DEFAULT ''
 );
 
+-- The rules as the administrator wrote them, in one row, with the chains read from them.
+CREATE TABLE IF NOT EXISTS rules (
+    one       boolean PRIMARY KEY DEFAULT true CHECK (one),
+    kdl       text NOT NULL,
+    fallbacks jsonb NOT NULL
+);
+
+-- The named sets of restrictions in the rules. A key refers to one, so one in use cannot be removed.
+CREATE TABLE IF NOT EXISTS rule_sets (
+    name         text PRIMARY KEY,
+    restrictions jsonb NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS keys (
     id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     name       text NOT NULL,
@@ -25,16 +38,14 @@ CREATE TABLE IF NOT EXISTS keys (
     revoked_at           timestamptz,
     allow_model_fallback boolean NOT NULL DEFAULT true,
     allow_paid_fallback  boolean NOT NULL DEFAULT false,
-    restrictions         jsonb NOT NULL DEFAULT '{}'
+    rules                text REFERENCES rule_sets
 );
 ALTER TABLE keys ADD COLUMN IF NOT EXISTS allow_model_fallback boolean NOT NULL DEFAULT true;
 ALTER TABLE keys ADD COLUMN IF NOT EXISTS allow_paid_fallback boolean NOT NULL DEFAULT false;
-ALTER TABLE keys ADD COLUMN IF NOT EXISTS restrictions jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE keys ADD COLUMN IF NOT EXISTS rules text REFERENCES rule_sets;
+ALTER TABLE keys DROP COLUMN IF EXISTS restrictions;
 
-CREATE TABLE IF NOT EXISTS fallbacks (
-    match   text PRIMARY KEY,
-    targets text[] NOT NULL
-);
+DROP TABLE IF EXISTS fallbacks;
 
 -- One row per call. A row starts with the most the call could use, and gets what it did use when the
 -- call ends. A call whose end is never seen, such as one running when the program stops, keeps counting

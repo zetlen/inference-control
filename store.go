@@ -117,7 +117,8 @@ type key struct {
 	RevokedAt          *time.Time   `json:"revoked_at"`
 	AllowModelFallback bool         `json:"allow_model_fallback"`
 	AllowPaidFallback  bool         `json:"allow_paid_fallback"`
-	Restrictions       restrictions `json:"restrictions"`
+	Rules              *string      `json:"rules"` // the named set that Restrictions come from
+	Restrictions       restrictions `json:"-"`
 }
 
 // limitsTokens reports whether a budget in tokens bounds the key's use of a model that costs nothing.
@@ -130,10 +131,10 @@ func (k key) limitsTokens() bool {
 	return false
 }
 
-const keyColumns = "id, name, limits, backends, models, created_at, expires_at, revoked_at, allow_model_fallback, allow_paid_fallback, restrictions"
+const keyColumns = "id, name, limits, backends, models, created_at, expires_at, revoked_at, allow_model_fallback, allow_paid_fallback, rules, coalesce((SELECT restrictions FROM rule_sets s WHERE s.name = rules), '{}')"
 
 func scanKey(row pgx.CollectableRow) (k key, err error) {
-	err = row.Scan(&k.ID, &k.Name, &k.Limits, &k.Backends, &k.Models, &k.CreatedAt, &k.ExpiresAt, &k.RevokedAt, &k.AllowModelFallback, &k.AllowPaidFallback, &k.Restrictions)
+	err = row.Scan(&k.ID, &k.Name, &k.Limits, &k.Backends, &k.Models, &k.CreatedAt, &k.ExpiresAt, &k.RevokedAt, &k.AllowModelFallback, &k.AllowPaidFallback, &k.Rules, &k.Restrictions)
 	return
 }
 
@@ -144,9 +145,9 @@ func (s *store) mint(ctx context.Context, k key) (key, string, error) {
 	b := make([]byte, 32)
 	rand.Read(b)
 	secret := "ic-" + hex.EncodeToString(b)
-	rows, _ := s.db.Query(ctx, `INSERT INTO keys (name, hash, limits, backends, models, created_at, expires_at, allow_model_fallback, allow_paid_fallback, restrictions)
+	rows, _ := s.db.Query(ctx, `INSERT INTO keys (name, hash, limits, backends, models, created_at, expires_at, allow_model_fallback, allow_paid_fallback, rules)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING `+keyColumns,
-		k.Name, hashOf(secret), k.Limits, k.Backends, k.Models, k.CreatedAt, k.ExpiresAt, k.AllowModelFallback, k.AllowPaidFallback, k.Restrictions)
+		k.Name, hashOf(secret), k.Limits, k.Backends, k.Models, k.CreatedAt, k.ExpiresAt, k.AllowModelFallback, k.AllowPaidFallback, k.Rules)
 	made, err := pgx.CollectExactlyOneRow(rows, scanKey)
 	return made, secret, err
 }
@@ -161,9 +162,10 @@ func (s *store) keyBySecret(ctx context.Context, secret string) (key, error) {
 	return pgx.CollectExactlyOneRow(rows, scanKey)
 }
 
-// revoke reports whether there is such a key. Revoking twice keeps the first time.
+// revoke reports whether there is such a key. Revoking twice keeps the first time. The key lets go of its
+// rules, so that they can be removed.
 func (s *store) revoke(ctx context.Context, id int64, now time.Time) (bool, error) {
-	t, err := s.db.Exec(ctx, "UPDATE keys SET revoked_at = coalesce(revoked_at, $2) WHERE id = $1", id, now)
+	t, err := s.db.Exec(ctx, "UPDATE keys SET revoked_at = coalesce(revoked_at, $2), rules = NULL WHERE id = $1", id, now)
 	return t.RowsAffected() == 1, err
 }
 
@@ -172,8 +174,8 @@ func (s *store) setLimits(ctx context.Context, id int64, l []limit) (bool, error
 	return t.RowsAffected() == 1, err
 }
 
-func (s *store) setRestrictions(ctx context.Context, id int64, r restrictions) (bool, error) {
-	t, err := s.db.Exec(ctx, "UPDATE keys SET restrictions = $2 WHERE id = $1", id, r)
+func (s *store) setKeyRules(ctx context.Context, id int64, name *string) (bool, error) {
+	t, err := s.db.Exec(ctx, "UPDATE keys SET rules = $2 WHERE id = $1", id, name)
 	return t.RowsAffected() == 1, err
 }
 
@@ -220,37 +222,44 @@ func (s *store) deleteBackend(ctx context.Context, name string) (bool, error) {
 	return t.RowsAffected() == 1, err
 }
 
-func (s *store) fallbacks(ctx context.Context) (map[string][]string, error) {
-	rows, err := s.db.Query(ctx, "SELECT match, targets FROM fallbacks")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	chains := map[string][]string{}
-	for rows.Next() {
-		var match string
-		var targets []string
-		if err := rows.Scan(&match, &targets); err != nil {
-			return nil, err
-		}
-		chains[match] = targets
-	}
-	return chains, rows.Err()
+// rulesText returns the rules as the administrator wrote them.
+func (s *store) rulesText(ctx context.Context) (text string, err error) {
+	err = s.db.QueryRow(ctx, "SELECT coalesce((SELECT kdl FROM rules), '')").Scan(&text)
+	return
 }
 
-func (s *store) setFallbacks(ctx context.Context, chains map[string][]string) error {
+func (s *store) fallbacks(ctx context.Context) (chains map[string][]string, err error) {
+	err = s.db.QueryRow(ctx, "SELECT coalesce((SELECT fallbacks FROM rules), '{}')").Scan(&chains)
+	return
+}
+
+// setRules replaces all rules. It refuses to remove a set that a key refers to, because the key would then
+// be restricted by nothing.
+func (s *store) setRules(ctx context.Context, text string, r rules) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, "DELETE FROM fallbacks"); err != nil {
+	if _, err := tx.Exec(ctx, "INSERT INTO rules (kdl, fallbacks) VALUES ($1, $2) ON CONFLICT (one) DO UPDATE SET kdl = $1, fallbacks = $2", text, r.Fallbacks); err != nil {
 		return err
 	}
-	for match, targets := range chains {
-		if _, err := tx.Exec(ctx, "INSERT INTO fallbacks (match, targets) VALUES ($1, $2)", match, targets); err != nil {
+	names := []string{}
+	for name, set := range r.Sets {
+		names = append(names, name)
+		if _, err := tx.Exec(ctx, "INSERT INTO rule_sets (name, restrictions) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET restrictions = $2", name, set); err != nil {
 			return err
 		}
+	}
+	var used string
+	if err := tx.QueryRow(ctx, "SELECT coalesce(string_agg(format('%s (key %s)', rules, id), ', ' ORDER BY id), '') FROM keys WHERE rules IS NOT NULL AND rules <> ALL ($1)", names).Scan(&used); err != nil {
+		return err
+	}
+	if used != "" {
+		return bad("Keys refer to rules that these do not have: %s. Give those keys other rules first.", used)
+	}
+	if _, err := tx.Exec(ctx, "DELETE FROM rule_sets WHERE name <> ALL ($1)", names); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }
@@ -360,7 +369,7 @@ func (s *store) hold(ctx context.Context, c call, now time.Time) (int64, *usd, e
 			return 0, nil, err
 		}
 		if running >= *most {
-			return 0, nil, slowDown(retryInFlight, "This key has as many calls running as its max_in_flight of %d allows. Try again when one has ended.", *most)
+			return 0, nil, slowDown(retryInFlight, "This key has as many calls running as its max-in-flight of %d allows. Try again when one has ended.", *most)
 		}
 	}
 	var remainingUSD *usd

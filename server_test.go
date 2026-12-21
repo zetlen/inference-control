@@ -673,7 +673,7 @@ func TestCallsSentAtOnceCannotPassALimitTogether(t *testing.T) {
 		{"tokens", `"limits":[{"period":"total","tokens":200}]`, 402},
 		{"tokens in a minute", `"limits":[{"period":"day","usd":9},{"period":"minute","tokens":200}]`, 429},
 		{"calls in a minute", `"limits":[{"period":"day","usd":9},{"period":"minute","calls":1}]`, 429},
-		{"calls at once", `"limits":[{"period":"day","usd":9}],"restrictions":{"max_in_flight":1}`, 429},
+		{"calls at once", `"limits":[{"period":"day","usd":9}],"rules":"single"`, 429},
 	} {
 		t.Run(c.what, func(t *testing.T) {
 			release := make(chan struct{})
@@ -681,6 +681,7 @@ func TestCallsSentAtOnceCannotPassALimitTogether(t *testing.T) {
 				<-release
 				answer(w, r)
 			})
+			x.addRules("rules single { max-in-flight 1 }")
 			status := sendTogether(x, x.key(`{"name":"tight",`+c.limits+`}`), n)
 			// The call that got through runs until the others are refused, so its room does not come back early.
 			for range n - 1 {
@@ -1159,8 +1160,8 @@ func TestAKeyIsNotMadeWithoutALimitThatHolds(t *testing.T) {
 		`{"name":"calls below zero","limits":[{"period":"day","usd":5,"calls":-5}]}`,
 		`{"name":"only calls","limits":[{"period":"day","calls":5}]}`,
 		`{"name":"only a minute","limits":[{"period":"minute","usd":5,"tokens":5}]}`,
-		`{"name":"no calls at once","limits":[{"period":"day","usd":5}],"restrictions":{"max_in_flight":0}}`,
 		`{"name":"no such period","limits":[{"period":"fortnight","usd":5}]}`,
+		`{"name":"no such rules","limits":[{"period":"day","usd":5}],"rules":"nowhere"}`,
 		`{"name":"no such backend","limits":[{"period":"day","usd":5}],"backends":["nowhere"]}`,
 	} {
 		x.admin("POST", "/api/keys", body, 400)
