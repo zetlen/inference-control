@@ -257,10 +257,9 @@ func (s *store) hold(ctx context.Context, c call, now time.Time) (int64, *usd, e
 			if int64(*l.USD)-cost < int64(c.Cost) {
 				return 0, nil, refusal{402, "billing_error", fmt.Sprintf("This call could cost $%s, and the key has $%s left of its $%s limit (%s). %s A lower max output lowers what the call could cost.", c.Cost, max(*l.USD-usd(cost), 0), *l.USD, l.Period, reset)}
 			}
-			rem := max(usd(int64(*l.USD)-cost)-c.Cost, 0)
+			rem := usd(int64(*l.USD)-cost) - c.Cost
 			if remainingUSD == nil || rem < *remainingUSD {
-				v := rem
-				remainingUSD = &v
+				remainingUSD = &rem
 			}
 		}
 		if l.Tokens != nil && *l.Tokens-tokens < c.Tokens {
