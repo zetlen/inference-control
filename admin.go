@@ -116,8 +116,8 @@ func checkLimits(limits []limit) error {
 		return bad("A key needs at least one limit.")
 	}
 	for _, l := range limits {
-		if !contains([]string{"day", "month", "total"}, l.Period) {
-			return bad("%q is not a period. Use day, month or total.", l.Period)
+		if !contains([]string{"hour", "day", "month", "total"}, l.Period) {
+			return bad("%q is not a period. Use hour, day, month or total.", l.Period)
 		}
 		if l.USD == nil && l.Tokens == nil {
 			return bad("The %s limit has no amount. Set usd, tokens or both.", l.Period)

@@ -33,21 +33,45 @@ func openStore(ctx context.Context, url string) (*store, error) {
 
 // limit is the most a key may use in a period. A nil amount is not limited.
 type limit struct {
-	Period string `json:"period"` // day, month or total, in UTC
+	Period string `json:"period"` // hour (the last 60 minutes), or day, month or total in UTC
 	USD    *usd   `json:"usd,omitempty"`
 	Tokens *int64 `json:"tokens,omitempty"`
 }
 
-// window is when the limit's current period began and when it ends. A total never ends.
+// window is when the limit's current period began and when it ends. A total never ends, and an hour has
+// no end because it moves with the clock.
 func (l limit) window(now time.Time) (from, to time.Time) {
 	y, m, d := now.UTC().Date()
 	switch l.Period {
+	case "hour":
+		return now.Add(-time.Hour), time.Time{}
 	case "day":
 		return time.Date(y, m, d, 0, 0, 0, 0, time.UTC), time.Date(y, m, d+1, 0, 0, 0, 0, time.UTC)
 	case "month":
 		return time.Date(y, m, 1, 0, 0, 0, 0, time.UTC), time.Date(y, m+1, 1, 0, 0, 0, 0, time.UTC)
 	}
 	return time.Time{}, time.Time{}
+}
+
+// used is what the key's calls count against the limit now, held amounts included. An hour also counts a
+// call that began before it and ran into it, because the call may have spent its cost within the hour.
+// For an hour, frees is when the first finished call stops counting, or nil when none has finished.
+func (l limit) used(ctx context.Context, tx pgx.Tx, keyID int64, now time.Time) (tokens, cost int64, frees *time.Time, err error) {
+	from, _ := l.window(now)
+	began := from
+	if l.Period == "hour" {
+		// No call runs longer than maxCall, so an older one has ended or its end was never seen. Twice that
+		// leaves room for the time it takes to record an end.
+		began = from.Add(-2 * maxCall)
+	}
+	var ended *time.Time
+	err = tx.QueryRow(ctx, `SELECT coalesce(sum(tokens), 0)::bigint, coalesce(sum(cost_nano), 0)::bigint, min(ended_at) FILTER (WHERE tokens > 0 OR cost_nano > 0)
+		FROM calls WHERE key_id = $1 AND started_at >= $2 AND (ended_at IS NULL OR ended_at >= $3)`, keyID, began, from).Scan(&tokens, &cost, &ended)
+	if l.Period == "hour" && ended != nil {
+		t := ended.Add(time.Hour).UTC()
+		frees = &t
+	}
+	return
 }
 
 type key struct {
@@ -280,14 +304,19 @@ func (s *store) hold(ctx context.Context, c call, now time.Time) (int64, *usd, e
 	}
 	var remainingUSD *usd
 	for _, l := range k.Limits {
-		from, to := l.window(now)
 		// ponytail: adds up the key's calls each time; keep running totals if a key makes millions in a period.
-		var tokens, cost int64
-		if err := tx.QueryRow(ctx, "SELECT coalesce(sum(tokens), 0)::bigint, coalesce(sum(cost_nano), 0)::bigint FROM calls WHERE key_id = $1 AND started_at >= $2", k.ID, from).Scan(&tokens, &cost); err != nil {
+		tokens, cost, frees, err := l.used(ctx, tx, k.ID, now)
+		if err != nil {
 			return 0, nil, err
 		}
+		_, to := l.window(now)
 		reset := "This limit does not reset."
-		if !to.IsZero() {
+		switch {
+		case frees != nil:
+			reset = "It counts the last 60 minutes, and room starts to come back at " + frees.Format(time.RFC3339) + "."
+		case l.Period == "hour":
+			reset = "It counts the last 60 minutes."
+		case !to.IsZero():
 			reset = "It resets at " + to.Format(time.RFC3339) + "."
 		}
 		if l.USD != nil {
@@ -406,9 +435,9 @@ func (s *store) keyStatus(ctx context.Context, k key, now time.Time) (keyStatus,
 		Limits: make([]keyLimitStatus, 0, len(k.Limits)),
 	}
 	for _, l := range k.Limits {
-		from, to := l.window(now)
-		var tokens, cost int64
-		if err := tx.QueryRow(ctx, "SELECT coalesce(sum(tokens), 0)::bigint, coalesce(sum(cost_nano), 0)::bigint FROM calls WHERE key_id = $1 AND started_at >= $2", k.ID, from).Scan(&tokens, &cost); err != nil {
+		_, to := l.window(now)
+		tokens, cost, _, err := l.used(ctx, tx, k.ID, now)
+		if err != nil {
 			return keyStatus{}, err
 		}
 		ls := keyLimitStatus{Period: l.Period}

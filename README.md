@@ -148,6 +148,10 @@ curl localhost:8080/api/keys -H "Authorization: Bearer $IC_ADMIN_TOKEN" -d '{
 }'
 ```
 
+A limit's `period` is `day`, `month` or `total`, in UTC, or `hour`. An hour is always the last 60 minutes, so
+a burst cannot spend the limit twice around a reset. It counts a call until 60 minutes after the call ended,
+and `GET /v1/key` gives no reset time for it.
+
 `allow_model_fallback` defaults to `true` (set to `false` to allow only same-model failover across
 backends). `allow_paid_fallback` defaults to `false` (free backends never fall back to paid backends
 unless this is `true`). When a free backend comes first and its model list cannot be read, such as after a
