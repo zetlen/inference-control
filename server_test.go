@@ -705,6 +705,7 @@ func TestEveryWebSearchACallAllowsIsHeld(t *testing.T) {
 		{"a high limit", formatResponses, `"tools":[{"type":"web_search"}],"max_tool_calls":100`, 100},
 		{"two tools that share a limit", formatResponses, `"tools":[{"type":"web_search"},{"type":"openrouter:web_search"}],"max_tool_calls":4`, 4},
 		{"a tool sent in the input", formatResponses, `"input":[{"type":"additional_tools","role":"developer","tools":[{"type":"web_search"}]}]`, uncappedSearches},
+		{"a tool that a tool search found", formatResponses, `"input":[{"type":"tool_search_output","call_id":"c","tools":[{"type":"web_search"}]}]`, uncappedSearches},
 		{"OpenRouter's tool", formatChat, `"tools":[{"type":"openrouter:web_search","parameters":{"max_uses":3}}]`, 3},
 		{"OpenRouter's tool with no limit", formatChat, `"tools":[{"type":"openrouter:web_search"}]`, uncappedSearches},
 		{"OpenRouter's tool in Messages", formatAnthropic, `"tools":[{"type":"openrouter:web_search","parameters":{"max_uses":3}}]`, 3},

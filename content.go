@@ -541,13 +541,13 @@ func openAISearches(fields map[string]field) int64 {
 		}
 	}
 	searches := toolSearches(fields["tools"].raw, most)
-	// Codex can send its tools as an item of the input.
+	// Codex can send its tools as an item of the input, and a tool search can add the tools it found.
 	var items []json.RawMessage
 	if first(fields["input"].raw) == '[' {
 		json.Unmarshal(fields["input"].raw, &items)
 	}
 	for _, it := range items {
-		if item, err := topFields(it); err == nil && text(item["type"].raw) == "additional_tools" {
+		if item, err := topFields(it); err == nil {
 			searches += toolSearches(item["tools"].raw, most)
 		}
 	}
