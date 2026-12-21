@@ -235,7 +235,7 @@ have no output tokens and hold only for the input body and any linked images, se
 at one token for each byte of text, each image at 5,000 tokens for a Claude or Gemini model and 50,000 for any
 other, the longest answer it allows (or the model's `outputTokenLimit` on Gemini when `maxOutputTokens` is
 omitted), the one-hour cache write price, any prompt-size price tier the request could reach, `candidateCount`, audio/image rates,
-service tiers, and billed server tool fees. On Anthropic (where the backend does not report costs),
+service tiers, and billed server tool fees. A call with `fallbacks` holds for every model it lists, because each one that starts to answer is billed. On Anthropic (where the backend does not report costs),
 `web_fetch` and `code_execution` are refused because their token or container costs cannot be bounded;
 `web_search` requires `max_uses` and holds the per-search fee plus `1 + max_uses` output turns, though
 search result input tokens cannot be bounded ahead of time and can overshoot the hold until the call
