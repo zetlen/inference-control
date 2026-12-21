@@ -13,8 +13,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2132,4 +2134,86 @@ func tokKeyID(t *testing.T, x *setup, secret string) int64 {
 	var k struct{ ID int64 }
 	json.Unmarshal([]byte(x.doBody("GET", "/v1/key", secret)), &k)
 	return k.ID
+}
+
+func TestAnErrorThatMayFollowBilledWorkCountsTheMost(t *testing.T) {
+	status := 0
+	x := start(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.WriteHeader(status)
+		io.WriteString(w, `{"error":{"message":"no use reported"}}`)
+	})
+	k := x.key(roomy)
+	for _, status = range []int{408, 500, 504} {
+		if resp, b := x.do("POST", "/v1/messages", k, opus); resp.StatusCode != status {
+			t.Fatalf("backend status %d: got %d %s", status, resp.StatusCode, b)
+		}
+		if c := x.calls()[0]; c.Status != status || c.CostSource != costHeld || c.Cost <= 0 || c.Tokens <= 0 {
+			t.Errorf("backend status %d recorded %+v, want the most it could use", status, c)
+		}
+	}
+}
+
+func TestABackendThatCannotListItsModelsIsLeftAloneForAWhile(t *testing.T) {
+	x := start(t, answer)
+	var down atomic.Bool
+	var asked atomic.Int32
+	fc := newFakeChecks()
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			fc.ServeHTTP(w, r)
+			return
+		}
+		if down.Load() {
+			asked.Add(1)
+			w.WriteHeader(503)
+			return
+		}
+		io.WriteString(w, `{"data":[{"id":"claude-opus-5-5"},{"id":"only-here"}],"has_more":false}`)
+	}))
+	defer other.Close()
+	x.admin("PUT", "/api/backends/other", `{"base_url":"`+other.URL+`","credential_env":"IC_CREDENTIAL_ANTHROPIC","formats":["anthropic"],"check_models":{"anthropic":"claude-opus-5-5"},"estimate":{"input":5,"output":25},"position":1}`, 200)
+	b, err := x.s.store.backends(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(b, func(b backend) bool { return b.Name == "other" })
+
+	// A caller that has hung up does not make the backend look down.
+	gone, hangUp := context.WithCancel(context.Background())
+	hangUp()
+	x.pass(2 * time.Hour)
+	if _, err := x.s.modelsOf(gone, b[i], time.Hour); err != nil {
+		t.Fatalf("listing for a caller that hung up: %v", err)
+	}
+
+	down.Store(true)
+	x.pass(2 * time.Hour)
+	for range 3 {
+		models, err := x.s.modelsOf(context.Background(), b[i], time.Hour)
+		if err != nil || len(models) != 2 {
+			t.Fatalf("got %v %v, want the last known list", models, err)
+		}
+	}
+	if n := asked.Load(); n != 1 {
+		t.Fatalf("the failing backend was asked %d times, want 1", n)
+	}
+	x.pass(listRetry)
+	x.s.modelsOf(context.Background(), b[i], time.Hour)
+	if n := asked.Load(); n != 2 {
+		t.Fatalf("after the wait the backend had been asked %d times, want 2", n)
+	}
+
+	// With no list at all, as after a restart, the failure itself is remembered.
+	x.s.mu.Lock()
+	delete(x.s.lists, "other")
+	x.s.mu.Unlock()
+	for range 2 {
+		if _, err := x.s.modelsOf(context.Background(), b[i], time.Hour); err == nil {
+			t.Fatal("got a list from a backend that never answered")
+		}
+	}
+	if n := asked.Load(); n != 3 {
+		t.Fatalf("the backend with no list had been asked %d times, want 3", n)
+	}
 }
