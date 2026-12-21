@@ -227,6 +227,11 @@ func TestEmbeddingsPassthroughAndModelDiscovery(t *testing.T) {
 	if callResp.Header.Get("X-Inference-Backend") != "openrouter" || callResp.Header.Get("X-Inference-Model") != "openai/text-embedding-3-small" || callResp.Header.Get("X-Inference-Control-Call") == "" {
 		t.Errorf("missing X-Inference headers: %v", callResp.Header)
 	}
+	if remHdr := callResp.Header.Get("X-Inference-Control-Remaining-USD"); remHdr == "" {
+		t.Errorf("missing X-Inference-Control-Remaining-USD header: %v", callResp.Header)
+	} else if _, err := parseUSD(remHdr); err != nil {
+		t.Errorf("bad X-Inference-Control-Remaining-USD %q: %v", remHdr, err)
+	}
 }
 
 func TestEmbeddingsCostPrecedenceAndRecording(t *testing.T) {

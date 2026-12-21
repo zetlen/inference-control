@@ -1107,6 +1107,11 @@ func TestGeminiCallHeaderInAllModes(t *testing.T) {
 		if callID == "" {
 			t.Fatalf("%s missing X-Inference-Control-Call header", path)
 		}
+		if remHdr := resp.Header.Get("X-Inference-Control-Remaining-USD"); remHdr == "" {
+			t.Fatalf("%s missing X-Inference-Control-Remaining-USD header", path)
+		} else if _, err := parseUSD(remHdr); err != nil {
+			t.Fatalf("%s bad X-Inference-Control-Remaining-USD %q: %v", path, remHdr, err)
+		}
 		x.s.running.Wait()
 		gotResp, gotBody := x.do("GET", "/v1/calls/"+callID, k, "")
 		if gotResp.StatusCode != 200 {

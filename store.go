@@ -224,46 +224,59 @@ type refusal struct {
 func (r refusal) Error() string { return r.msg }
 
 // hold checks the key and starts the call's record with the most the call can use. The key's row stays
-// locked in between, so calls that start together cannot each see the same room under a limit.
-func (s *store) hold(ctx context.Context, c call, now time.Time) (int64, error) {
+// locked in between, so calls that start together cannot each see the same room under a limit. It also
+// returns the key's minimum remaining dollars across its USD limits after taking the hold, or nil when
+// the key has no USD limits.
+func (s *store) hold(ctx context.Context, c call, now time.Time) (int64, *usd, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer tx.Rollback(ctx)
 	rows, _ := tx.Query(ctx, "SELECT "+keyColumns+" FROM keys WHERE id = $1 FOR UPDATE", *c.KeyID)
 	k, err := pgx.CollectExactlyOneRow(rows, scanKey)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if err := k.usable(now); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
+	var remainingUSD *usd
 	for _, l := range k.Limits {
 		from, to := l.window(now)
 		// ponytail: adds up the key's calls each time; keep running totals if a key makes millions in a period.
 		var tokens, cost int64
 		if err := tx.QueryRow(ctx, "SELECT coalesce(sum(tokens), 0)::bigint, coalesce(sum(cost_nano), 0)::bigint FROM calls WHERE key_id = $1 AND started_at >= $2", k.ID, from).Scan(&tokens, &cost); err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		reset := "This limit does not reset."
 		if !to.IsZero() {
 			reset = "It resets at " + to.Format(time.RFC3339) + "."
 		}
-		if l.USD != nil && int64(*l.USD)-cost < int64(c.Cost) {
-			return 0, refusal{402, "billing_error", fmt.Sprintf("This call could cost $%s, and the key has $%s left of its $%s limit (%s). %s A lower max output lowers what the call could cost.", c.Cost, max(*l.USD-usd(cost), 0), *l.USD, l.Period, reset)}
+		if l.USD != nil {
+			if int64(*l.USD)-cost < int64(c.Cost) {
+				return 0, nil, refusal{402, "billing_error", fmt.Sprintf("This call could cost $%s, and the key has $%s left of its $%s limit (%s). %s A lower max output lowers what the call could cost.", c.Cost, max(*l.USD-usd(cost), 0), *l.USD, l.Period, reset)}
+			}
+			rem := max(usd(int64(*l.USD)-cost)-c.Cost, 0)
+			if remainingUSD == nil || rem < *remainingUSD {
+				v := rem
+				remainingUSD = &v
+			}
 		}
 		if l.Tokens != nil && *l.Tokens-tokens < c.Tokens {
-			return 0, refusal{402, "billing_error", fmt.Sprintf("This call could use %d tokens, and the key has %d left of its %d token limit (%s). %s A lower max output lowers what the call could use.", c.Tokens, max(*l.Tokens-tokens, 0), *l.Tokens, l.Period, reset)}
+			return 0, nil, refusal{402, "billing_error", fmt.Sprintf("This call could use %d tokens, and the key has %d left of its %d token limit (%s). %s A lower max output lowers what the call could use.", c.Tokens, max(*l.Tokens-tokens, 0), *l.Tokens, l.Period, reset)}
 		}
 	}
 	var id int64
 	if err := tx.QueryRow(ctx, `INSERT INTO calls (key_id, started_at, format, model_asked, model_sent, backend, program, tokens, cost_nano, cost_source)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
 		*c.KeyID, now, c.Format, c.ModelAsked, c.ModelSent, c.Backend, c.Program, c.Tokens, int64(c.Cost), costHeld).Scan(&id); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	return id, tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return 0, nil, err
+	}
+	return id, remainingUSD, nil
 }
 
 // startCall begins the record of a call that has no caller key, such as a backend check.
