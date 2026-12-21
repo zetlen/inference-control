@@ -133,8 +133,9 @@ must have a token limit, because a dollar limit would never be reached.
 
 The gateway holds each key to its limits:
 
-- **Before a call**, it holds back an estimate of what the call can use. Calls that run at the same
-  time cannot pass a limit together.
+- **Before a call**, it holds back the most the call can use: a token for each byte of text, the largest
+  size of each image, and the longest answer it allows. Calls that run at the same time
+  cannot pass a limit together.
 - **When a caller hangs up**, the call still counts. The gateway reads the backend's answer to the end,
   or counts the estimate.
 - **When a backend times out or breaks** (status 408, 500 or 504) and does not say what the call used, the

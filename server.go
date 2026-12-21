@@ -312,18 +312,17 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		return
 	}
 
-	most := q.most()
-	expected := q.expected()
 	kid := k.ID
 	var holdErr error
 	var passOn func() // writes the last backend's error, for when no other backend can be tried
 	for i, to := range eligible {
 		canFallback := i < len(eligible)-1
+		most := q.most(to.model)
 		dearest := to.price.dearest(most.promptTokens())
 		if q.hasFallbacks && to.backend.Estimate != nil {
 			dearest = maxDearest(dearest, to.backend.Estimate.dearest(most.promptTokens()))
 		}
-		c := call{KeyID: &kid, Format: format, ModelAsked: q.model, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
+		c := call{KeyID: &kid, Format: format, ModelAsked: q.model, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: most.total(), Cost: dearest.cost(most)}
 		var remainingUSD *usd
 		if c.ID, remainingUSD, err = s.store.hold(r.Context(), c, s.now()); err != nil {
 			holdErr = err
@@ -352,7 +351,6 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 			o.iterations[j].Fast = o.Fast
 			o.iterations[j].USGeo = o.USGeo
 		}
-		c.Tokens, c.Cost = q.most().total(), dearest.cost(q.most())
 		s.finish(ctx, c, to, o)
 		cancel()
 		s.running.Done()
@@ -917,9 +915,9 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 	for i, cand := range eligible {
 		to, cq := cand.to, cand.req
 		canFallback := i < len(eligible)-1
-		dearest := to.price.dearest(cq.most().promptTokens())
-		expected := cq.expected()
-		c := call{KeyID: &kid, Format: formatGemini, ModelAsked: modelPart, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: expected.total(), Cost: dearest.cost(expected)}
+		most := cq.most(to.model)
+		dearest := to.price.dearest(most.promptTokens())
+		c := call{KeyID: &kid, Format: formatGemini, ModelAsked: modelPart, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: most.total(), Cost: dearest.cost(most)}
 		var remainingUSD *usd
 		if c.ID, remainingUSD, err = s.store.hold(r.Context(), c, s.now()); err != nil {
 			holdErr = err
@@ -935,7 +933,6 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 			o.Fast = true
 			o.Speed = cq.speed
 		}
-		c.Tokens, c.Cost = cq.most().total(), dearest.cost(cq.most())
 		s.finish(ctx, c, to, o)
 		cancel()
 		s.running.Done()

@@ -9,9 +9,36 @@ import (
 	"strings"
 )
 
-// imageTokens is held for an image the body only links to. It is above what the makers count for their
-// largest images.
-const imageTokens = 5_000
+// media is what the images and audio of a request add to the tokens its body can be.
+type media struct {
+	images int64
+	// bytes corrects the count of one token for each byte of the body. An image's data is left out of it,
+	// because an image counts by its size on screen. Audio adds to it.
+	bytes int64
+}
+
+func (m *media) add(n media) { m.images += n.images; m.bytes += n.bytes }
+
+// imageTokens is above what the makers count for one image of the largest size: 4,784 for Claude, 2,240 for
+// Gemini, 36,000 for OpenAI's current models and about 48,000 for gpt-4o-mini. Another maker's model gets
+// the highest.
+func imageTokens(model string) int64 {
+	model = strings.ToLower(model)
+	if strings.Contains(model, "claude") || strings.Contains(model, "gemini") {
+		return 5_000
+	}
+	return 50_000
+}
+
+// isPicture reports whether a media type is one that the makers count as an image. Anything else, such as
+// an SVG, which is text, also counts by its bytes.
+func isPicture(mime string) bool {
+	switch strings.ToLower(mime) {
+	case "image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif", "image/heic", "image/heif":
+		return true
+	}
+	return false
+}
 
 func text(raw json.RawMessage) string {
 	var s string
@@ -26,63 +53,72 @@ func first(raw json.RawMessage) byte {
 	return 0
 }
 
-// linked returns the tokens to hold for images the content links to. It refuses anything else that the
+// linked returns the images of the content, in the body or linked to. It refuses anything else that the
 // body names and does not hold, such as a file or an earlier answer, because nothing here says how long
 // it is. It looks only where the formats put content, so the arguments of a tool may have any names.
-func linked(raw json.RawMessage) (int64, error) {
+func linked(raw json.RawMessage) (media, error) {
 	switch first(raw) {
 	case '[':
 		var parts []json.RawMessage
 		if err := json.Unmarshal(raw, &parts); err != nil {
-			return 0, err
+			return media{}, err
 		}
-		var sum int64
+		var sum media
 		for _, p := range parts {
 			n, err := linked(p)
 			if err != nil {
-				return 0, err
+				return media{}, err
 			}
-			sum += n
+			sum.add(n)
 		}
 		return sum, nil
 	case '{':
 		return linkedPart(raw)
 	}
-	return 0, nil // text
+	return media{}, nil // text
 }
 
-func linkedPart(raw json.RawMessage) (int64, error) {
+func linkedPart(raw json.RawMessage) (media, error) {
 	b, err := topFields(raw)
 	if err != nil {
-		return 0, fmt.Errorf("a piece of the content cannot be read: %w", err)
+		return media{}, fmt.Errorf("a piece of the content cannot be read: %w", err)
 	}
 	has := func(name string) bool { f, ok := b[name]; return ok && first(f.raw) != 'n' && string(f.raw) != `""` }
 	kind := text(b["type"].raw)
 	image := kind == "image" || kind == "input_image" || kind == "image_url"
 	link := has("file_id") || has("file_url") || has("video_url")
 
+	var data int64
 	if has("image_url") {
 		u := b["image_url"].raw
 		if first(u) == '{' {
 			inner, err := topFields(u)
 			if err != nil {
-				return 0, err
+				return media{}, err
 			}
 			u = inner["url"].raw
 		}
-		link = link || !strings.HasPrefix(text(u), "data:")
+		address := text(u)
+		link = link || !strings.HasPrefix(address, "data:")
+		if mime, _, ok := strings.Cut(strings.TrimPrefix(address, "data:"), ";base64,"); image && !link && ok && isPicture(mime) {
+			data -= int64(len(u))
+		}
 	}
-	sum := int64(0)
+	var sum media
 	if has("source") && first(b["source"].raw) == '{' {
 		src, err := topFields(b["source"].raw)
 		if err != nil {
-			return 0, err
+			return media{}, err
 		}
 		switch text(src["type"].raw) {
-		case "base64", "text":
+		case "base64":
+			if image && isPicture(text(src["media_type"].raw)) {
+				data -= int64(len(src["data"].raw))
+			}
+		case "text":
 		case "content":
 			if sum, err = linked(src["content"].raw); err != nil {
-				return 0, err
+				return media{}, err
 			}
 		default:
 			link = true
@@ -92,7 +128,7 @@ func linkedPart(raw json.RawMessage) (int64, error) {
 	if has("file") && first(b["file"].raw) == '{' {
 		inner, err := topFields(b["file"].raw)
 		if err != nil {
-			return 0, err
+			return media{}, err
 		}
 		_, stored := inner["file_id"]
 		link = link || stored
@@ -110,17 +146,17 @@ func linkedPart(raw json.RawMessage) (int64, error) {
 	}
 
 	if link && !image {
-		return 0, fmt.Errorf("the content links to something whose length cannot be counted; put it in the body")
+		return media{}, fmt.Errorf("the content links to something whose length cannot be counted; put it in the body")
 	}
-	if link {
-		sum += imageTokens
+	if image {
+		sum.add(media{images: 1, bytes: data})
 	}
 	for _, name := range []string{"content", "output"} {
 		n, err := linked(b[name].raw)
 		if err != nil {
-			return 0, err
+			return media{}, err
 		}
-		sum += n
+		sum.add(n)
 	}
 	return sum, nil
 }
@@ -681,18 +717,18 @@ func readGeminiRequest(body []byte) (request, error) {
 		}
 	}
 	if f, ok := fields["contents"]; ok && !isNullRaw(f.raw) {
-		mediaTokens, err := geminiContentsMedia(f.raw)
+		m, err := geminiContentsMedia(f.raw)
 		if err != nil {
 			return request{}, err
 		}
-		r.images += mediaTokens
+		r.media.add(m)
 	}
 	if f, ok := fields["systemInstruction"]; ok && !isNullRaw(f.raw) {
-		mediaTokens, err := geminiContentMedia(f.raw)
+		m, err := geminiContentMedia(f.raw)
 		if err != nil {
 			return request{}, err
 		}
-		r.images += mediaTokens
+		r.media.add(m)
 	}
 	if f, ok := fields["tools"]; ok && !isNullRaw(f.raw) {
 		searches, picks, err := geminiToolsCheck(f.raw)
@@ -813,88 +849,90 @@ func parseGeminiGenConfig(raw json.RawMessage, r *request) error {
 	return nil
 }
 
-func geminiContentsMedia(raw json.RawMessage) (int64, error) {
+func geminiContentsMedia(raw json.RawMessage) (media, error) {
 	var items []json.RawMessage
 	if first(raw) != '[' || json.Unmarshal(raw, &items) != nil {
-		return 0, fmt.Errorf("contents must be a JSON array")
+		return media{}, fmt.Errorf("contents must be a JSON array")
 	}
-	var sum int64
+	var sum media
 	for _, item := range items {
 		n, err := geminiContentMedia(item)
 		if err != nil {
-			return 0, err
+			return media{}, err
 		}
-		sum += n
+		sum.add(n)
 	}
 	return sum, nil
 }
 
-func geminiContentMedia(raw json.RawMessage) (int64, error) {
+func geminiContentMedia(raw json.RawMessage) (media, error) {
 	c, err := geminiFields(raw)
 	if err != nil {
-		return 0, fmt.Errorf("content cannot be read: %w", err)
+		return media{}, fmt.Errorf("content cannot be read: %w", err)
 	}
 	pf, ok := c["parts"]
 	if !ok || isNullRaw(pf.raw) {
-		return 0, nil
+		return media{}, nil
 	}
 	var parts []json.RawMessage
 	if first(pf.raw) != '[' || json.Unmarshal(pf.raw, &parts) != nil {
-		return 0, fmt.Errorf("content.parts must be a JSON array")
+		return media{}, fmt.Errorf("content.parts must be a JSON array")
 	}
-	var sum int64
+	var sum media
 	for _, p := range parts {
 		n, err := geminiPartMedia(p)
 		if err != nil {
-			return 0, err
+			return media{}, err
 		}
-		sum += n
+		sum.add(n)
 	}
 	return sum, nil
 }
 
-func geminiPartMedia(raw json.RawMessage) (int64, error) {
+func geminiPartMedia(raw json.RawMessage) (media, error) {
 	pf, err := geminiFields(raw)
 	if err != nil {
-		return 0, fmt.Errorf("a content part cannot be read: %w", err)
+		return media{}, fmt.Errorf("a content part cannot be read: %w", err)
 	}
 	if f, ok := pf["fileData"]; ok && !isNullRaw(f.raw) {
-		return 0, fmt.Errorf("fileData references are not supported because their token count cannot be bounded; send inlineData instead")
+		return media{}, fmt.Errorf("fileData references are not supported because their token count cannot be bounded; send inlineData instead")
 	}
-	var sum int64
+	var sum media
 	if f, ok := pf["inlineData"]; ok && !isNullRaw(f.raw) {
 		in, err := geminiFields(f.raw)
 		if err != nil {
-			return 0, fmt.Errorf("inlineData cannot be read: %w", err)
+			return media{}, fmt.Errorf("inlineData cannot be read: %w", err)
 		}
 		mime := strings.ToLower(text(in["mimeType"].raw))
 		switch {
 		case strings.HasPrefix(mime, "video/"):
-			return 0, fmt.Errorf("inline video (%s) is not supported because video token count cannot be bounded from byte size", mime)
+			return media{}, fmt.Errorf("inline video (%s) is not supported because video token count cannot be bounded from byte size", mime)
 		case strings.HasPrefix(mime, "audio/"):
 			// Audio tokenizes by duration, not compressed bytes; hold at least 1 token per base64 byte.
-			sum += int64(len(in["data"].raw))
+			sum.bytes += int64(len(in["data"].raw))
 		case strings.HasPrefix(mime, "text/"):
+		case isPicture(mime):
+			sum.add(media{images: 1, bytes: -int64(len(in["data"].raw))})
 		default:
-			sum += imageTokens
+			sum.images++
 		}
 	}
 	if f, ok := pf["functionResponse"]; ok && !isNullRaw(f.raw) {
 		fr, err := geminiFields(f.raw)
 		if err != nil {
-			return 0, fmt.Errorf("functionResponse cannot be read: %w", err)
+			return media{}, fmt.Errorf("functionResponse cannot be read: %w", err)
 		}
 		if rp, ok := fr["parts"]; ok && !isNullRaw(rp.raw) {
 			var sub []json.RawMessage
 			if first(rp.raw) != '[' || json.Unmarshal(rp.raw, &sub) != nil {
-				return 0, fmt.Errorf("functionResponse.parts must be a JSON array")
+				return media{}, fmt.Errorf("functionResponse.parts must be a JSON array")
 			}
 			for _, sp := range sub {
 				n, err := geminiPartMedia(sp)
 				if err != nil {
-					return 0, err
+					return media{}, err
 				}
-				sum += n
+				sum.add(n)
 			}
 		}
 	}

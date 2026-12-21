@@ -231,8 +231,9 @@ call's own hold).
 
 A call is refused when it could cost more than the key has left. Embedding calls (`/v1/embeddings`)
 have no output tokens and hold only for the input body and any linked images, settling from reported
-`usage.cost`, the model's listed input price, or the backend estimate. For generation formats, that hold covers the request body,
-the longest answer it allows (or the model's `outputTokenLimit` on Gemini when `maxOutputTokens` is
+`usage.cost`, the model's listed input price, or the backend estimate. For generation formats, that hold covers the request body
+at one token for each byte of text, each image at 5,000 tokens for a Claude or Gemini model and 50,000 for any
+other, the longest answer it allows (or the model's `outputTokenLimit` on Gemini when `maxOutputTokens` is
 omitted), the one-hour cache write price, any prompt-size price tier the request could reach, `candidateCount`, audio/image rates,
 service tiers, and billed server tool fees. On Anthropic (where the backend does not report costs),
 `web_fetch` and `code_execution` are refused because their token or container costs cannot be bounded;
@@ -242,7 +243,7 @@ settles. On Gemini, `cachedContent`, `fileData`, inline video, and unbounded ser
 `urlContext`, `googleMaps`, `fileSearch`, `computerUse`, `mcpServers`) are refused; `googleSearch` is
 allowed and holds for 5 search queries per call before settling for the number reported in the answer, so
 a call that executes more than 5 search queries can overshoot the hold until it settles. Inline PDFs are
-held as one image (5,000 tokens plus byte size) rather than Google's 1,000-page maximum, so a multi-page
+held as one image plus byte size rather than Google's 1,000-page maximum, so a multi-page
 PDF can overshoot the hold until it settles. `countTokens` is free but still requires a valid key and an
 allowed model. Calls whose cost is estimated (including all Anthropic and Gemini calls) are marked with
 `cost_estimated: true` and their `cost_source` in `GET /api/calls`.

@@ -317,19 +317,19 @@ func TestEmbeddingsHoldLimitsAndConcurrency(t *testing.T) {
 	x.admin("PUT", "/api/backends/openrouter", `{"base_url":"`+fb.server.URL+`","credential_env":"IC_CREDENTIAL_OPENROUTER","formats":["embeddings"],"check_models":{"embeddings":"text-embedding-3-small"},"estimate":{"input":10,"output":50}}`, 200)
 
 	// A tight token limit far below defaultMaxOutput (32,000) succeeds for embeddings.
-	tight := x.key(`{"name":"tight-emb","limits":[{"period":"total","tokens":35}]}`)
-	small := `{"model":"text-embedding-3-small","input":["hi"]}` // len=46 -> holds 46/3+1 = 16 tokens
+	tight := x.key(`{"name":"tight-emb","limits":[{"period":"total","tokens":60}]}`)
+	small := `{"model":"text-embedding-3-small","input":["hi"]}` // holds a token for each of its 49 bytes
 	if resp, b := x.do("POST", "/v1/embeddings", tight, small); resp.StatusCode != 200 {
 		t.Fatalf("tight embedding key got %d %s, want 200", resp.StatusCode, b)
 	}
-	// After settling at 10 tokens, 25 tokens remain; a larger body holding > 25 tokens is refused.
+	// After settling at 10 tokens, 50 tokens remain; a larger body holding > 50 tokens is refused.
 	big := `{"model":"text-embedding-3-small","input":["` + strings.Repeat("word ", 20) + `"]}`
 	if resp, b := x.do("POST", "/v1/embeddings", tight, big); resp.StatusCode != 402 {
 		t.Fatalf("over-limit embedding got %d %s, want 402", resp.StatusCode, b)
 	}
 
 	// Concurrent embedding calls cannot exceed the limit together.
-	raceKey := x.key(`{"name":"race-emb","limits":[{"period":"total","tokens":25}]}`)
+	raceKey := x.key(`{"name":"race-emb","limits":[{"period":"total","tokens":58}]}`)
 	ctx := context.Background()
 	tx, err := x.s.store.db.Begin(ctx)
 	if err != nil {
