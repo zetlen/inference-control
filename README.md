@@ -9,7 +9,7 @@ An AI gateway has one job: control the inference requests between its clients an
 To do this job, an AI gateway project has to prioritize:
 
 1. Faithful support for major native LLM wire protocols (Anthropic Messages, OpenAI Chat, Responses, and Embeddings, and Gemini) without format translation
-2. Per-key controls: dollar and token budgets, requests-per-minute (RPM), tokens-per-minute (TPM), and concurrency limits, modality and feature gating (such as `web_search`, media inputs, or token caps), and routing and fallback rules by cost, provider, and quota
+2. Per-key controls: dollar and token budgets, requests-per-minute (RPM), tokens-per-minute (TPM), and concurrency limits, modality and feature gating (such as `web_search`, media inputs, or token caps), the backends and models a key may use, and the order in which other backends and models are tried when one fails
 3. Real-time observability on cost and remaining budget (Prometheus metrics, call logs, caller budget endpoints, and remaining-budget response headers)
 
 It **does not** have to have, to improvise a list that isn't at all taken from featuresets of competing software, prompt-text guardrails, MCPs, plugins, its own caching that conflicts with provider-native caching, RBAC, ABAC, "Business Units", "Access Profiles", its own concept of agents, a "Prompt Repository", "Edge Control", "Relays" for stuff that isn't inference, a "Policy Flow Builder", "Memory Management", its own "Intelligence Layer", "Context Mesh", or a 25,000LOC web frontend that does CRUD on any of the aforementioned. It does not have to have a UI at all (and I love making UIs!)

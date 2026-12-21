@@ -6,7 +6,7 @@ caller. `docs/spec.md` holds the rules it keeps and the reasons. Read it first.
 ## Facts
 
 - License: GNU GPL, version 3 or later. Do not copy in code from a project with other owners.
-- Version: none yet. Below 1.0.0, no backwards compatibility.
+- Version: below 1.0.0, so no backwards compatibility. The git tags name the releases.
 - Forge: GitHub `zetlen/inference-control` with `gh`. Work lands through pull requests.
 - Merge gate: `make check`. It runs gofmt, vet and the tests. CI runs the same command.
 - Hooks: lefthook, installed by `lefthook install`.
