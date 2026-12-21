@@ -751,3 +751,104 @@ func TestFallbackTooDearForTheKey(t *testing.T) {
 		t.Fatalf("during the cooldown: got %d from %q: %s", resp.StatusCode, resp.Header.Get("X-Inference-Backend"), b)
 	}
 }
+
+func TestFallbackRevokedKeyBetweenAttemptsNotMasked(t *testing.T) {
+	x := newCleanGateway(t)
+	var keyID int64
+	an := newFallbackBackend(t, opusOnly, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		x.admin("DELETE", fmt.Sprintf("/api/keys/%d", keyID), "", 200)
+		w.WriteHeader(529)
+		io.WriteString(w, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)
+	})
+	or := newFallbackBackend(t, opusOnly, answersOpus)
+	putAnthropicBackend(x, "anthropic", an.server.URL, "x-api-key", paidPrice, 0)
+	putOpenRouterBackend(x, or.server.URL, paidPrice, 1)
+
+	k := x.key(roomy)
+	keyID = tokKeyID(t, x, k)
+	resp, b := x.do("POST", "/v1/messages", k, opus)
+	if resp.StatusCode != 401 || !strings.Contains(b, "revoked") || len(or.recorded()) != 0 {
+		t.Fatalf("revoked between attempts: got %d %q orCalls=%d, want 401 revoked and 0 fallback calls", resp.StatusCode, b, len(or.recorded()))
+	}
+}
+
+func TestFallbackGeminiCooldownAndTooDear(t *testing.T) {
+	x := newCleanGateway(t)
+	var g1Down atomic.Bool
+	const limited = `{"error":{"code":429,"message":"rate limited","status":"RESOURCE_EXHAUSTED"}}`
+	g1 := newFakeGoogle(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		if g1Down.Load() {
+			w.Header().Set("Retry-After", "5")
+			w.WriteHeader(429)
+			io.WriteString(w, limited)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15},"modelVersion":"gemini-helium"}`)
+	})
+	g2 := newFakeGoogle(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15},"modelVersion":"gemini-helium"}`)
+	})
+	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
+	x.admin("PUT", "/api/backends/g1", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":4,"cache_read":0.4,"cache_write":4,"output":20},"position":0}`, g1.server.URL), 200)
+	x.admin("PUT", "/api/backends/g2", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":500,"cache_read":500,"cache_write":500,"output":2500},"position":1}`, g2.server.URL), 200)
+
+	kSmall := x.key(`{"name":"gem-small","limits":[{"period":"month","usd":0.05}]}`)
+	hdr := map[string]string{"x-goog-api-key": kSmall, "Content-Type": "application/json"}
+	reqBody := `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":64}}`
+
+	// When fallback is over budget, caller gets g1's own 429 error via passOn.
+	g1Down.Store(true)
+	resp, b := x.doRaw("POST", "/v1beta/models/gemini-helium:generateContent", hdr, reqBody)
+	if resp.StatusCode != 429 || b != limited || resp.Header.Get("Retry-After") != "5" || resp.Header.Get("X-Inference-Backend") != "g1" {
+		t.Fatalf("gemini passOn: got %d %q %v, want g1's 429", resp.StatusCode, b, resp.Header)
+	}
+
+	// During g1's cooldown, too-dear g2 is ordered first and skipped so g1 serves the call.
+	g1Down.Store(false)
+	resp, b = x.doRaw("POST", "/v1beta/models/gemini-helium:generateContent", hdr, reqBody)
+	if resp.StatusCode != 200 || resp.Header.Get("X-Inference-Backend") != "g1" {
+		t.Fatalf("gemini cooldown skip too-dear: got %d from %q: %s", resp.StatusCode, resp.Header.Get("X-Inference-Backend"), b)
+	}
+
+	// Unsuitable non-primary backend (missing outputTokenLimit) is skipped during cooldown.
+	x2 := newCleanGateway(t)
+	var g1Down2 atomic.Bool
+	g1b := newFakeGoogle(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		if g1Down2.Load() {
+			w.WriteHeader(429)
+			io.WriteString(w, limited)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15},"modelVersion":"gemini-helium"}`)
+	})
+	g1b.pages = []string{`{"models":[{"name":"models/gemini-helium","outputTokenLimit":65536,"supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-check","outputTokenLimit":65536,"supportedGenerationMethods":["generateContent"]}]}`}
+	g2b := newFakeGoogle(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15},"modelVersion":"gemini-helium"}`)
+	})
+	g2b.pages = []string{`{"models":[{"name":"models/gemini-helium","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-check","outputTokenLimit":65536,"supportedGenerationMethods":["generateContent"]}]}`}
+	x2.admin("PUT", "/api/backends/g1", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-check"},"estimate":{"input":4,"cache_read":0.4,"cache_write":4,"output":20},"position":0}`, g1b.server.URL), 200)
+	x2.admin("PUT", "/api/backends/g2", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-check"},"estimate":{"input":4,"cache_read":0.4,"cache_write":4,"output":20},"position":1}`, g2b.server.URL), 200)
+
+	kRoomy := x2.key(roomy)
+	hdrRoomy := map[string]string{"x-goog-api-key": kRoomy, "Content-Type": "application/json"}
+	// Cool down g1 via a bounded request that g2 can serve.
+	g1Down2.Store(true)
+	resp, b = x2.doRaw("POST", "/v1beta/models/gemini-helium:generateContent", hdrRoomy, reqBody)
+	if resp.StatusCode != 200 || resp.Header.Get("X-Inference-Backend") != "g2" {
+		t.Fatalf("gemini cooldown seed: got %d from %q: %s", resp.StatusCode, resp.Header.Get("X-Inference-Backend"), b)
+	}
+	// Restore g1 and omit maxOutputTokens so g2 is unsuitable; g1 (primary) must still serve.
+	g1Down2.Store(false)
+	resp, b = x2.doRaw("POST", "/v1beta/models/gemini-helium:generateContent", hdrRoomy, `{"contents":[{"parts":[{"text":"hi"}]}]}`)
+	if resp.StatusCode != 200 || resp.Header.Get("X-Inference-Backend") != "g1" {
+		t.Fatalf("gemini cooldown skip unsuitable: got %d from %q: %s", resp.StatusCode, resp.Header.Get("X-Inference-Backend"), b)
+	}
+}

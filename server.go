@@ -369,7 +369,7 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		}
 		return
 	}
-	if passOn != nil {
+	if passOn != nil && (holdErr == nil || overBudget(holdErr)) {
 		passOn()
 		return
 	}
@@ -952,7 +952,7 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if passOn != nil {
+	if passOn != nil && (holdErr == nil || overBudget(holdErr)) {
 		passOn()
 		return
 	}
