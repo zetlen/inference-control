@@ -27,7 +27,7 @@ Requests pass through unchanged except for the credential and model name, preser
 - records what each call used and cost
 - serves Prometheus metrics at `/metrics`
 
-Not built: fallback chains, KDL rulesets, per-key modality and feature gating, RPM/TPM/concurrency limits, and remaining-budget response headers.
+Not built: fallback chains, KDL rulesets, per-key modality and feature gating, and RPM/TPM/concurrency limits.
 
 ## Run it
 
