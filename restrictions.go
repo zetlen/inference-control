@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -84,8 +85,8 @@ func (r restrictions) allowOutput(format string, q request) error {
 	if err != nil {
 		return err
 	}
-	if u.unknown != "" {
-		return forbidden("This key's max_output_tokens is %d, and the gateway cannot tell how much %s would write.", *r.MaxOutputTokens, u.unknown)
+	if what := cmp.Or(u.unknown, u.runs); what != "" {
+		return forbidden("This key's max_output_tokens is %d, and the gateway cannot tell how much %s would write.", *r.MaxOutputTokens, what)
 	}
 	if !q.hasMaxOutput {
 		name := "maxOutputTokens"
@@ -142,13 +143,14 @@ func (r restrictions) allowModel(m listed) error {
 // uses is what a request asks for. It reads the places where the formats put content, tools and settings,
 // and leaves out what a tool takes and returns, which may have any names.
 type uses struct {
-	gemini  bool
+	format  string
 	found   map[string]string // feature -> the part of the request that uses it
 	unknown string            // a part that could use any feature
+	runs    string            // a tool that the backend runs, after which the model can write another answer
 }
 
 func usesOf(format string, body []byte) (uses, error) {
-	u := uses{gemini: format == formatGemini, found: map[string]string{}}
+	u := uses{format: format, found: map[string]string{}}
 	if err := u.request(body); err != nil {
 		return u, refusal{400, "invalid_request_error", err.Error()}
 	}
@@ -177,7 +179,7 @@ func (u *uses) mention(name, what string) {
 // comes first for the few letters outside ASCII that such a backend takes for ASCII ones.
 func (u *uses) fields(raw json.RawMessage) (map[string]field, error) {
 	read := topFields
-	if u.gemini {
+	if u.format == formatGemini {
 		read = func(b []byte) (map[string]field, error) { return geminiFields(b) }
 	}
 	in, err := read(raw)
@@ -234,8 +236,6 @@ func (u *uses) request(body json.RawMessage) error {
 			err = each(f.raw, u.plugin)
 		case "fallbacks":
 			err = each(f.raw, u.fallback)
-		case "web_search_options", "x_search_filter":
-			u.note(featureWebSearch, name)
 		case "modalities":
 			u.words(f.raw, name)
 		case "audio", "image_config":
@@ -255,6 +255,12 @@ func (u *uses) request(body json.RawMessage) error {
 			err = each(f.raw, u.geminiOutput)
 		case "generatecontentrequest", "generate_content_request": // what countTokens can take in place of contents
 			err = u.request(f.raw)
+		default:
+			// OpenRouter has web_search_options and x_search_filter, and makers have their own, such as
+			// search_parameters and enable_search.
+			if strings.Contains(name, "search") {
+				u.note(featureWebSearch, name)
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("%s cannot be read: %w", name, err)
@@ -404,6 +410,11 @@ var harmlessToolPrefixes = []string{"bash_", "text_editor_", "computer_", "brows
 
 // toolKind notes the feature that a type of tool uses, and reports whether the type is known.
 func (u *uses) toolKind(kind string) bool {
+	// The hold already counts the answers that Claude's own search allows.
+	claudes := u.format == formatAnthropic && kind != openRouterSearch
+	if strings.HasPrefix(kind, "openrouter:") || kind == "image_generation" || (strings.HasPrefix(kind, "web_search") && !claudes) {
+		u.runs = "the model after the tool " + kind
+	}
 	switch {
 	case kind == openRouterSearch || kind == "web_search" || strings.HasPrefix(kind, "web_search_"):
 		u.note(featureWebSearch, "the tool "+kind)
@@ -420,7 +431,7 @@ func (u *uses) tool(raw json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	if u.gemini {
+	if u.format == formatGemini {
 		for name := range tool {
 			switch name {
 			case "functiondeclarations":

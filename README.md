@@ -187,8 +187,8 @@ lowers a maximum, because the body must not change.
 - `max_request_bytes` counts the bytes of the body. The number of tokens is not known before the call.
 - `max_output_tokens` is for the whole call. The answers of `n` or `candidateCount`, the extra answer that each of
   Claude's web searches allows, and the answers of `fallbacks` all count. A call that sets no maximum above zero is
-  refused, and so is one with the unseen parts above. Codex sets no maximum, so it cannot use a key with this
-  restriction.
+  refused, and so is one with the unseen parts above or with a tool that OpenRouter runs. Codex sets no maximum,
+  so it cannot use a key with this restriction.
 
 Configure fallback chains keyed by `backend/model`, model name, `backend/*`, or `default` (most
 specific wins; same-model backends are tried before different models). Failed backends cool down for
