@@ -98,9 +98,11 @@ type request struct {
 	geminiSearch   bool
 	wantsImageOut  bool
 	wantsAudioOut  bool
-	hasFallbacks   bool   // request asked for server-side fallback models
-	picks          string // what can bring in another model, if anything
-	strictErr      error  // violation of the strict Anthropic allowlist (enforced when backend does not report costs)
+	hasFallbacks   bool    // request asked for server-side fallback models
+	fallbacks      []int64 // the longest answer of each fallback, which is billed on top of the answer it replaces
+	fallbackFast   bool    // a fallback runs at the fast speed and price
+	picks          string  // what can bring in another model, if anything
+	strictErr      error   // violation of the strict Anthropic allowlist (enforced when backend does not report costs)
 }
 
 // defaultMaxOutput is held back for a call that does not say how long its answer may be.
@@ -199,6 +201,11 @@ func readRequest(format string, body []byte) (request, error) {
 		r.maxOutput = bound
 		r.hasMaxOutput = true
 	}
+	longest, err := longestElsewhere(fields)
+	if err != nil {
+		return request{}, err
+	}
+	r.maxOutput = max(r.maxOutput, longest)
 	if f, ok := fields["n"]; ok && string(f.raw) != "null" {
 		n, ok := f.count()
 		if !ok || n < 1 || n > 128 {
@@ -207,12 +214,107 @@ func readRequest(format string, body []byte) (request, error) {
 		r.candidateCount = n
 		r.maxOutput *= n
 	}
+	if r.hasFallbacks {
+		if err := r.readFallbacks(fields["fallbacks"].raw); err != nil {
+			return request{}, err
+		}
+	}
 	return r, nil
+}
+
+// longestElsewhere is the highest limit on the answer outside the format's own fields. A backend that knows
+// such a limit can let it win, and one that does not ignores it, so it raises what is held and never
+// lowers it. llama.cpp has n_predict, and OpenRouter passes provider.options on to the service it picks.
+func longestElsewhere(fields map[string]field) (int64, error) {
+	var longest int64
+	take := func(name string, f field) error {
+		n, ok := f.count()
+		if !ok && !isNullRaw(f.raw) {
+			return fmt.Errorf("%s is not a whole number", name)
+		}
+		longest = max(longest, n)
+		return nil
+	}
+	if err := take("n_predict", fields["n_predict"]); err != nil {
+		return 0, err
+	}
+	if first(fields["provider"].raw) != '{' {
+		return longest, nil
+	}
+	provider, err := topFields(fields["provider"].raw)
+	if err != nil {
+		return 0, fmt.Errorf("provider cannot be read: %w", err)
+	}
+	var search func(raw json.RawMessage) error
+	search = func(raw json.RawMessage) error {
+		if first(raw) != '{' {
+			return nil
+		}
+		options, err := topFields(raw)
+		if err != nil {
+			return fmt.Errorf("provider.options cannot be read: %w", err)
+		}
+		for name, f := range options {
+			switch strings.ToLower(strings.ReplaceAll(name, "_", "")) {
+			case "maxtokens", "maxoutputtokens", "maxcompletiontokens", "maxnewtokens", "npredict", "numpredict":
+				err = take("provider.options "+name, f)
+			default:
+				err = search(f.raw)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	err = search(provider["options"].raw)
+	return longest, err
+}
+
+// readFallbacks reads the models that the backend tries when one declines the request. An entry can set a
+// longer answer or a dearer speed than the request does.
+func (r *request) readFallbacks(raw json.RawMessage) error {
+	if text(raw) == "default" {
+		r.fallbacks = []int64{r.maxOutput}
+		return nil
+	}
+	var entries []json.RawMessage
+	if json.Unmarshal(raw, &entries) != nil {
+		return fmt.Errorf("fallbacks is not \"default\" or a list")
+	}
+	// Anthropic and OpenRouter allow no more. The hold grows with the square of the number, so a long list
+	// could make it overflow.
+	if len(entries) > 3 {
+		return fmt.Errorf("fallbacks has %d models, and it can have 3", len(entries))
+	}
+	for _, e := range entries {
+		entry, err := topFields(e)
+		if err != nil {
+			return fmt.Errorf("a fallback cannot be read: %w", err)
+		}
+		out := r.maxOutput
+		if f := entry["max_tokens"]; !isNullRaw(f.raw) {
+			n, ok := f.count()
+			if !ok {
+				return fmt.Errorf("max_tokens of a fallback is not a whole number")
+			}
+			out = n
+		}
+		r.fallbacks = append(r.fallbacks, out)
+		r.fallbackFast = r.fallbackFast || text(entry["speed"].raw) == "fast"
+	}
+	return nil
 }
 
 // most is held for the call to a model while it runs, and counted when the backend does not say what the
 // call used. No text has more tokens than bytes.
 func (r request) most(model string) usage {
-	out := r.maxOutput * (1 + r.searchTurns)
-	return usage{Input: int64(len(r.body)) + r.media.bytes + r.media.images*imageTokens(model), Output: out, WebSearches: r.webSearches, Fast: r.fast, Flex: r.flex, USGeo: r.usGeo, Speed: r.speed, InferenceGeo: r.inferenceGeo, GeminiSearch: r.geminiSearch}
+	prompt := int64(len(r.body)) + r.media.bytes + r.media.images*imageTokens(model)
+	in, out := prompt, r.maxOutput*(1+r.searchTurns)
+	for _, longest := range r.fallbacks {
+		// A fallback also reads what the models before it wrote.
+		in += prompt + out
+		out += longest * (1 + r.searchTurns)
+	}
+	return usage{Input: in, Output: out, WebSearches: r.webSearches * int64(1+len(r.fallbacks)), Fast: r.fast || r.fallbackFast, Flex: r.flex, USGeo: r.usGeo, Speed: r.speed, InferenceGeo: r.inferenceGeo, GeminiSearch: r.geminiSearch}
 }

@@ -693,6 +693,44 @@ func TestACallIsHeldForTheMostItCouldUse(t *testing.T) {
 	}
 }
 
+func TestEveryAttemptOfACallWithFallbacksIsHeld(t *testing.T) {
+	const tools = `,"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":2}]`
+	for _, c := range []struct {
+		what, fields string
+		attempts     int64 // each reads the body
+		rewritten    int64 // what earlier attempts wrote, which the later ones read
+		output       int64
+		searches     int64
+		fast         bool
+	}{
+		{"none", ``, 1, 0, 100, 0, false},
+		{"null", `,"fallbacks":null`, 1, 0, 100, 0, false},
+		{"the default one", `,"fallbacks":"default"`, 2, 100, 200, 0, false},
+		{"two", `,"fallbacks":[{"model":"a"},{"model":"b","max_tokens":null}]`, 3, 100 + 200, 300, 0, false},
+		{"one with a longer answer", `,"fallbacks":[{"model":"a","max_tokens":5000}]`, 2, 100, 5100, 0, false},
+		{"one that is fast", `,"fallbacks":[{"model":"a","speed":"fast"}]`, 2, 100, 200, 0, true},
+		{"one, with searches", `,"fallbacks":[{"model":"a"}]` + tools, 2, 300, 600, 4, false},
+	} {
+		body := `{"model":"m","max_tokens":100` + c.fields + `}`
+		r, err := readRequest(formatAnthropic, []byte(body))
+		if err != nil {
+			t.Fatalf("%s: %v", c.what, err)
+		}
+		want := usage{Input: c.attempts*int64(len(body)) + c.rewritten, Output: c.output, WebSearches: c.searches, Fast: c.fast}
+		if got := r.most("claude"); got != want {
+			t.Errorf("%s: held %+v, want %+v", c.what, got, want)
+		}
+		if r.fast {
+			t.Errorf("%s: the call itself counts as fast", c.what)
+		}
+	}
+	for _, fields := range []string{`,"fallbacks":7`, `,"fallbacks":[{"model":"a","max_tokens":"many"}]`, `,"fallbacks":[{"model":"a","Max_Tokens":9}]`, `,"fallbacks":["a"]`, `,"fallbacks":[{},{},{},{}]`} {
+		if _, err := readRequest(formatAnthropic, []byte(`{"model":"m","max_tokens":100`+fields+`}`)); err == nil {
+			t.Errorf("%s was accepted, and its cost cannot be held", fields)
+		}
+	}
+}
+
 func TestEveryWebSearchACallAllowsIsHeld(t *testing.T) {
 	for _, c := range []struct {
 		what, format, fields string
@@ -763,6 +801,31 @@ func TestSearchesInResponsesCountTowardsTheLimit(t *testing.T) {
 	// The answer states no cost: 10 tokens at $1 and 20 at $5 a million, and one search at $0.01.
 	if c := x.calls()[0]; c.WebSearches != 1 || c.Cost.String() != "0.010110000" {
 		t.Errorf("recorded %+v, want one search and $0.01011", c)
+	}
+}
+
+func TestASecondLimitOnTheAnswerRaisesWhatIsHeld(t *testing.T) {
+	for _, c := range []struct {
+		what, format, fields string
+		want                 int64
+	}{
+		{"a longer one of llama.cpp's own", formatChat, `"max_tokens":10,"n_predict":5000`, 5000},
+		{"a shorter one, which other backends ignore", formatChat, `"max_tokens":5000,"n_predict":10`, 5000},
+		{"a short one alone, which other backends ignore", formatChat, `"n_predict":10`, defaultMaxOutput},
+		{"a longer one for the service behind OpenRouter", formatChat, `"max_tokens":10,"provider":{"options":{"openai":{"max_tokens":5000}}}`, 5000},
+		{"a longer one in the spelling of another service", formatAnthropic, `"max_tokens":10,"provider":{"options":{"a":{},"b":{"config":{"maxOutputTokens":5000}}}}`, 5000},
+		{"other options", formatChat, `"max_tokens":10,"provider":{"order":["openai"],"options":{"openai":{"seed":5000}}}`, 10},
+		{"a longer one for each of several answers", formatChat, `"max_tokens":10,"n":3,"n_predict":5000`, 15000},
+	} {
+		r, err := readRequest(c.format, []byte(`{"model":"m",`+c.fields+`}`))
+		if err != nil || r.maxOutput != c.want {
+			t.Errorf("%s: held %d tokens, %v, want %d", c.what, r.maxOutput, err, c.want)
+		}
+	}
+	for _, fields := range []string{`"n_predict":-1`, `"provider":{"options":{"openai":{"max_tokens":"many"}}}`} {
+		if _, err := readRequest(formatChat, []byte(`{"model":"m","max_tokens":10,`+fields+`}`)); err == nil {
+			t.Errorf("%s was accepted, and its length cannot be held", fields)
+		}
 	}
 }
 
