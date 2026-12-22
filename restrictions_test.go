@@ -151,6 +151,8 @@ func TestABlockedFeatureIsRefusedInEveryFormItTakes(t *testing.T) {
 		{"a PDF in Chat", pathChat, chat(`{"type":"file","file":{"filename":"a.pdf","file_data":"data:application/pdf;base64,` + pdf + `"}}`), pdfs},
 		{"a PDF in Responses with no label", pathResponses, responses(`{"role":"user","content":[{"type":"input_file","filename":"a.txt","file_data":"` + pdf + `"}]}`), pdfs},
 		{"a PDF labelled as text", pathGemini, gemini(`{"inlineData":{"mimeType":"text/plain","data":"` + padded + `"}}`), pdfs},
+		{"file data in a list", pathChat, chat(`{"type":"file","file":{"file_data":["` + pdf + `"]}}`), pdfs},
+		{"a file to embed that is no object", pathResponses, responses(`{"role":"user","content":[{"type":"input_file","input_file":"` + pdf + `"}]}`), pdfs},
 		{"a PDF labelled as an image", pathChat, chat(`{"type":"image_url","image_url":{"url":"data:image/png;base64,` + pdf + `"}}`), []string{featureImages, featurePDFs}},
 		{"a PDF labelled as an image, with a space in its data", pathChat, chat(`{"type":"file","file":{"file_data":"data:image/png;base64,JVB ` + pdf[3:] + `"}}`), []string{featureImages, featurePDFs}},
 		{"a PDF by address in a token count", pathCount, `{"contents":[{"parts":[{"fileData":{"mimeType":"application/pdf","fileUri":"https://x/y"}}]}]}`, pdfs},

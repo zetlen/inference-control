@@ -391,17 +391,16 @@ func (u *uses) content(raw json.RawMessage, where place) error {
 			u.mention(name, "a piece of content with "+name)
 			continue
 		case "image_url", "audio_url", "video_url", "file_data", "url":
-			if first(f.raw) == '"' {
-				u.files = append(u.files, file{name, true, f.raw})
-			}
+			u.files = append(u.files, file{name, true, f.raw})
 		case "input_file": // the form that embeddings take
+			var in map[string]field
 			if first(f.raw) == '{' {
-				in, err := u.fields(f.raw)
-				if err != nil {
+				var err error
+				if in, err = u.fields(f.raw); err != nil {
 					u.skip(err)
 				}
-				u.files = append(u.files, file{raw: in["data"].raw})
 			}
+			u.files = append(u.files, file{raw: in["data"].raw})
 		case "content":
 			switch {
 			case where == aMessage, where == aBlock && kind == "tool_result":
@@ -553,11 +552,14 @@ func (u *uses) tool(raw json.RawMessage) error {
 	if f, ok := fields["search_content_types"]; ok {
 		u.words(f.raw, "search_content_types")
 	}
-	if kind == "tool_definition" && first(fields["definition"].raw) != '{' {
+	if _, ok := fields["definition"]; kind == "tool_definition" && !ok {
 		u.unreadTool(fmt.Errorf("a tool_definition has no definition that can be read"))
 	}
 	// A group of tools, or a tool that is added in the middle of a conversation.
 	for _, name := range toolGroups {
+		if f, ok := fields[name]; ok && first(f.raw) != '{' && first(f.raw) != '[' {
+			u.unreadTool(fmt.Errorf("the %s of a tool cannot be read", name))
+		}
 		if err := each(fields[name].raw, u.tool); err != nil {
 			return err
 		}

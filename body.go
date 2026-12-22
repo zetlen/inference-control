@@ -84,7 +84,7 @@ func items(raw json.RawMessage) ([]json.RawMessage, error) {
 // "Model" for the model while this program reads "model".
 var watched = []string{"model", "models", "background", "n", "max_tokens", "max_output_tokens", "max_completion_tokens",
 	"previous_response_id", "previous_message_id", "conversation", "prompt", "thread",
-	"messages", "input", "tools", "tool", "definition", "context_management", "edits",
+	"messages", "input", "tools", "tool", "definition", "parameters", "input_schema", "context_management", "edits",
 	"preset", "plugins", "route", "fallbacks",
 	"type", "content", "output", "source", "url", "image_url", "video_url", "file", "file_id", "file_url", "file_data", "id",
 	"speed", "inference_geo", "container", "mcp_servers", "max_uses", "stream", "service_tier", "max_tool_calls", "web_search_options", "n_predict", "provider", "options"}

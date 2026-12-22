@@ -281,11 +281,11 @@ func anthropicContextManagement(raw json.RawMessage) error {
 // before the call, and any other tool type (such as web_fetch or code_execution) is refused.
 func anthropicTool(t tool) (int64, error) {
 	if t.err != nil {
-		return 0, fmt.Errorf("a tool cannot be read: %w", t.err)
+		return uncappedSearches, fmt.Errorf("a tool cannot be read: %w", t.err)
 	}
 	kind, fields := t.kind, t.fields
 	if f, ok := fields["type"]; ok && first(f.raw) != '"' {
-		return 0, fmt.Errorf("tool type must be a string")
+		return uncappedSearches, fmt.Errorf("tool type must be a string")
 	}
 	switch {
 	case contains([]string{"", "custom", "function", "namespace", "tool_definition", "tool_reference"}, kind):
