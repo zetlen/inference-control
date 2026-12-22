@@ -14,6 +14,71 @@ type field struct {
 	start, end int
 }
 
+// maxDepth is the most arrays and objects that a body may have inside each other. The schema or the
+// arguments of a tool come to about 30.
+const maxDepth = 64
+
+// tooDeep reports whether a body is nested further than maxDepth. Every level that is read costs another
+// pass over what it holds, so the depth is bounded before anything parses the body, and this allocates nothing.
+func tooDeep(body []byte) bool {
+	depth, quoted := 0, false
+	for i := 0; i < len(body); i++ {
+		switch c := body[i]; {
+		case quoted && c == '\\':
+			i++
+		case c == '"':
+			quoted = !quoted
+		case quoted:
+		case c == '[' || c == '{':
+			if depth++; depth > maxDepth {
+				return true
+			}
+		case c == ']' || c == '}':
+			depth--
+		}
+	}
+	return false
+}
+
+// length takes the length of a JSON value and keeps no copy of it.
+type length int
+
+func (n *length) UnmarshalJSON(b []byte) error {
+	*n = length(len(b))
+	return nil
+}
+
+// next reads a value with dec, which reads data, and returns the part of data that holds it. A copy at
+// every level would cost the size of the body times its depth. The capacity ends with the value, so an
+// append cannot write into the body.
+func next(dec *json.Decoder, data []byte) (field, error) {
+	var n length
+	if err := dec.Decode(&n); err != nil {
+		return field{}, err
+	}
+	end := int(dec.InputOffset())
+	start := end - int(n)
+	return field{data[start:end:end], start, end}, nil
+}
+
+// items is the values of a JSON array, each a part of raw and not a copy.
+func items(raw json.RawMessage) ([]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := dec.Token(); err != nil || t != json.Delim('[') {
+		return nil, fmt.Errorf("not a JSON array")
+	}
+	var out []json.RawMessage
+	for dec.More() {
+		f, err := next(dec, raw)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, f.raw)
+	}
+	_, err := dec.Token()
+	return out, err
+}
+
 // watched are the fields this program acts on. Some JSON readers ignore case, so a backend could take
 // "Model" for the model while this program reads "model".
 var watched = []string{"model", "models", "background", "n", "max_tokens", "max_output_tokens", "max_completion_tokens",
@@ -46,12 +111,11 @@ func topFields(body []byte) (map[string]field, error) {
 				return nil, fmt.Errorf("the body has %q; spell it %q", name, w)
 			}
 		}
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
+		f, err := next(dec, body)
+		if err != nil {
 			return nil, fmt.Errorf("the body is not valid JSON: %w", err)
 		}
-		end := int(dec.InputOffset())
-		fields[name] = field{raw, end - len(raw), end}
+		fields[name] = f
 	}
 	if _, err := dec.Token(); err != nil {
 		return nil, fmt.Errorf("the body is not valid JSON: %w", err)
@@ -278,8 +342,8 @@ func (r *request) readFallbacks(raw json.RawMessage) error {
 		r.fallbacks = []int64{r.maxOutput}
 		return nil
 	}
-	var entries []json.RawMessage
-	if json.Unmarshal(raw, &entries) != nil {
+	entries, err := items(raw)
+	if err != nil {
 		return fmt.Errorf("fallbacks is not \"default\" or a list")
 	}
 	// Anthropic and OpenRouter allow no more. The hold grows with the square of the number, so a long list

@@ -59,8 +59,8 @@ func first(raw json.RawMessage) byte {
 func linked(raw json.RawMessage) (media, error) {
 	switch first(raw) {
 	case '[':
-		var parts []json.RawMessage
-		if err := json.Unmarshal(raw, &parts); err != nil {
+		parts, err := items(raw)
+		if err != nil {
 			return media{}, err
 		}
 		var sum media
@@ -177,11 +177,11 @@ func picksModel(fields map[string]field) string {
 // inputTools returns the lists of tools in the input of a Responses request. Codex can send its tools
 // there, and a tool search can add the tools it found.
 func inputTools(fields map[string]field) []json.RawMessage {
-	var items, lists []json.RawMessage
+	var values, lists []json.RawMessage
 	if first(fields["input"].raw) == '[' {
-		json.Unmarshal(fields["input"].raw, &items)
+		values, _ = items(fields["input"].raw)
 	}
-	for _, it := range items {
+	for _, it := range values {
 		if item, err := topFields(it); err == nil {
 			lists = append(lists, item["tools"].raw)
 		}
@@ -190,11 +190,11 @@ func inputTools(fields map[string]field) []json.RawMessage {
 }
 
 func toolsPickModel(raw json.RawMessage) bool {
-	var tools []json.RawMessage
 	if first(raw) != '[' {
 		return false
 	}
-	if json.Unmarshal(raw, &tools) != nil {
+	tools, err := items(raw)
+	if err != nil {
 		return true
 	}
 	return slices.ContainsFunc(tools, toolPicksModel)
@@ -231,8 +231,8 @@ func aboutModel(name string) bool { return strings.Contains(strings.ToLower(name
 func settingPicksModel(raw json.RawMessage) bool {
 	switch first(raw) {
 	case '[':
-		var items []json.RawMessage
-		return json.Unmarshal(raw, &items) != nil || slices.ContainsFunc(items, settingPicksModel)
+		values, err := items(raw)
+		return err != nil || slices.ContainsFunc(values, settingPicksModel)
 	case '{':
 		fields, err := topFields(raw)
 		if err != nil {
@@ -252,8 +252,8 @@ func messagesPickModel(raw json.RawMessage) bool {
 	if first(raw) != '[' {
 		return false
 	}
-	var msgs []json.RawMessage
-	if json.Unmarshal(raw, &msgs) != nil {
+	msgs, err := items(raw)
+	if err != nil {
 		return true
 	}
 	for _, m := range msgs {
@@ -272,8 +272,8 @@ func blocksPickModel(raw json.RawMessage) bool {
 	if first(raw) != '[' {
 		return false
 	}
-	var blocks []json.RawMessage
-	if json.Unmarshal(raw, &blocks) != nil {
+	blocks, err := items(raw)
+	if err != nil {
 		return true
 	}
 	for _, b := range blocks {
@@ -370,8 +370,8 @@ func anthropicContextManagement(raw json.RawMessage) error {
 	if !ok || string(bytes.TrimSpace(f.raw)) == "null" {
 		return nil
 	}
-	var edits []json.RawMessage
-	if first(f.raw) != '[' || json.Unmarshal(f.raw, &edits) != nil {
+	edits, err := items(f.raw)
+	if err != nil {
 		return fmt.Errorf("context_management.edits must be a JSON array")
 	}
 	for _, ed := range edits {
@@ -388,8 +388,8 @@ func anthropicContextManagement(raw json.RawMessage) error {
 }
 
 func anthropicMessages(raw json.RawMessage) (int64, error) {
-	var msgs []json.RawMessage
-	if first(raw) != '[' || json.Unmarshal(raw, &msgs) != nil {
+	msgs, err := items(raw)
+	if err != nil {
 		return 0, fmt.Errorf("messages must be a JSON array")
 	}
 	var searches int64
@@ -411,8 +411,8 @@ func anthropicMessages(raw json.RawMessage) (int64, error) {
 }
 
 func anthropicBlocks(raw json.RawMessage) (int64, error) {
-	var blocks []json.RawMessage
-	if first(raw) != '[' || json.Unmarshal(raw, &blocks) != nil {
+	blocks, err := items(raw)
+	if err != nil {
 		return 0, fmt.Errorf("content must be a JSON array")
 	}
 	var searches int64
@@ -482,8 +482,8 @@ func anthropicTools(raw json.RawMessage) (int64, error) {
 	if len(raw) == 0 || string(bytes.TrimSpace(raw)) == "null" {
 		return 0, nil
 	}
-	var tools []json.RawMessage
-	if first(raw) != '[' || json.Unmarshal(raw, &tools) != nil {
+	tools, err := items(raw)
+	if err != nil {
 		return 0, fmt.Errorf("tools must be a JSON array")
 	}
 	var searches int64
@@ -564,8 +564,8 @@ func openAISearches(fields map[string]field) int64 {
 
 // toolSearches adds up the web searches that a list of tools allows, at most `most` for each tool.
 func toolSearches(raw json.RawMessage, most int64) int64 {
-	var tools []json.RawMessage
-	if first(raw) != '[' || json.Unmarshal(raw, &tools) != nil {
+	tools, err := items(raw)
+	if err != nil {
 		return 0
 	}
 	var searches int64
@@ -600,7 +600,7 @@ func openRouterSearches(tool map[string]field) int64 {
 func searchesFirst(fields map[string]field) int64 {
 	var plugins []json.RawMessage
 	if first(fields["plugins"].raw) == '[' {
-		json.Unmarshal(fields["plugins"].raw, &plugins)
+		plugins, _ = items(fields["plugins"].raw)
 	}
 	for _, p := range plugins {
 		if plugin, err := topFields(p); err == nil && text(plugin["id"].raw) == "web" {
@@ -706,12 +706,11 @@ func geminiFields(raw json.RawMessage) (map[string]field, error) {
 			return nil, fmt.Errorf("the body has %q; spell it %q", name, prev)
 		}
 		lower[lk] = canon
-		var val json.RawMessage
-		if err := dec.Decode(&val); err != nil {
+		f, err := next(dec, raw)
+		if err != nil {
 			return nil, fmt.Errorf("the body is not valid JSON: %w", err)
 		}
-		end := int(dec.InputOffset())
-		fields[canon] = field{val, end - len(val), end}
+		fields[canon] = f
 	}
 	if _, err := dec.Token(); err != nil {
 		return nil, fmt.Errorf("the body is not valid JSON: %w", err)
@@ -941,12 +940,12 @@ func parseGeminiGenConfig(raw json.RawMessage, r *request) error {
 }
 
 func geminiContentsMedia(raw json.RawMessage) (media, error) {
-	var items []json.RawMessage
-	if first(raw) != '[' || json.Unmarshal(raw, &items) != nil {
+	contents, err := items(raw)
+	if err != nil {
 		return media{}, fmt.Errorf("contents must be a JSON array")
 	}
 	var sum media
-	for _, item := range items {
+	for _, item := range contents {
 		n, err := geminiContentMedia(item)
 		if err != nil {
 			return media{}, err
@@ -965,8 +964,8 @@ func geminiContentMedia(raw json.RawMessage) (media, error) {
 	if !ok || isNullRaw(pf.raw) {
 		return media{}, nil
 	}
-	var parts []json.RawMessage
-	if first(pf.raw) != '[' || json.Unmarshal(pf.raw, &parts) != nil {
+	parts, err := items(pf.raw)
+	if err != nil {
 		return media{}, fmt.Errorf("content.parts must be a JSON array")
 	}
 	var sum media
@@ -1014,8 +1013,8 @@ func geminiPartMedia(raw json.RawMessage) (media, error) {
 			return media{}, fmt.Errorf("functionResponse cannot be read: %w", err)
 		}
 		if rp, ok := fr["parts"]; ok && !isNullRaw(rp.raw) {
-			var sub []json.RawMessage
-			if first(rp.raw) != '[' || json.Unmarshal(rp.raw, &sub) != nil {
+			sub, err := items(rp.raw)
+			if err != nil {
 				return media{}, fmt.Errorf("functionResponse.parts must be a JSON array")
 			}
 			for _, sp := range sub {
@@ -1031,8 +1030,8 @@ func geminiPartMedia(raw json.RawMessage) (media, error) {
 }
 
 func geminiToolsCheck(raw json.RawMessage) (int64, string, error) {
-	var tools []json.RawMessage
-	if first(raw) != '[' || json.Unmarshal(raw, &tools) != nil {
+	tools, err := items(raw)
+	if err != nil {
 		return 0, "", fmt.Errorf("tools must be a JSON array")
 	}
 	var searches int64
@@ -1048,8 +1047,8 @@ func geminiToolsCheck(raw json.RawMessage) (int64, string, error) {
 			}
 			switch name {
 			case "functionDeclarations":
-				var decls []json.RawMessage
-				if first(f.raw) != '[' || json.Unmarshal(f.raw, &decls) != nil {
+				decls, err := items(f.raw)
+				if err != nil {
 					return 0, "", fmt.Errorf("functionDeclarations must be a JSON array")
 				}
 				for _, d := range decls {

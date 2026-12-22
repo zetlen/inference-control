@@ -36,11 +36,20 @@ func forbidden(format string, a ...any) error {
 	return refusal{403, "permission_error", fmt.Sprintf(format, a...)}
 }
 
-// allowBody checks everything but the length of the answer.
-func (r restrictions) allowBody(format string, body []byte) error {
+// allowBytes checks a body before anything parses it, because what parsing costs grows with its size and
+// its depth.
+func (r restrictions) allowBytes(body []byte) error {
 	if r.MaxRequestBytes != nil && int64(len(body)) > *r.MaxRequestBytes {
 		return forbidden("This request has %d bytes, and this key's max-request-bytes is %d.", len(body), *r.MaxRequestBytes)
 	}
+	if tooDeep(body) {
+		return refusal{400, "invalid_request_error", fmt.Sprintf("The body has arrays and objects more than %d deep.", maxDepth)}
+	}
+	return nil
+}
+
+// allowBody checks what the body asks for.
+func (r restrictions) allowBody(format string, body []byte) error {
 	if len(r.Block) == 0 {
 		return nil
 	}
@@ -193,11 +202,11 @@ func each(raw json.RawMessage, read func(json.RawMessage) error) error {
 	case '{':
 		return read(raw)
 	case '[':
-		var items []json.RawMessage
-		if err := json.Unmarshal(raw, &items); err != nil {
+		values, err := items(raw)
+		if err != nil {
 			return err
 		}
-		for _, it := range items {
+		for _, it := range values {
 			if err := each(it, read); err != nil {
 				return err
 			}
