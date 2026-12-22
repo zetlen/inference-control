@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -628,6 +629,61 @@ func TestARequestReachesTheBackendWithOnlyItsModelNameAndCredentialChanged(t *te
 	}
 	if head.Get("Authorization") != "Bearer backend-secret" || strings.Contains(fmt.Sprint(head), k) {
 		t.Errorf("the backend got the wrong credential: %v", head)
+	}
+}
+
+func TestOnlyKnownHeadersAndQueriesReachTheBackend(t *testing.T) {
+	var got http.Header
+	calls := 0
+	x := start(t, func(w http.ResponseWriter, r *http.Request) {
+		got, calls = r.Header, calls+1
+		answer(w, r)
+	})
+	k := x.key(roomy)
+	send := func(query string, head map[string]string) int {
+		t.Helper()
+		req, err := http.NewRequest("POST", x.url+pathResponses+query, strings.NewReader(`{"model":"gpt-6.1-terra","input":"hi"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+k)
+		for name, v := range head {
+			req.Header.Set(name, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	kept := map[string]string{"User-Agent": "codex_exec/0.179.0", "Accept": "text/event-stream", "Content-Type": "application/json",
+		"X-Codex-Beta-Features": "remote_compaction_v2", "Session-Id": "s", "X-Session-Id": "s", "HTTP-Referer": "https://x", "X-Title": "x", "X-OpenRouter-Title": "x"}
+	dropped := map[string]string{"OpenAI-Project": "proj_other", "OpenAI-Organization": "org_other", "X-Codex-Exclude": "usage",
+		"X-OpenRouter-Cache": "true", "X-Forwarded-For": "10.0.0.1", "Cookie": "c=1", "X-Of-Tomorrow": "x"}
+	all := maps.Clone(kept)
+	maps.Copy(all, dropped)
+	calls = 0
+	if status := send("", all); status != 200 || calls != 1 {
+		t.Fatalf("got %d after %d calls", status, calls)
+	}
+	for name, v := range kept {
+		if got.Get(name) != v {
+			t.Errorf("%s reached the backend as %q, want %q", name, got.Get(name), v)
+		}
+	}
+	for name := range dropped {
+		if v := got.Get(name); v != "" {
+			t.Errorf("%s reached the backend as %q", name, v)
+		}
+	}
+
+	calls = 0
+	for _, query := range []string{"?project=proj_other", "?beta=true&service_tier=priority", "?beta=true&project;x=1", "?%zz"} {
+		if status := send(query, nil); status != 400 || calls != 0 {
+			t.Errorf("%s: got %d after %d calls, want 400 and none", query, status, calls)
+		}
 	}
 }
 
