@@ -143,10 +143,19 @@ func (f field) replace(body []byte, v any) []byte {
 	return bytes.Join([][]byte{body[:f.start], b, body[f.end:]}, nil)
 }
 
-// count reads a whole number of at least zero, however JSON spells it.
+// count reads a whole number of at least zero, however JSON spells it. One above 10^12 counts as that, which
+// no limit has room for. If it counted as unreadable, a caller could take it for the lower default.
 func (f field) count() (int64, bool) {
 	var n float64
-	if json.Unmarshal(f.raw, &n) != nil || n < 0 || n > 1e12 || n != math.Trunc(n) {
+	if json.Unmarshal(f.raw, &n) != nil {
+		// A number fails only when it is too large for a float64.
+		if c := first(f.raw); c < '0' || c > '9' {
+			return 0, false
+		}
+		n = math.Inf(1)
+	}
+	n = min(n, 1e12)
+	if n < 0 || n != math.Trunc(n) {
 		return 0, false
 	}
 	return int64(n), true
@@ -176,11 +185,13 @@ type request struct {
 	geminiSearch   bool
 	wantsImageOut  bool
 	wantsAudioOut  bool
-	hasFallbacks   bool    // request asked for server-side fallback models
-	fallbacks      []int64 // the longest answer of each fallback, which is billed on top of the answer it replaces
-	fallbackFast   bool    // a fallback runs at the fast speed and price
-	picks          string  // what can bring in another model, if anything
-	strictErr      error   // violation of the strict Anthropic allowlist (enforced when backend does not report costs)
+	hasFallbacks   bool     // request asked for server-side fallback models
+	fallbacks      []int64  // the longest answer of each fallback, which is billed on top of the answer it replaces
+	fallbackModels []string // the models of the fallbacks that name one
+	compacts       bool     // Claude can sum up the conversation first, which is an answer of its own
+	fallbackFast   bool     // a fallback runs at the fast speed and price
+	picks          string   // what can bring in another model, if anything
+	strictErr      error    // violation of the strict Anthropic allowlist (enforced when backend does not report costs)
 }
 
 // defaultMaxOutput is held back for a call that does not say how long its answer may be.
@@ -305,8 +316,9 @@ func readRequest(format string, body []byte) (request, error) {
 		r.webSearches, r.strictErr = anthropicValidate(fields, r.uses)
 		// On Anthropic, max_tokens bounds each sampling iteration; web_search can run up to 1+max_uses iterations.
 		r.searchTurns = r.webSearches
+		r.compacts = compacts(fields["context_management"].raw)
 	} else {
-		r.webSearches = openAISearches(fields, r.uses.tools)
+		r.webSearches = openAISearches(format, fields, r.uses.tools)
 	}
 	// OpenRouter takes a service tier in every format, and OpenAI in its own.
 	dearer, err := dearerTier("service_tier", fields["service_tier"].raw)
@@ -444,6 +456,9 @@ func (r *request) readFallbacks(raw json.RawMessage) error {
 		if err != nil {
 			return fmt.Errorf("a fallback cannot be read: %w", err)
 		}
+		if m := text(entry["model"].raw); m != "" {
+			r.fallbackModels = append(r.fallbackModels, m)
+		}
 		out := r.maxOutput
 		if f := entry["max_tokens"]; !isNullRaw(f.raw) {
 			n, ok := f.count()
@@ -470,16 +485,22 @@ func (r *request) readFallbacks(raw json.RawMessage) error {
 }
 
 // most is held for the call to a model while it runs, and counted when the backend does not say what the
-// call used. No text has more tokens than bytes.
+// call used. No text has more tokens than bytes. A flex call is held at the full price, because the answer
+// may not say that the lower one applied.
 func (r request) most(model string) usage {
 	prompt := int64(len(r.body)) + r.media.bytes + r.media.images*imageTokens(model)
 	// What bounds the answer comes from the caller, and the products can pass an int64.
 	turns := satAdd(1, r.searchTurns)
+	if r.compacts {
+		// The answer reads the summary and what came after it, which can be nearly everything.
+		turns = satAdd(turns, 1)
+		prompt = satAdd(satMul(prompt, 2), r.maxOutput)
+	}
 	in, out := prompt, satMul(r.maxOutput, turns)
 	for _, longest := range r.fallbacks {
 		// A fallback also reads what the models before it wrote.
 		in = satAdd(in, satAdd(prompt, out))
 		out = satAdd(out, satMul(longest, turns))
 	}
-	return usage{Input: in, Output: out, WebSearches: r.webSearches * int64(1+len(r.fallbacks)), Fast: r.fast || r.fallbackFast, Flex: r.flex, USGeo: r.usGeo, Speed: r.speed, InferenceGeo: r.inferenceGeo, GeminiSearch: r.geminiSearch}
+	return usage{Input: in, Output: out, WebSearches: satMul(r.webSearches, int64(1+len(r.fallbacks))), Fast: r.fast || r.fallbackFast, USGeo: r.usGeo, Speed: r.speed, InferenceGeo: r.inferenceGeo, GeminiSearch: r.geminiSearch}
 }

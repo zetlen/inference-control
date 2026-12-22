@@ -796,7 +796,7 @@ func TestEveryWebSearchACallAllowsIsHeld(t *testing.T) {
 		{"search options", formatChat, `"web_search_options":{}`, 1},
 		{"Claude's tool", formatAnthropic, `"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}]`, 5},
 		{"Claude's tool with no limit", formatAnthropic, `"tools":[{"type":"web_search_20250305","name":"web_search"}]`, uncappedSearches},
-		{"Claude's tool with a limit that is too high", formatAnthropic, `"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5000}]`, 1000},
+		{"Claude's tool with a limit that is too high", formatAnthropic, `"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5000}]`, 5000},
 	} {
 		r, err := readRequest(c.format, []byte(`{"model":"m",`+c.fields+`}`))
 		if err != nil || r.webSearches != c.want {

@@ -359,6 +359,10 @@ func (s *server) serveCandidates(w http.ResponseWriter, r *http.Request, k key, 
 		to, q := cand.to, cand.req
 		most := q.most(to.model)
 		dearest := to.price.dearest(most.promptTokens())
+		for _, model := range q.fallbackModels {
+			p, _ := s.priceForModel(r.Context(), to, model)
+			dearest = maxDearest(dearest, p.dearest(most.promptTokens()))
+		}
 		if q.hasFallbacks && to.backend.Estimate != nil {
 			dearest = maxDearest(dearest, to.backend.Estimate.dearest(most.promptTokens()))
 		}

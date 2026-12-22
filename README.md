@@ -260,7 +260,7 @@ with a 429. The gateway never removes a tool or lowers a maximum, because the bo
   settings of an OpenRouter account. Leave web search off there.
 - `max-request-bytes` counts the bytes of the body. The number of tokens is not known before the call.
 - `max-output-tokens` is for the whole call. The answers of `n` or `candidateCount`, the extra answer that each of
-  Claude's web searches allows, and the answers of `fallbacks` all count. A call that sets no maximum above zero is
+  Claude's web searches allows, the summary of a compacted conversation, and the answers of `fallbacks` all count. A call that sets no maximum above zero is
   refused, and so is one with the unseen parts above or with a tool that OpenRouter runs. Codex sets no maximum,
   so it cannot use a key with this restriction.
 - `max-in-flight` counts the calls that are running. When the gateway is killed in the middle of a call, nobody
@@ -351,14 +351,15 @@ have no output tokens and hold only for the input body and any linked images, se
 at one token for each byte of text, each image at 5,000 tokens for a Claude or Gemini model and 50,000 for any
 other, the longest answer it allows (or the model's `outputTokenLimit` on Gemini when `maxOutputTokens` is
 omitted), the one-hour cache write price, any prompt-size price tier the request could reach, `candidateCount`, audio/image rates,
-service tiers, and billed server tool fees. A call with `fallbacks` holds for every model it lists, because each one that starts to answer is billed. On Anthropic (where the backend does not report costs),
+service tiers (`flex` at the full price, in case the answer does not say that it applied), and billed server tool fees. A call with `fallbacks` holds for every model it lists, at the highest of their prices, because each one that starts to answer is billed. A call that lets Claude compact the conversation holds for the summary too: another answer, and reading the conversation twice. On Anthropic (where the backend does not report costs),
 `web_fetch` and `code_execution` are refused because their token or container costs cannot be bounded;
 `web_search` requires `max_uses` and holds the per-search fee plus `1 + max_uses` output turns, though
 search result input tokens cannot be bounded ahead of time and can overshoot the hold until the call
-settles. On Responses and Chat Completions, a web search tool holds the per-search fee for the number of
-searches in `max_tool_calls`, or for 30 when the call does not set it. Codex does not set it, so each of its
+settles. On Responses, a web search tool holds the per-search fee for the number of searches in
+`max_tool_calls`, or for 30 when the call does not set it. Chat Completions has no such field, so it always holds
+for 30 there. Codex does not set it, so each of its
 calls with web search on holds $0.30 for searches at $0.01 each until it settles. OpenRouter's own search
-tool holds for its `max_uses`, and its `web` plugin and `web_search_options` for one search. A `service_tier` of
+tool holds for its `max_uses`, but for no more than 30, and its `web` plugin and `web_search_options` for one search. A `service_tier` of
 `priority` or `fast` holds for twice the price, and counts twice an estimated price even if the backend served the
 call at a lower tier. A tier whose price is not known, such as `ultrafast`, is refused. A
 tier that is set in the backend account's own settings is not seen, so leave it at the default there. An uncapped

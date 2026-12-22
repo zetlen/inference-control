@@ -61,7 +61,7 @@ func mediaOf(part map[string]field) (media, error) {
 	has := func(name string) bool { f, ok := part[name]; return ok && string(f.raw) != `""` }
 	kind := text(part["type"].raw)
 	image := kind == "image" || kind == "input_image" || kind == "image_url"
-	link := has("file_id") || has("file_url") || has("video_url")
+	link := has("file_id") || has("file_url") || has("video_url") || has("audio_url")
 
 	var data int64
 	if has("image_url") {
@@ -244,10 +244,29 @@ func anthropicValidate(fields map[string]field, u uses) (int64, error) {
 	var searches int64
 	for _, t := range u.tools {
 		n, err := anthropicTool(t)
-		searches += n
+		searches = satAdd(searches, n)
 		note(err)
 	}
 	return searches, firstErr
+}
+
+// compacts reports whether a context_management can make Claude sum up the conversation before it answers.
+func compacts(raw json.RawMessage) bool {
+	if first(raw) != '{' {
+		return false
+	}
+	cm, err := topFields(raw)
+	if err != nil {
+		return true
+	}
+	edits, err := items(cm["edits"].raw)
+	if err != nil {
+		return !isNullRaw(cm["edits"].raw)
+	}
+	return slices.ContainsFunc(edits, func(raw json.RawMessage) bool {
+		edit, err := topFields(raw)
+		return err != nil || strings.HasPrefix(text(edit["type"].raw), "compact")
+	})
 }
 
 func anthropicContextManagement(raw json.RawMessage) error {
@@ -310,7 +329,7 @@ func anthropicTool(t tool) (int64, error) {
 			if n < 1 {
 				n = uncappedSearches
 			}
-			return min(n, 1000), fmt.Errorf("tool %q max_uses must be a whole number from 1 to 1000", kind)
+			return n, fmt.Errorf("tool %q max_uses must be a whole number from 1 to 1000", kind)
 		}
 		return n, nil
 	default:
@@ -323,10 +342,11 @@ func anthropicTool(t tool) (int64, error) {
 const uncappedSearches = 30
 
 // openAISearches returns the most web searches that the tools of a Responses or Chat Completions request
-// allow. All of the backend's tools share the limit in max_tool_calls.
-func openAISearches(fields map[string]field, tools []tool) int64 {
+// allow. In Responses, all of the backend's tools share the limit in max_tool_calls. Chat Completions has no
+// such field, so a backend ignores it there.
+func openAISearches(format string, fields map[string]field, tools []tool) int64 {
 	most := int64(uncappedSearches)
-	if f := fields["max_tool_calls"]; !isNullRaw(f.raw) {
+	if f := fields["max_tool_calls"]; format == formatResponses && !isNullRaw(f.raw) {
 		if n, ok := f.count(); ok {
 			most = n
 		}
