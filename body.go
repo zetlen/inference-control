@@ -86,7 +86,7 @@ var watched = []string{"model", "models", "background", "n", "max_tokens", "max_
 	"messages", "input", "tools", "tool", "definition", "context_management", "edits",
 	"preset", "plugins", "route", "fallbacks",
 	"type", "content", "output", "source", "url", "image_url", "video_url", "file", "file_id", "file_url", "file_data", "id",
-	"speed", "inference_geo", "container", "mcp_servers", "max_uses", "stream"}
+	"speed", "inference_geo", "container", "mcp_servers", "max_uses", "stream", "service_tier", "max_tool_calls", "web_search_options", "n_predict", "provider", "options"}
 
 // topFields finds the top-level values of a JSON object without changing a byte of it. A name that
 // appears twice is refused: this program and the backend could each read a different one, and a caller
@@ -155,7 +155,7 @@ type request struct {
 	media          media // images and audio the body links or embeds
 	webSearches    int64 // maximum billed web searches held for the request
 	searchTurns    int64 // searches that each allow another answer of maxOutput tokens
-	fast           bool  // speed: "fast" or Gemini serviceTier "priority" (up to 2x token pricing)
+	fast           bool  // speed: "fast", or a service tier of "priority" or "fast" (up to 2x token pricing)
 	flex           bool  // Gemini serviceTier "flex"
 	usGeo          bool  // inference_geo: "us" (1.1x token pricing)
 	speed          string
@@ -250,6 +250,17 @@ func readRequest(format string, body []byte) (request, error) {
 		r.searchTurns = r.webSearches
 	} else {
 		r.webSearches = openAISearches(fields)
+	}
+	// OpenRouter takes a service tier in every format, and OpenAI in its own.
+	if f := fields["service_tier"]; !isNullRaw(f.raw) {
+		switch tier := text(f.raw); tier {
+		case "auto", "default", "standard", "standard_only", "flex":
+		case "priority", "fast":
+			r.fast, r.speed = true, tier
+		default:
+			// A tier such as ultrafast costs more than the price that is held, by an amount nobody lists.
+			return request{}, fmt.Errorf("service_tier %.40s is not supported, because its price is not known; use default, flex, priority or fast", f.raw)
+		}
 	}
 	r.webSearches += searchesFirst(fields)
 	var bound int64

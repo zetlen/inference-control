@@ -951,6 +951,41 @@ func TestAHoldBelowZeroIsAFaultOfTheGateway(t *testing.T) {
 	}
 }
 
+func TestADearerServiceTierIsHeldAtItsPriceOrRefused(t *testing.T) {
+	for _, c := range []struct {
+		tier           string
+		dearer, refuse bool
+	}{
+		{`null`, false, false},
+		{`"auto"`, false, false},
+		{`"default"`, false, false},
+		{`"standard_only"`, false, false},
+		{`"flex"`, false, false},
+		{`"priority"`, true, false},
+		{`"fast"`, true, false},
+		{`"ultrafast"`, false, true},
+		{`["priority"]`, false, true},
+	} {
+		for _, format := range []string{formatAnthropic, formatResponses, formatChat} {
+			r, err := readRequest(format, []byte(`{"model":"m","service_tier":`+c.tier+`}`))
+			if r.most("m").Fast != c.dearer || (err != nil) != c.refuse {
+				t.Errorf("%s in %s: held at the dearer price: %v, error %v", c.tier, format, r.most("m").Fast, err)
+			}
+		}
+	}
+}
+
+func TestAFieldThatRaisesTheHoldIsRefusedInAnotherCase(t *testing.T) {
+	for _, field := range []string{
+		`"Max_Tool_Calls":100`, `"Web_Search_Options":{}`, `"Service_Tier":"priority"`, `"N_Predict":100000`,
+		`"Provider":{"options":{"openai":{"max_tokens":100000}}}`, `"provider":{"Options":{"openai":{"max_tokens":100000}}}`,
+	} {
+		if _, err := readRequest(formatChat, []byte(`{"model":"m","max_tokens":10,`+field+`}`)); err == nil {
+			t.Errorf("%s was accepted, and a backend that ignores case would act on it", field)
+		}
+	}
+}
+
 func TestMediaIsHeldAtItsMostOrRefused(t *testing.T) {
 	for _, c := range []struct {
 		what, format, content string

@@ -353,7 +353,10 @@ search result input tokens cannot be bounded ahead of time and can overshoot the
 settles. On Responses and Chat Completions, a web search tool holds the per-search fee for the number of
 searches in `max_tool_calls`, or for 30 when the call does not set it. Codex does not set it, so each of its
 calls with web search on holds $0.30 for searches at $0.01 each until it settles. OpenRouter's own search
-tool holds for its `max_uses`, and its `web` plugin and `web_search_options` for one search. An uncapped
+tool holds for its `max_uses`, and its `web` plugin and `web_search_options` for one search. A `service_tier` of
+`priority` or `fast` holds for twice the price, and counts twice an estimated price even if the backend served the
+call at a lower tier. A tier whose price is not known, such as `ultrafast`, is refused. A
+tier that is set in the backend account's own settings is not seen, so leave it at the default there. An uncapped
 call that searches more than 30 times, the text that searches add to the input, and a search that costs more than the
 model's listed price can overshoot the hold until the call settles. On Gemini, `cachedContent`, `fileData`, inline video, and unbounded server tools (`codeExecution`,
 `urlContext`, `googleMaps`, `fileSearch`, `computerUse`, `mcpServers`) are refused; `googleSearch` is
