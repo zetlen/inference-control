@@ -303,7 +303,7 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 	}
 	// The primary backend decides whether the request is allowed. Another one that cannot take it is
 	// skipped, wherever a cooldown or an earlier turn has put it in the order.
-	var eligible []route
+	var eligible []candidate
 	var unsuitable error
 	for _, to := range candidates {
 		var no error
@@ -315,7 +315,7 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 			no = k.Restrictions.allowModel(to.listing)
 		}
 		if no == nil {
-			eligible = append(eligible, to)
+			eligible = append(eligible, candidate{to: to, req: q})
 			continue
 		}
 		unsuitable = no
@@ -329,11 +329,24 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		return
 	}
 
+	s.serveCandidates(w, r, k, format, eligible, convKey, hasConv, s.refuse)
+}
+
+// candidate is a route that can take the call, with the request as it goes there.
+type candidate struct {
+	to     route
+	req    request
+	suffix string // the path and query on a Gemini backend
+}
+
+// serveCandidates tries the candidates in order until one answers. When none is left, the caller gets the
+// last backend's error, or else why no call could be held. refuse writes a refusal in the caller's format.
+func (s *server) serveCandidates(w http.ResponseWriter, r *http.Request, k key, format string, eligible []candidate, convKey [32]byte, hasConv bool, refuse func(http.ResponseWriter, string, error)) {
 	kid := k.ID
 	var holdErr error
 	var passOn func() // writes the last backend's error, for when no other backend can be tried
-	for i, to := range eligible {
-		canFallback := i < len(eligible)-1
+	for i, cand := range eligible {
+		to, q := cand.to, cand.req
 		most := q.most(to.model)
 		dearest := to.price.dearest(most.promptTokens())
 		if q.hasFallbacks && to.backend.Estimate != nil {
@@ -341,6 +354,7 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		}
 		c := call{KeyID: &kid, Format: format, ModelAsked: q.model, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: most.total(), Cost: dearest.cost(most)}
 		var remainingUSD *usd
+		var err error
 		if c.ID, remainingUSD, err = s.store.hold(r.Context(), c, s.now()); err != nil {
 			holdErr = err
 			if to.primary || !overLimit(err) {
@@ -348,29 +362,7 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 			}
 			continue
 		}
-		s.running.Add(1)
-		// The call outlives the caller's connection, so hanging up does not hide what it used.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), maxCall)
-		o := s.forward(ctx, w, r, k.Name, q, c, to, remainingUSD, canFallback)
-		if q.fast && !o.Fast {
-			o.Fast = true
-			if o.Speed == "" {
-				o.Speed = q.speed
-			}
-		}
-		if q.usGeo && !o.USGeo {
-			o.USGeo = true
-			if o.InferenceGeo == "" {
-				o.InferenceGeo = q.inferenceGeo
-			}
-		}
-		for j := range o.iterations {
-			o.iterations[j].Fast = o.Fast
-			o.iterations[j].USGeo = o.USGeo
-		}
-		s.finish(ctx, c, to, o)
-		cancel()
-		s.running.Done()
+		o := s.attempt(w, r, k.Name, cand, c, remainingUSD, i < len(eligible)-1)
 		if o.retryable {
 			s.markCooldown(to.backend.Name, o.retryAfter)
 			passOn = o.passOn
@@ -388,7 +380,44 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		passOn()
 		return
 	}
-	s.refuse(w, k.Name, holdErr)
+	refuse(w, k.Name, holdErr)
+}
+
+// attempt sends one held call to its backend and records what it used.
+func (s *server) attempt(w http.ResponseWriter, r *http.Request, keyName string, cand candidate, c call, remainingUSD *usd, canFallback bool) outcome {
+	s.running.Add(1)
+	// Deferred calls run last first, so the call is canceled before it stops counting as running.
+	defer s.running.Done()
+	// The call outlives the caller's connection, so hanging up does not hide what it used.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), maxCall)
+	defer cancel()
+	o := s.forwardAt(ctx, w, r, keyName, cand.req, c, cand.to, cand.suffix, remainingUSD, canFallback)
+	asRequested(&o, c.Format, cand.req)
+	s.finish(ctx, c, cand.to, o)
+	return o
+}
+
+// asRequested takes from the request what sets the price and the answer does not confirm: the speed and
+// the geography. Outside Gemini, an answer that names a cheaper one does not lower the price.
+func asRequested(o *outcome, format string, q request) {
+	// Google names the tier that it served, which can be lower than the one asked for, so a Gemini answer
+	// that names a tier is believed.
+	if q.fast && !o.Fast && (format != formatGemini || o.Speed == "") {
+		o.Fast = true
+		if o.Speed == "" {
+			o.Speed = q.speed
+		}
+	}
+	if q.usGeo && !o.USGeo {
+		o.USGeo = true
+		if o.InferenceGeo == "" {
+			o.InferenceGeo = q.inferenceGeo
+		}
+	}
+	for j := range o.iterations {
+		o.iterations[j].Fast = o.Fast
+		o.iterations[j].USGeo = o.USGeo
+	}
 }
 
 func freeNeedsTokenLimit(model string) error {
@@ -426,10 +455,6 @@ func setCallHeaders(w http.ResponseWriter, callID int64, remainingUSD *usd) {
 	} else {
 		w.Header().Del("X-Inference-Control-Remaining-USD")
 	}
-}
-
-func (s *server) forward(ctx context.Context, w http.ResponseWriter, r *http.Request, keyName string, q request, c call, to route, remainingUSD *usd, canFallback bool) outcome {
-	return s.forwardAt(ctx, w, r, keyName, q, c, to, "", remainingUSD, canFallback)
 }
 
 func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.Request, keyName string, q request, c call, to route, upstreamSuffix string, remainingUSD *usd, canFallback bool) outcome {
@@ -887,13 +912,8 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 		s.refuseGemini(w, k.Name, refusal{403, "permission_error", "This key is limited to certain models, so it cannot use " + q.picks + "."})
 		return
 	}
-	type geminiCandidate struct {
-		to     route
-		req    request
-		suffix string
-	}
 	// As in serveCall, only the primary backend can refuse the request.
-	var eligible []geminiCandidate
+	var eligible []candidate
 	var unsuitable error
 	for _, to := range candidates {
 		var no error
@@ -925,58 +945,14 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 		if altSSE {
 			suffix += "?alt=sse"
 		}
-		eligible = append(eligible, geminiCandidate{to: to, req: cq, suffix: suffix})
+		eligible = append(eligible, candidate{to: to, req: cq, suffix: suffix})
 	}
 	if len(eligible) == 0 {
 		s.refuseGemini(w, k.Name, unsuitable)
 		return
 	}
 
-	kid := k.ID
-	var holdErr error
-	var passOn func()
-	for i, cand := range eligible {
-		to, cq := cand.to, cand.req
-		canFallback := i < len(eligible)-1
-		most := cq.most(to.model)
-		dearest := to.price.dearest(most.promptTokens())
-		c := call{KeyID: &kid, Format: formatGemini, ModelAsked: modelPart, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: most.total(), Cost: dearest.cost(most)}
-		var remainingUSD *usd
-		if c.ID, remainingUSD, err = s.store.hold(r.Context(), c, s.now()); err != nil {
-			holdErr = err
-			if to.primary || !overLimit(err) {
-				break
-			}
-			continue
-		}
-		s.running.Add(1)
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), maxCall)
-		o := s.forwardAt(ctx, w, r, k.Name, cq, c, to, cand.suffix, remainingUSD, canFallback)
-		if cq.fast && !o.Fast && o.Speed == "" {
-			o.Fast = true
-			o.Speed = cq.speed
-		}
-		s.finish(ctx, c, to, o)
-		cancel()
-		s.running.Done()
-		if o.retryable {
-			s.markCooldown(to.backend.Name, o.retryAfter)
-			passOn = o.passOn
-			continue
-		}
-		if o.status >= 200 && o.status < 300 {
-			s.clearCooldown(to.backend.Name)
-			if hasConv {
-				s.setAffinity(convKey, to.backend.Name, to.model)
-			}
-		}
-		return
-	}
-	if passOn != nil && (holdErr == nil || overLimit(holdErr)) {
-		passOn()
-		return
-	}
-	s.refuseGemini(w, k.Name, holdErr)
+	s.serveCandidates(w, r, k, formatGemini, eligible, convKey, hasConv, s.refuseGemini)
 }
 
 func (s *server) serveGeminiCountTokens(w http.ResponseWriter, r *http.Request, k key, modelPart string, body []byte) {
@@ -993,11 +969,17 @@ func (s *server) serveGeminiCountTokens(w http.ResponseWriter, r *http.Request, 
 		s.refuseGemini(w, k.Name, err)
 		return
 	}
-	to, err := s.route(r.Context(), k, formatGemini, modelPart)
+	all, err := s.store.backends(r.Context())
 	if err != nil {
 		s.refuseGemini(w, k.Name, err)
 		return
 	}
+	matches, _, err := s.lookup(r.Context(), all, k, formatGemini, modelPart)
+	if err != nil {
+		s.refuseGemini(w, k.Name, err)
+		return
+	}
+	to := matches[0]
 	if !validGeminiModelID(to.model) {
 		s.refuseGemini(w, k.Name, refusal{500, "api_error", "The routed model name is not valid."})
 		return
