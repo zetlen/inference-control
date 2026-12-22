@@ -25,12 +25,13 @@ const (
 // connection to look into it.
 func emptyDatabase(t *testing.T, statements ...string) (string, *pgxpool.Pool) {
 	t.Helper()
+	// Each test has a schema of its own.
+	t.Parallel()
 	base := os.Getenv("IC_TEST_DATABASE_URL")
 	if base == "" {
 		t.Fatal("IC_TEST_DATABASE_URL is not set. `make test` starts a Postgres and sets it.")
 	}
-	name := strings.ToLower(t.Name())
-	name = strings.ReplaceAll(name[:min(len(name), 63)], "/", "_")
+	name := schemaName(t)
 	u, err := url.Parse(base)
 	if err != nil {
 		t.Fatal(err)

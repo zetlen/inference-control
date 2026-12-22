@@ -8,7 +8,7 @@ caller. `docs/spec.md` holds the rules it keeps and the reasons. Read it first.
 - License: GNU GPL, version 3 or later. Do not copy in code from a project with other owners.
 - Version: below 1.0.0, so no backwards compatibility. The git tags name the releases.
 - Forge: GitHub `zetlen/inference-control` with `gh`. Work lands through pull requests.
-- Merge gate: `make check`. It runs gofmt, vet and the tests. CI runs the same command.
+- Merge gate: `make test`. It runs gofmt, vet through its dependency `make check`, and the tests. CI runs the same command.
 - Hooks: lefthook, installed by `lefthook install`.
 - Test prerequisites: Docker, for a Postgres that `make test` starts and removes. Set
   `IC_TEST_DATABASE_URL` to use another one.

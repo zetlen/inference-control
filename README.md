@@ -376,7 +376,7 @@ git push origin v0.1.0
 This creates a signed tag and starts the release workflow on GitHub Actions. You can also run the
 workflow manually from the GitHub Actions tab by supplying an existing `vX.Y.Z` tag in the `tag` input.
 
-The release workflow checks out the tag, runs `make check` against Postgres 17, builds and pushes a
+The release workflow checks out the tag, runs `make test` against Postgres 17, builds and pushes a
 multi-architecture (`linux/amd64` and `linux/arm64`) image to `ghcr.io/zetlen/inference-control:<tag>`,
 prints the image reference and manifest digest to stdout and the job summary, and creates the GitHub
 Release if one does not already exist for that tag.

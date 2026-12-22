@@ -370,10 +370,10 @@ func assertGeminiError(t *testing.T, resp *http.Response, body string, wantCode 
 
 func TestGeminiModelsChecksAuthAndBodyPassthrough(t *testing.T) {
 	x := start(t, answer)
+	x.s.cacheRetryWait = 15 * time.Millisecond
 	x.admin("DELETE", "/api/backends/fake", "", 200)
 	addGeminiOpenRouter(t, x)
 	fg := newFakeGoogle(t, nil)
-	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
 
 	putGoogle := func(want int) string {
 		t.Helper()
@@ -417,9 +417,6 @@ func TestGeminiModelsChecksAuthAndBodyPassthrough(t *testing.T) {
 	fg.checks.setFault("", "")
 
 	// Three opportunistic cache misses in a row fail; two misses followed by a hit on attempt 3 passes after short retry waits.
-	origRetryWait := geminiCacheRetryWait
-	geminiCacheRetryWait = 15 * time.Millisecond
-	t.Cleanup(func() { geminiCacheRetryWait = origRetryWait })
 	fg.mu.Lock()
 	fg.checkMisses = 3
 	fg.checkAttempt = 0
@@ -550,7 +547,6 @@ func TestGeminiEndpointsPathSafetyAndCountTokens(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}}`)
 	})
-	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
 	x.admin("PUT", "/api/backends/google", fmt.Sprintf(
 		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":0}`,
 		fg.server.URL), 200)
@@ -672,7 +668,6 @@ func TestGeminiUsageStreamingPricingHoldsAndRefusals(t *testing.T) {
 		}
 		io.WriteString(w, nextResp)
 	})
-	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
 	x.admin("PUT", "/api/backends/google", fmt.Sprintf(
 		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":0}`,
 		fg.server.URL), 200)
@@ -897,7 +892,6 @@ func TestGeminiZeroPriceRequiresTokenLimit(t *testing.T) {
 	x := start(t, answer)
 	x.admin("DELETE", "/api/backends/fake", "", 200)
 	fg := newFakeGoogle(t, nil)
-	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
 	x.admin("PUT", "/api/backends/google", fmt.Sprintf(
 		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":0,"cache_read":0,"cache_write":0,"output":0},"position":0}`,
 		fg.server.URL), 200)
@@ -928,7 +922,6 @@ func TestGeminiHeaderAllowlistTotalTokenCountAndImagePricing(t *testing.T) {
 		}
 		io.WriteString(w, nextResp)
 	})
-	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
 	x.admin("PUT", "/api/backends/google", fmt.Sprintf(
 		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":0}`,
 		fg.server.URL), 200)
@@ -1027,7 +1020,6 @@ func TestGeminiUpstreamErrorsAndStreamError(t *testing.T) {
 		w.WriteHeader(st)
 		io.WriteString(w, nextResp)
 	})
-	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
 	x.admin("PUT", "/api/backends/google", fmt.Sprintf(
 		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":0}`,
 		fg.server.URL), 200)
@@ -1107,7 +1099,6 @@ func TestGeminiCallHeaderInAllModes(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15},"modelVersion":"gemini-helium"}`)
 	})
-	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
 	x.admin("PUT", "/api/backends/google", fmt.Sprintf(
 		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":10,"cache_read":10,"cache_write":10,"output":50},"position":0}`,
 		fg.server.URL), 200)

@@ -481,7 +481,6 @@ func TestFallbackGeminiChain(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15},"modelVersion":"gemini-helium"}`)
 	})
-	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
 	x.admin("PUT", "/api/backends/g1", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":4,"cache_read":0.4,"cache_write":4,"output":20},"position":0}`, g1.server.URL), 200)
 	x.admin("PUT", "/api/backends/g2", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":4,"cache_read":0.4,"cache_write":4,"output":20},"position":1}`, g2.server.URL), 200)
 	x.admin("PUT", "/api/rules", `fallback "g1/gemini-helium" { try "g2/gemini-argon" }`, 200)
@@ -730,7 +729,6 @@ func TestFallbackGeminiCooldownAndTooDear(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15},"modelVersion":"gemini-helium"}`)
 	})
-	x.t.Setenv("IC_CREDENTIAL_GOOGLE", "google-secret")
 	x.admin("PUT", "/api/backends/g1", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":4,"cache_read":0.4,"cache_write":4,"output":20},"position":0}`, g1.server.URL), 200)
 	x.admin("PUT", "/api/backends/g2", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":500,"cache_read":500,"cache_write":500,"output":2500},"position":1}`, g2.server.URL), 200)
 
@@ -751,13 +749,15 @@ func TestFallbackGeminiCooldownAndTooDear(t *testing.T) {
 	if resp.StatusCode != 200 || resp.Header.Get("X-Inference-Backend") != "g1" {
 		t.Fatalf("gemini cooldown skip too-dear: got %d from %q: %s", resp.StatusCode, resp.Header.Get("X-Inference-Backend"), b)
 	}
+}
 
-	// Unsuitable non-primary backend (missing outputTokenLimit) is skipped during cooldown.
-	x2 := newCleanGateway(t)
-	var g1Down2 atomic.Bool
+func TestAGeminiBackendWithoutAnOutputLimitIsSkippedInACooldown(t *testing.T) {
+	x := newCleanGateway(t)
+	const limited = `{"error":{"code":429,"message":"rate limited","status":"RESOURCE_EXHAUSTED"}}`
+	var g1Down atomic.Bool
 	g1b := newFakeGoogle(t, func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
-		if g1Down2.Load() {
+		if g1Down.Load() {
 			w.WriteHeader(429)
 			io.WriteString(w, limited)
 			return
@@ -772,20 +772,21 @@ func TestFallbackGeminiCooldownAndTooDear(t *testing.T) {
 		io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15},"modelVersion":"gemini-helium"}`)
 	})
 	g2b.pages = []string{`{"models":[{"name":"models/gemini-helium","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-check","outputTokenLimit":65536,"supportedGenerationMethods":["generateContent"]}]}`}
-	x2.admin("PUT", "/api/backends/g1", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-check"},"estimate":{"input":4,"cache_read":0.4,"cache_write":4,"output":20},"position":0}`, g1b.server.URL), 200)
-	x2.admin("PUT", "/api/backends/g2", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-check"},"estimate":{"input":4,"cache_read":0.4,"cache_write":4,"output":20},"position":1}`, g2b.server.URL), 200)
+	x.admin("PUT", "/api/backends/g1", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-check"},"estimate":{"input":4,"cache_read":0.4,"cache_write":4,"output":20},"position":0}`, g1b.server.URL), 200)
+	x.admin("PUT", "/api/backends/g2", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-check"},"estimate":{"input":4,"cache_read":0.4,"cache_write":4,"output":20},"position":1}`, g2b.server.URL), 200)
 
-	kRoomy := x2.key(roomy)
+	kRoomy := x.key(roomy)
 	hdrRoomy := map[string]string{"x-goog-api-key": kRoomy, "Content-Type": "application/json"}
 	// Cool down g1 via a bounded request that g2 can serve.
-	g1Down2.Store(true)
-	resp, b = x2.doRaw("POST", "/v1beta/models/gemini-helium:generateContent", hdrRoomy, reqBody)
+	g1Down.Store(true)
+	reqBody := `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":64}}`
+	resp, b := x.doRaw("POST", "/v1beta/models/gemini-helium:generateContent", hdrRoomy, reqBody)
 	if resp.StatusCode != 200 || resp.Header.Get("X-Inference-Backend") != "g2" {
 		t.Fatalf("gemini cooldown seed: got %d from %q: %s", resp.StatusCode, resp.Header.Get("X-Inference-Backend"), b)
 	}
 	// Restore g1 and omit maxOutputTokens so g2 is unsuitable; g1 (primary) must still serve.
-	g1Down2.Store(false)
-	resp, b = x2.doRaw("POST", "/v1beta/models/gemini-helium:generateContent", hdrRoomy, `{"contents":[{"parts":[{"text":"hi"}]}]}`)
+	g1Down.Store(false)
+	resp, b = x.doRaw("POST", "/v1beta/models/gemini-helium:generateContent", hdrRoomy, `{"contents":[{"parts":[{"text":"hi"}]}]}`)
 	if resp.StatusCode != 200 || resp.Header.Get("X-Inference-Backend") != "g1" {
 		t.Fatalf("gemini cooldown skip unsuitable: got %d from %q: %s", resp.StatusCode, resp.Header.Get("X-Inference-Backend"), b)
 	}

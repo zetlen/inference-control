@@ -127,6 +127,8 @@ func (fb *fakeEmbeddingsBackend) serveCheck(w http.ResponseWriter, body []byte) 
 
 func startEmbeddingsGateway(t *testing.T) *setup {
 	t.Helper()
+	// Each test has a schema of its own.
+	t.Parallel()
 	url := os.Getenv("IC_TEST_DATABASE_URL")
 	if url == "" {
 		t.Fatal("IC_TEST_DATABASE_URL is not set. `make test` starts a Postgres and sets it.")
@@ -136,8 +138,7 @@ func startEmbeddingsGateway(t *testing.T) *setup {
 	if err != nil {
 		t.Fatal(err)
 	}
-	name := "test_" + strings.ToLower(strings.NewReplacer("/", "_", " ", "_").Replace(t.Name()))
-	name = name[:min(len(name), 63)]
+	name := schemaName(t)
 	admin, err := pgxpool.New(ctx, url)
 	if err != nil {
 		t.Fatal(err)
@@ -146,6 +147,7 @@ func startEmbeddingsGateway(t *testing.T) *setup {
 		t.Fatal(err)
 	}
 	cfg.ConnConfig.RuntimeParams["search_path"] = name
+	cfg.ConnConfig.RuntimeParams["application_name"] = name
 	cfg.MaxConns = 10
 	db, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -356,7 +358,9 @@ func TestEmbeddingsHoldLimitsAndConcurrency(t *testing.T) {
 	}
 	for deadline := time.After(30 * time.Second); ; {
 		var waiting int
-		if err := tx.QueryRow(ctx, "SELECT count(*) FROM pg_locks WHERE NOT granted").Scan(&waiting); err != nil {
+		// Other tests wait for locks too, so count the connections of this one. Not in tx, which would see
+		// the same activity each time.
+		if err := x.s.store.db.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE application_name = current_setting('application_name') AND wait_event_type = 'Lock'").Scan(&waiting); err != nil {
 			t.Fatal(err)
 		}
 		if waiting == n {

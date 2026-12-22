@@ -2,21 +2,22 @@
 
 IMAGE ?= inference-control:dev
 VERSION ?= dev
+# Each test opens up to 11 connections, and Postgres allows 97 by default.
+GO_TEST = go test -race -shuffle=on -parallel 8 ./...
 
-# The merge gate.
+# Linting and surface checks.
 check:
 	test -z "$$(gofmt -l .)"
 	go vet ./...
-	$(MAKE) test
 
-# Runs the tests against a Postgres of their own, which is removed afterwards. With IC_TEST_DATABASE_URL
-# set, it uses that one.
-test:
-	@if [ -n "$$IC_TEST_DATABASE_URL" ]; then go test -race -shuffle=on ./...; exit; fi; \
+# The merge gate. Runs the tests against a Postgres of their own, which is
+# removed afterwards. With IC_TEST_DATABASE_URL set, it uses that one.
+test: check
+	@if [ -n "$$IC_TEST_DATABASE_URL" ]; then $(GO_TEST); exit; fi; \
 	id=$$(docker run -d --rm -e POSTGRES_PASSWORD=test -p 127.0.0.1::5432 postgres:17) || exit 1; \
 	trap 'docker stop -t 1 '$$id' >/dev/null' EXIT; \
 	for i in $$(seq 60); do docker exec $$id pg_isready -q -h 127.0.0.1 -U postgres && break; sleep 0.5; done; \
-	IC_TEST_DATABASE_URL="postgres://postgres:test@$$(docker port $$id 5432/tcp | head -1)/postgres" go test -race -shuffle=on ./...
+	IC_TEST_DATABASE_URL="postgres://postgres:test@$$(docker port $$id 5432/tcp | head -1)/postgres" $(GO_TEST)
 
 # Builds the container image locally for the host platform.
 image:
