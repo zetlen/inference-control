@@ -383,7 +383,8 @@ func (p price) cost(u usage) usd {
 	}
 	c, err := ceil(new(big.Rat).SetFrac(sum, denom))
 	if err != nil {
-		return 1<<63 - 1
+		return usd(ceiling)
 	}
-	return c
+	// Postgres adds the costs of a key's calls into an int64, which two costs near its end would pass.
+	return min(c, usd(ceiling))
 }

@@ -349,6 +349,10 @@ func slowDown(after time.Duration, format string, a ...any) error {
 // returns the key's minimum remaining dollars across its USD limits after taking the hold, or nil when
 // the key has no USD limits.
 func (s *store) hold(ctx context.Context, c call, now time.Time) (int64, *usd, error) {
+	// A hold below zero would make room under a limit for other calls.
+	if c.Tokens < 0 || c.Cost < 0 {
+		return 0, nil, fmt.Errorf("a call cannot hold %d tokens and $%s", c.Tokens, c.Cost)
+	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return 0, nil, err
