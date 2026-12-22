@@ -6,9 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -871,6 +873,67 @@ func TestACallerCannotUnderstateHowLongAnAnswerMayBe(t *testing.T) {
 		r, err := readRequest(c.format, []byte(c.body))
 		if r.maxOutput != c.want || (err != nil) != (c.want == 0) {
 			t.Errorf("%s: held back %d, %v, want %d", c.what, r.maxOutput, err, c.want)
+		}
+	}
+}
+
+func TestARaisedBoundNeverLowersTheHold(t *testing.T) {
+	searches := func(n int) string {
+		return `"tools":[` + strings.Repeat(`{"type":"web_search_20250305","name":"web_search","max_uses":1000},`, n-1) +
+			`{"type":"web_search_20250305","name":"web_search","max_uses":1000}]`
+	}
+	held := func(format, fields string) usage {
+		r, err := readRequest(format, []byte(`{"model":"m",`+fields+`}`))
+		if err != nil {
+			t.Fatalf("%.80s: %v", fields, err)
+		}
+		return r.most("m")
+	}
+	p := price{Input: 1_000_000, Output: 600 * nanoPerDollar}
+	for _, c := range []struct{ what, format, less, more string }{
+		{"the request of issue 23", formatAnthropic, `"max_tokens":1000,"n":128,` + searches(73),
+			`"max_tokens":1000,"n_predict":1e12,"n":128,` + searches(73)},
+		{"one more search tool", formatAnthropic, `"max_tokens":1e12,"n":128,` + searches(72), `"max_tokens":1e12,"n":128,` + searches(73)},
+		{"longer fallbacks", formatAnthropic, `"max_tokens":1000,"fallbacks":[{},{},{}],` + searches(100),
+			`"max_tokens":1000,"n_predict":1e12,"n":128,"fallbacks":[{"max_tokens":1e12},{"max_tokens":1e12},{"max_tokens":1e12}],` + searches(100)},
+	} {
+		less, more := held(c.format, c.less), held(c.format, c.more)
+		if more.Output < less.Output || more.Input < less.Input || more.WebSearches < less.WebSearches || more.total() < less.total() || p.cost(more) < p.cost(less) {
+			t.Errorf("%s: held %+v, less than %+v", c.what, more, less)
+		}
+		if more.total() > ceiling || p.cost(more) > usd(ceiling) {
+			t.Errorf("%s: held %+v at $%s, above the ceiling", c.what, more, p.cost(more))
+		}
+	}
+}
+
+func TestHoldArithmeticStopsAtTheCeiling(t *testing.T) {
+	for _, c := range []struct {
+		what      string
+		got, want int64
+	}{
+		{"a sum", satAdd(2, 3), 5},
+		{"a sum past the ceiling", satAdd(ceiling, 1), ceiling},
+		{"a sum past an int64", satAdd(math.MaxInt64, math.MaxInt64), ceiling},
+		{"a product", satMul(2, 3), 6},
+		{"a product with nothing", satMul(math.MaxInt64, 0), 0},
+		{"a product past the ceiling", satMul(ceiling, 2), ceiling},
+		{"a product past an int64", satMul(math.MaxInt64, math.MaxInt64), ceiling},
+		{"the use a backend reports", usage{Input: math.MaxInt64, CacheRead: math.MaxInt64, CacheWrite: 1, Output: math.MaxInt64}.total(), ceiling},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s: %d, want %d", c.what, c.got, c.want)
+		}
+	}
+}
+
+func TestAHoldBelowZeroIsAFaultOfTheGateway(t *testing.T) {
+	// The store has no database, so the check must come before anything is read or written.
+	for _, c := range []call{{Tokens: -1}, {Cost: -1}} {
+		_, _, err := (&store{}).hold(context.Background(), c, time.Time{})
+		var r refusal
+		if err == nil || errors.As(err, &r) {
+			t.Errorf("held %d tokens at $%s: %v, want an error that is no refusal", c.Tokens, c.Cost, err)
 		}
 	}
 }

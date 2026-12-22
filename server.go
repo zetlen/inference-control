@@ -916,7 +916,7 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 		}
 		cq := q
 		if !cq.hasMaxOutput {
-			cq.maxOutput = max(to.outputTokenLimit, cq.thinkingBudget) * cq.candidateCount
+			cq.maxOutput = satMul(max(to.outputTokenLimit, cq.thinkingBudget), cq.candidateCount)
 		}
 		if cq.wantsImageOut {
 			cq.maxOutput = max(cq.maxOutput, geminiImageTokens*cq.candidateCount)

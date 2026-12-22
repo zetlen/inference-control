@@ -6,6 +6,10 @@ import (
 	"strings"
 )
 
+// ceiling is where the arithmetic of a hold stops: in tokens, searches and billionths of a dollar. It is far
+// above any real call, and thousands of calls at it still add up within an int64.
+const ceiling int64 = 1e15
+
 // usage is the tokens and billable tool use of a call. Input leaves out tokens read from or written to the
 // cache. CacheWrite holds total cache write tokens; CacheWrite1h is the subset with a 1-hour TTL.
 type usage struct {
@@ -28,8 +32,24 @@ type usage struct {
 	GeminiSearch   bool
 }
 
-func (u usage) promptTokens() int64 { return u.Input + u.CacheRead + u.CacheWrite }
-func (u usage) total() int64        { return u.Input + u.CacheRead + u.CacheWrite + u.Output }
+func (u usage) promptTokens() int64 { return satAdd(satAdd(u.Input, u.CacheRead), u.CacheWrite) }
+func (u usage) total() int64        { return satAdd(u.promptTokens(), u.Output) }
+
+// satAdd and satMul add and multiply numbers that are not below zero, and stop at the ceiling. A wrapped
+// number is negative or small, and would hold less than the call can use.
+func satAdd(a, b int64) int64 {
+	if a > ceiling-b {
+		return ceiling
+	}
+	return a + b
+}
+
+func satMul(a, b int64) int64 {
+	if a > 0 && b > ceiling/a {
+		return ceiling
+	}
+	return a * b
+}
 
 // iterationUsage is one sampling step reported in Anthropic's usage.iterations (such as compaction or
 // server-side fallback).

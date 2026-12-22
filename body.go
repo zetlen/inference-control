@@ -310,11 +310,13 @@ func (r *request) readFallbacks(raw json.RawMessage) error {
 // call used. No text has more tokens than bytes.
 func (r request) most(model string) usage {
 	prompt := int64(len(r.body)) + r.media.bytes + r.media.images*imageTokens(model)
-	in, out := prompt, r.maxOutput*(1+r.searchTurns)
+	// What bounds the answer comes from the caller, and the products can pass an int64.
+	turns := satAdd(1, r.searchTurns)
+	in, out := prompt, satMul(r.maxOutput, turns)
 	for _, longest := range r.fallbacks {
 		// A fallback also reads what the models before it wrote.
-		in += prompt + out
-		out += longest * (1 + r.searchTurns)
+		in = satAdd(in, satAdd(prompt, out))
+		out = satAdd(out, satMul(longest, turns))
 	}
 	return usage{Input: in, Output: out, WebSearches: r.webSearches * int64(1+len(r.fallbacks)), Fast: r.fast || r.fallbackFast, Flex: r.flex, USGeo: r.usGeo, Speed: r.speed, InferenceGeo: r.inferenceGeo, GeminiSearch: r.geminiSearch}
 }
