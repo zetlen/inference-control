@@ -4,18 +4,25 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	_ "embed"
+	"embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-//go:embed schema.sql
-var schema string
+// The files run in the order of their names, and a file's place in that order is its version. A released
+// file never changes, because a database that has applied it does not run it again.
+//
+//go:embed migrations/*.sql
+var migrations embed.FS
+
+// migrationLock is the advisory lock that only one instance can hold while it migrates a database.
+const migrationLock = 0x69632d6d696772 // "ic-migr"
 
 type store struct{ db *pgxpool.Pool }
 
@@ -24,11 +31,51 @@ func openStore(ctx context.Context, url string) (*store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := db.Exec(ctx, schema); err != nil {
+	if err := migrate(ctx, db); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return &store{db}, nil
+}
+
+// migrate applies the migrations that the database has not recorded, all of them or none.
+func migrate(ctx context.Context, db *pgxpool.Pool) error {
+	files, err := fs.Glob(migrations, "migrations/*.sql")
+	if err != nil {
+		return err
+	}
+	// Read committed, so that what another instance committed while this one waited for the lock is seen.
+	tx, err := db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(migrationLock)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, "CREATE TABLE IF NOT EXISTS schema_versions (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"); err != nil {
+		return err
+	}
+	var have int
+	if err := tx.QueryRow(ctx, "SELECT coalesce(max(version), 0) FROM schema_versions").Scan(&have); err != nil {
+		return err
+	}
+	if have > len(files) {
+		return fmt.Errorf("the database is at version %d, and this program knows none above %d: run the newer program that migrated it", have, len(files))
+	}
+	for i, file := range files[have:] {
+		statements, err := migrations.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, string(statements)); err != nil {
+			return fmt.Errorf("%s: %w", file, err)
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO schema_versions (version) VALUES ($1)", have+i+1); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // limit is the most a key may use in a period. A nil amount is not limited.

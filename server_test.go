@@ -491,7 +491,7 @@ func start(t *testing.T, h http.HandlerFunc) *setup {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(ctx, schema); err != nil {
+	if err := migrate(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 

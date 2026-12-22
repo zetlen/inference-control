@@ -1,4 +1,5 @@
--- Applied at every start, so each statement must be safe to run again.
+-- Databases that record no version have some or all of these tables, so each statement must be safe on
+-- a table that is already there.
 CREATE TABLE IF NOT EXISTS backends (
     name           text PRIMARY KEY,
     base_url       text NOT NULL,
@@ -43,9 +44,6 @@ CREATE TABLE IF NOT EXISTS keys (
 ALTER TABLE keys ADD COLUMN IF NOT EXISTS allow_model_fallback boolean NOT NULL DEFAULT true;
 ALTER TABLE keys ADD COLUMN IF NOT EXISTS allow_paid_fallback boolean NOT NULL DEFAULT false;
 ALTER TABLE keys ADD COLUMN IF NOT EXISTS rules text REFERENCES rule_sets;
-ALTER TABLE keys DROP COLUMN IF EXISTS restrictions;
-
-DROP TABLE IF EXISTS fallbacks;
 
 -- One row per call. A row starts with the most the call could use, and gets what it did use when the
 -- call ends. A call whose end is never seen, such as one running when the program stops, keeps counting
