@@ -226,12 +226,8 @@ func (u *uses) request(top map[string]field) error {
 			if inner, err = u.fields(f.raw); err == nil {
 				err = u.request(inner)
 			}
-		default:
-			// OpenRouter has web_search_options and x_search_filter, and makers have their own, such as
-			// search_parameters and enable_search.
-			if strings.Contains(name, "search") {
-				u.search = name
-			}
+		case "web_search_options":
+			u.search = name
 		}
 		if err != nil {
 			u.skip(fmt.Errorf("%s cannot be read: %w", name, err))

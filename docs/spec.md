@@ -146,6 +146,8 @@ The gateway holds each key to its limits:
 - **When a limit is reached**, the next call is refused with a message that names the limit and the time
   it resets, or for an hour, the time room starts to come back.
 - **An expired or revoked key** is refused from that moment.
+- **A field that the gateway does not know** at the top of a request is refused in every format, because it could
+  make the call cost more than is held for it.
 - **What reading a call costs** is bounded by its size. A body with arrays and objects more than 64 deep is
   refused, and `max-request-bytes` is checked, before the body is parsed.
 - **Rate and concurrency limits** cap requests per minute (RPM), tokens per minute (TPM), and
