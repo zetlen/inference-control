@@ -87,7 +87,7 @@ func TestMetricsRequiresAdminToken(t *testing.T) {
 
 func TestMetricsHandlesEmptyTables(t *testing.T) {
 	x := start(t, answer)
-	if _, err := x.s.store.db.Exec(context.Background(), "DELETE FROM calls; DELETE FROM keys; DELETE FROM backends;"); err != nil {
+	if _, err := x.s.store.db.Exec(context.Background(), "DELETE FROM calls; DELETE FROM call_totals; DELETE FROM keys; DELETE FROM backends;"); err != nil {
 		t.Fatal(err)
 	}
 	body := x.scrapeMetrics()
@@ -333,4 +333,76 @@ func TestMetricsExcludesInFlightCalls(t *testing.T) {
 	if strings.Contains(out, `key="inflight",status="0"`) || strings.Contains(out, `key="inflight",estimated="true"`) {
 		t.Fatalf("unexpected transient held series after call settled:\n%s", out)
 	}
+}
+
+func TestMetricsCountCallsSettledBeforeTheUpgrade(t *testing.T) {
+	x := start(t, answer)
+	k := x.key(roomy)
+	if resp, body := x.do("POST", "/v1/messages", k, opus); resp.StatusCode != http.StatusOK {
+		t.Fatalf("call: %d %s", resp.StatusCode, body)
+	}
+	ctx := context.Background()
+	if _, err := x.s.store.startCall(ctx, call{Format: formatAnthropic, Backend: "fake"}, x.now()); err != nil {
+		t.Fatal(err)
+	}
+	before := x.scrapeMetrics()
+	if _, err := x.s.store.db.Exec(ctx, "DROP TABLE call_totals; DELETE FROM schema_versions WHERE version = 3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(ctx, x.s.store.db); err != nil {
+		t.Fatal(err)
+	}
+	if after := x.scrapeMetrics(); after != before {
+		t.Errorf("metrics before the upgrade:\n%s\nafter it:\n%s", before, after)
+	}
+}
+
+// settledAtOnce starts calls and makes settlements of them, going round the calls, all at the same time.
+func settledAtOnce(x *setup, calls, settlements int) {
+	x.t.Helper()
+	ctx, end := context.Background(), x.now()
+	ids := make([]int64, calls)
+	for i := range ids {
+		var err error
+		if ids[i], err = x.s.store.startCall(ctx, call{Format: formatChat, Backend: "totals"}, end); err != nil {
+			x.t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	for i := range settlements {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := call{ID: ids[i%calls], EndedAt: &end, Status: 200, Input: 7, Cost: 5, CostSource: costReported}
+			if err := x.s.store.settle(ctx, c); err != nil {
+				x.t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestMetricsAddUpCallsSettledAtOnce(t *testing.T) {
+	x := start(t, answer)
+	settledAtOnce(x, 20, 20)
+	out := x.scrapeMetrics()
+	assertMetricLine(t, out, `inference_control_calls_total{backend="totals",format="chat",key="",status="200"} 20`)
+	assertMetricLine(t, out, `inference_control_tokens_total{backend="totals",format="chat",key="",kind="input"} 140`)
+	assertMetricLine(t, out, `inference_control_cost_usd_total{backend="totals",format="chat",key="",estimated="false"} 0.000000100`)
+	// One total, though a check has no key, or the totals would grow with the calls.
+	var rows int
+	if err := x.s.store.db.QueryRow(context.Background(), "SELECT count(*) FROM call_totals WHERE backend = 'totals'").Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 {
+		t.Errorf("%d rows of totals for one set of labels, want 1", rows)
+	}
+}
+
+func TestMetricsCountACallSettledTwiceOnce(t *testing.T) {
+	x := start(t, answer)
+	settledAtOnce(x, 1, 2)
+	out := x.scrapeMetrics()
+	assertMetricLine(t, out, `inference_control_calls_total{backend="totals",format="chat",key="",status="200"} 1`)
+	assertMetricLine(t, out, `inference_control_tokens_total{backend="totals",format="chat",key="",kind="input"} 7`)
 }

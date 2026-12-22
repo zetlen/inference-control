@@ -100,8 +100,8 @@ func TestStartsAtOnceMigrateOnce(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if n := read(t, db, "SELECT count(*)::text FROM schema_versions"); n != "2" {
-		t.Errorf("%s versions are recorded, want 2", n)
+	if n := read(t, db, "SELECT count(*)::text FROM schema_versions"); n != "3" {
+		t.Errorf("%s versions are recorded, want 3", n)
 	}
 }
 
