@@ -241,10 +241,8 @@ func anthropicValidate(fields map[string]field, u uses) (int64, error) {
 			note(fmt.Errorf("%s must be a JSON array", name))
 		}
 	}
-	for _, kind := range u.blocks {
-		if !anthropicBlockTypes[kind] {
-			note(fmt.Errorf("content block type %q is not supported on this backend", kind))
-		}
+	if u.block != nil {
+		note(fmt.Errorf("content block type %q is not supported on this backend", *u.block))
 	}
 	var searches int64
 	for _, t := range u.tools {

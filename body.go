@@ -19,6 +19,13 @@ type field struct {
 // arguments of a tool come to about 30.
 const maxDepth = 64
 
+// maxItems is the most values that one array or object of a body may have, and the most tools of a call. Each
+// takes far more memory than the two bytes that it can have in the body. Embeddings of tokens have the
+// longest arrays, of about 8,000.
+const maxItems = 100_000
+
+var errTooMany = fmt.Errorf("the body has an array, an object or a set of tools with more than %d values", maxItems)
+
 // tooDeep reports whether a body is nested further than maxDepth. Every level that is read costs another
 // pass over what it holds, so the depth is bounded before anything parses the body, and this allocates nothing.
 func tooDeep(body []byte) bool {
@@ -74,6 +81,9 @@ func items(raw json.RawMessage) ([]json.RawMessage, error) {
 		if err != nil {
 			return nil, err
 		}
+		if len(out) == maxItems {
+			return nil, errTooMany
+		}
 		out = append(out, f.raw)
 	}
 	_, err := dec.Token()
@@ -113,6 +123,9 @@ func object(raw json.RawMessage, known func(string) (string, error)) (map[string
 		f, err := next(dec, raw)
 		if err != nil {
 			return nil, fmt.Errorf("the body is not valid JSON: %w", err)
+		}
+		if len(fields) == maxItems {
+			return nil, errTooMany
 		}
 		fields[name] = f
 	}

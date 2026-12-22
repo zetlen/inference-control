@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -115,9 +116,10 @@ type uses struct {
 	unknown string // a part that could do anything
 	runs    string // a tool that the backend runs, after which the model can write another answer
 	tools   []tool
-	media   media    // counted for every format but Gemini, which readGeminiRequest counts
-	blocks  []string // the types of the blocks in Claude's messages
-	unread  error    // why a part could not be read, which matters only to a key with restrictions
+	media   media   // counted for every format but Gemini, which readGeminiRequest counts
+	block   *string // a type of block in Claude's messages that is not known
+	tooMany bool    // a part has more values than are read
+	unread  error   // why a part could not be read, which matters only to a key with restrictions
 }
 
 // usesOf reads the values at the top of a body. It fails when a part whose length is counted cannot be read
@@ -128,11 +130,19 @@ func usesOf(format string, top map[string]field) (uses, error) {
 	if err != nil {
 		return u, err
 	}
-	return u, u.request(top)
+	if err := u.request(top); err != nil {
+		return u, err
+	}
+	// The rest of the values were not read, and could be anything.
+	if u.tooMany {
+		return u, errTooMany
+	}
+	return u, nil
 }
 
 // skip notes a part that cannot be read and goes on.
 func (u *uses) skip(err error) {
+	u.tooMany = u.tooMany || errors.Is(err, errTooMany)
 	if u.unread == nil {
 		u.unread = err
 	}
@@ -263,7 +273,9 @@ func (u *uses) content(raw json.RawMessage, where place) error {
 	}
 	kind := text(part["type"].raw)
 	if where == aBlock {
-		u.blocks = append(u.blocks, kind)
+		if !anthropicBlockTypes[kind] {
+			u.block = &kind
+		}
 		if tool := part["tool"].raw; kind == "tool_addition" && (first(tool) != '{' || isEmpty(tool)) {
 			u.unreadTool(fmt.Errorf("a tool_addition has no tool that can be read"))
 		}
@@ -346,6 +358,10 @@ func (u *uses) toolKind(kind string) bool {
 // unreadTool keeps a tool that cannot be read, which could be any tool.
 func (u *uses) unreadTool(err error) {
 	u.skip(err)
+	if len(u.tools) == maxItems {
+		u.tooMany = true
+		return
+	}
 	u.tools = append(u.tools, tool{err: err})
 }
 
@@ -367,6 +383,9 @@ func (u *uses) tool(raw json.RawMessage) error {
 			}
 		}
 		return nil
+	}
+	if len(u.tools) == maxItems {
+		return errTooMany
 	}
 	kind := text(fields["type"].raw)
 	u.tools = append(u.tools, tool{kind: kind, fields: fields})

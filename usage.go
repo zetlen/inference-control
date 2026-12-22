@@ -10,6 +10,10 @@ import (
 // above any real call, and thousands of calls at it still add up within an int64.
 const ceiling int64 = 1e15
 
+// maxAnswerPart is the most of an answer that is kept to read its usage: a line of a stream, an item of a
+// Gemini array or a whole plain answer. It leaves room for generated images.
+const maxAnswerPart = 64 << 20
+
 // usage is the tokens and billable tool use of a call. Input leaves out tokens read from or written to the
 // cache. CacheWrite holds total cache write tokens; CacheWrite1h is the subset with a 1-hour TTL.
 type usage struct {
@@ -77,6 +81,10 @@ type reader struct {
 	stream              bool
 	status              int
 	buf                 []byte
+	at                  int // how much of buf was searched for the end of its line or item
+	depth               int // where the search of a Gemini item stands
+	inString, escaped   bool
+	named               int // the bytes of the names and queries that are kept
 	got                 reported
 	raw                 rawUsage
 	searches            int64 // web searches among the items of a Responses answer
@@ -200,20 +208,39 @@ func (dst *rawUsage) merge(next rawUsage) {
 }
 
 func (r *reader) Write(p []byte) (int, error) {
+	if r.got.corruptUsage {
+		return len(p), nil // nothing that follows can be believed
+	}
 	r.buf = append(r.buf, p...)
 	if r.stream {
 		for {
-			i := bytes.IndexByte(r.buf, '\n')
+			i := bytes.IndexByte(r.buf[r.at:], '\n')
 			if i < 0 {
+				r.at = len(r.buf)
 				break
 			}
-			r.line(r.buf[:i])
-			r.buf = r.buf[i+1:]
+			r.line(r.buf[:r.at+i])
+			r.buf, r.at = r.buf[r.at+i+1:], 0
 		}
 	} else if r.format == formatGemini {
 		r.scanGeminiArray()
 	}
+	if len(r.buf) > maxAnswerPart {
+		r.got.corruptUsage = true
+	}
+	if r.got.corruptUsage {
+		r.buf = nil
+	}
 	return len(p), nil
+}
+
+// keep counts a name that stays in memory until the answer ends, and reports whether there is room for it.
+func (r *reader) keep(name string) bool {
+	r.named += len(name)
+	if r.named > maxAnswerPart {
+		r.got.corruptUsage = true
+	}
+	return !r.got.corruptUsage
 }
 
 // done returns what the whole answer said.
@@ -408,6 +435,11 @@ func (r *reader) event(b []byte) {
 				r.got.corruptUsage = true
 				continue
 			}
+			for name := range next.ServerToolUse {
+				if _, ok := r.raw.ServerToolUse[name]; !ok && !r.keep(name) {
+					return
+				}
+			}
 			r.raw.merge(next)
 			// Chat Completions states the usage once, at the end.
 			r.got.finished = r.got.finished || r.format == formatChat
@@ -514,56 +546,52 @@ func (r *reader) scanGeminiArray() {
 		if r.jsonArrayMode != 2 {
 			return
 		}
-		r.buf = bytes.TrimLeft(r.buf, " \t\r\n,")
-		if len(r.buf) == 0 {
-			return
-		}
-		if r.buf[0] == ']' {
-			r.buf = r.buf[1:]
-			r.jsonArrayMode = 3
-			return
-		}
-		if r.buf[0] != '{' {
-			r.got.corruptUsage = true
-			r.jsonArrayMode = 3
-			return
-		}
-		depth := 0
-		inStr := false
-		escaped := false
-		end := -1
-		for i, c := range r.buf {
-			if inStr {
-				if escaped {
-					escaped = false
-				} else if c == '\\' {
-					escaped = true
-				} else if c == '"' {
-					inStr = false
-				}
-				continue
+		if r.at == 0 {
+			r.buf = bytes.TrimLeft(r.buf, " \t\r\n,")
+			if len(r.buf) == 0 {
+				return
 			}
-			switch c {
-			case '"':
-				inStr = true
-			case '{':
-				depth++
-			case '}':
-				depth--
-				if depth == 0 {
-					end = i + 1
-				}
+			if r.buf[0] == ']' {
+				r.buf = r.buf[1:]
+				r.jsonArrayMode = 3
+				return
 			}
-			if end > 0 {
-				break
+			if r.buf[0] != '{' {
+				r.got.corruptUsage = true
+				r.jsonArrayMode = 3
+				return
 			}
 		}
+		end := r.itemEnd()
 		if end < 0 {
 			return
 		}
 		r.geminiEvent(r.buf[:end])
-		r.buf = r.buf[end:]
+		r.buf, r.at = r.buf[end:], 0
 	}
+}
+
+// itemEnd returns where the object at the start of buf ends, or -1 when the rest of it has not arrived. It
+// goes on from where it stopped, so that an item that arrives in many pieces is read once.
+func (r *reader) itemEnd() int {
+	for ; r.at < len(r.buf); r.at++ {
+		c := r.buf[r.at]
+		switch {
+		case r.escaped:
+			r.escaped = false
+		case r.inString:
+			r.escaped, r.inString = c == '\\', c != '"'
+		case c == '"':
+			r.inString = true
+		case c == '{':
+			r.depth++
+		case c == '}':
+			if r.depth--; r.depth == 0 {
+				return r.at + 1
+			}
+		}
+	}
+	return -1
 }
 
 func (r *reader) geminiEvent(b []byte) {
@@ -612,16 +640,14 @@ func (r *reader) geminiEvent(b []byte) {
 			r.geminiFinished = true
 		}
 		if gm := cand.GroundingMetadata; gm != nil {
-			for _, q := range gm.WebSearchQueries {
-				if q = strings.TrimSpace(q); q != "" {
-					if r.geminiSearchQueries == nil {
-						r.geminiSearchQueries = map[string]bool{}
+			for _, queries := range [][]string{gm.WebSearchQueries, gm.ImageSearchQueries} {
+				for _, q := range queries {
+					if q = strings.TrimSpace(q); q == "" || r.geminiSearchQueries[q] {
+						continue
 					}
-					r.geminiSearchQueries[q] = true
-				}
-			}
-			for _, q := range gm.ImageSearchQueries {
-				if q = strings.TrimSpace(q); q != "" {
+					if !r.keep(q) {
+						return
+					}
 					if r.geminiSearchQueries == nil {
 						r.geminiSearchQueries = map[string]bool{}
 					}
