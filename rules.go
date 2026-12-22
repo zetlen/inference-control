@@ -188,16 +188,6 @@ func parseSet(n *kdl.Node) (name string, set restrictions, err error) {
 		}
 		seen[c.Name()] = true
 		switch c.Name() {
-		case "block":
-			set.Block, err = words(c)
-			if err == nil && len(set.Block) == 0 {
-				err = badLine(c, "block needs %s", featureWebSearch)
-			}
-			for _, f := range set.Block {
-				if f != featureWebSearch {
-					err = badLine(c, "%q cannot be blocked. Use %s", f, featureWebSearch)
-				}
-			}
 		case "max-request-bytes":
 			set.MaxRequestBytes, err = count(c)
 		case "max-output-tokens":
@@ -205,7 +195,7 @@ func parseSet(n *kdl.Node) (name string, set restrictions, err error) {
 		case "max-in-flight":
 			set.MaxInFlight, err = count(c)
 		default:
-			err = badLine(c, "%q is not known in rules. Use block, max-request-bytes, max-output-tokens or max-in-flight", c.Name())
+			err = badLine(c, "%q is not known in rules. Use max-request-bytes, max-output-tokens or max-in-flight", c.Name())
 		}
 		if err != nil {
 			return "", set, err

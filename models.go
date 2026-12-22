@@ -20,7 +20,6 @@ type listed struct {
 	price            *price // nil when the list gives none
 	outputTokenLimit int64  // Gemini Model.outputTokenLimit when reported
 	geminiRaw        json.RawMessage
-	router           bool // the list gives it no price of its own, because it picks another model for each call
 }
 
 type modelList struct {
@@ -164,7 +163,6 @@ func (s *server) fetchModelPages(ctx context.Context, b backend, listPath string
 		for _, m := range list.Data {
 			l := listed{ID: m.ID}
 			if p := m.Pricing; p != nil {
-				l.router = p.Prompt == "-1"
 				in, ok1 := perMillion(p.Prompt)
 				out, ok2 := perMillion(p.Completion)
 				if allowMissingOutputPrice && p.Completion == "" {
@@ -405,7 +403,6 @@ type route struct {
 	source           string // where the price is from
 	backendHasPrices bool   // true when the backend's model list carries prices (such as OpenRouter)
 	outputTokenLimit int64  // model's own output limit when listed by the backend (Gemini)
-	listing          listed // what the backend's list says of the model
 	primary          bool   // where the call goes when nothing is wrong
 }
 
@@ -454,7 +451,7 @@ func listHasPrices(models []listed) bool {
 
 // routeTo builds the route to a listed model using the highest-priority price on b itself.
 func (b backend) routeTo(m listed) route {
-	r := route{backend: b, model: m.ID, price: *b.Estimate, source: costBackend, outputTokenLimit: m.outputTokenLimit, listing: m}
+	r := route{backend: b, model: m.ID, price: *b.Estimate, source: costBackend, outputTokenLimit: m.outputTokenLimit}
 	if m.price != nil {
 		r.price, r.source = *m.price, costListed
 	}

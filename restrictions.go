@@ -10,17 +10,13 @@ import (
 	"strings"
 )
 
-// featureWebSearch is the one feature that a key can be refused.
-const featureWebSearch = "web_search"
-
 // restrictions are what a key's calls may not ask for, and how many may run at once. A call that breaks one
 // is refused and never changed. The zero value restricts nothing. A named set of them is written in the
 // rules, and a key refers to it.
 type restrictions struct {
-	Block           []string `json:"block,omitempty"`
-	MaxRequestBytes *int64   `json:"max-request-bytes,omitempty"`
-	MaxOutputTokens *int64   `json:"max-output-tokens,omitempty"`
-	MaxInFlight     *int64   `json:"max-in-flight,omitempty"` // the calls that run at the same time; store.hold checks it
+	MaxRequestBytes *int64 `json:"max-request-bytes,omitempty"`
+	MaxOutputTokens *int64 `json:"max-output-tokens,omitempty"`
+	MaxInFlight     *int64 `json:"max-in-flight,omitempty"` // the calls that run at the same time; store.hold checks it
 }
 
 func forbidden(format string, a ...any) error {
@@ -35,23 +31,6 @@ func (r restrictions) allowBytes(body []byte) error {
 	}
 	if tooDeep(body) {
 		return refusal{400, "invalid_request_error", fmt.Sprintf("The body has arrays and objects more than %d deep.", maxDepth)}
-	}
-	return nil
-}
-
-// allowBody checks what the body asks for.
-func (r restrictions) allowBody(u uses) error {
-	if len(r.Block) == 0 {
-		return nil
-	}
-	if u.unread != nil {
-		return refusal{400, "invalid_request_error", u.unread.Error()}
-	}
-	if u.search != "" {
-		return forbidden("This key may not use %s, and this call has %s.", featureWebSearch, u.search)
-	}
-	if u.unknown != "" {
-		return forbidden("This key may not use %s, and the gateway cannot tell whether %s would.", featureWebSearch, u.unknown)
 	}
 	return nil
 }
@@ -84,43 +63,18 @@ func (r restrictions) allowOutput(format string, q request) error {
 	return nil
 }
 
-func (k key) allowsRequest(format string, q request) error {
-	if err := k.Restrictions.allowBody(q.uses); err != nil {
-		return err
-	}
-	return k.Restrictions.allowOutput(format, q)
-}
-
-// allowModel refuses a model that searches without being asked to, when the key may not search.
-func (r restrictions) allowModel(m listed) error {
-	id := m.ID
-	var u uses
-	name := commonName(id)
-	// No list of models says which ones always search. These are the names of Perplexity's and OpenAI's.
-	for _, s := range []string{"sonar", "search", "deep-research"} {
-		if strings.Contains(name, s) {
-			u.search = id + ", which may search by itself"
-		}
-	}
-	if m.router || strings.HasPrefix(id, "openrouter/") {
-		u.unknown = id + ", which picks another model,"
-	}
-	return r.allowBody(u)
-}
-
 // uses is what a request asks for. One walk finds it, so that a place where a format puts tools or content
 // is known to the hold, the check of the model and the restrictions alike. It leaves out what a tool takes
 // and returns, which may have any names.
 type uses struct {
 	format  string
-	search  string // a part that searches the web
 	unknown string // a part that could do anything
 	runs    string // a tool that the backend runs, after which the model can write another answer
 	tools   []tool
 	media   media   // counted for every format but Gemini, which readGeminiRequest counts
 	block   *string // a type of block in Claude's messages that is not known
 	tooMany bool    // a part has more values than are read
-	unread  error   // why a part could not be read, which matters only to a key with restrictions
+	unread  error   // why a part could not be read, which matters only to a key with max-output-tokens
 }
 
 // usesOf reads the values at the top of a body. It fails when a part whose length is counted cannot be read
@@ -232,13 +186,6 @@ func (u *uses) request(top map[string]field) error {
 			if o, ok := provider["options"]; ok && !isEmpty(o.raw) {
 				u.unknown = "provider.options"
 			}
-		case "generatecontentrequest", "generate_content_request": // what countTokens can take in place of contents
-			var inner map[string]field
-			if inner, err = u.fields(f.raw); err == nil {
-				err = u.request(inner)
-			}
-		case "web_search_options":
-			u.search = name
 		}
 		if err != nil {
 			u.skip(fmt.Errorf("%s cannot be read: %w", name, err))
@@ -333,27 +280,22 @@ func isEmpty(raw json.RawMessage) bool {
 	return s == `""` || s == "[]" || s == "{}"
 }
 
-// harmlessTools are the tools that do not search. The caller runs them, or they draw, or they only find or
-// group other tools in the same request. A tool that is not listed could search: one that fetches a page can
-// read search results.
-var harmlessTools = []string{"", "function", "custom", "namespace", "tool_definition", "tool_reference", "tool_search", "apply_patch", "local_shell",
+// knownTools are the tools that are known. After most of them the model writes nothing more in the same call,
+// and toolKind notes the ones after which it does. A tool that is not listed could make the answer longer.
+var knownTools = []string{openRouterSearch, "web_search", "", "function", "custom", "namespace", "tool_definition", "tool_reference", "tool_search", "apply_patch", "local_shell",
 	"computer", "computer_use", "computer_use_preview", "clock", "image_generation", "openrouter:image_generation",
 	"openrouter:tool_search", "openrouter:apply_patch", "openrouter:datetime", "openrouter:experimental__search_models"}
 
-var harmlessToolPrefixes = []string{"bash_", "text_editor_", "computer_", "browser_toolset_", "memory_", "tool_search_tool_", "wait_"}
+var knownToolPrefixes = []string{"web_search_", "bash_", "text_editor_", "computer_", "browser_toolset_", "memory_", "tool_search_tool_", "wait_"}
 
-// toolKind notes a type of tool that searches, and reports whether the type is known.
+// toolKind notes a type of tool after which the model can write more, and reports whether the type is known.
 func (u *uses) toolKind(kind string) bool {
 	// The hold already counts the answers that Claude's own search allows.
 	claudes := u.format == formatAnthropic && kind != openRouterSearch
 	if strings.HasPrefix(kind, "openrouter:") || kind == "image_generation" || (strings.HasPrefix(kind, "web_search") && !claudes) {
 		u.runs = "the model after the tool " + kind
 	}
-	if kind == openRouterSearch || kind == "web_search" || strings.HasPrefix(kind, "web_search_") {
-		u.search = "the tool " + kind
-		return true
-	}
-	return contains(harmlessTools, kind) || slices.ContainsFunc(harmlessToolPrefixes, func(p string) bool { return strings.HasPrefix(kind, p) })
+	return contains(knownTools, kind) || slices.ContainsFunc(knownToolPrefixes, func(p string) bool { return strings.HasPrefix(kind, p) })
 }
 
 // unreadTool keeps a tool that cannot be read, which could be any tool.
@@ -376,9 +318,7 @@ func (u *uses) tool(raw json.RawMessage) error {
 	if u.format == formatGemini {
 		for name := range fields {
 			switch name {
-			case "functiondeclarations":
-			case "googlesearch", "googlesearchretrieval":
-				u.search = "the tool " + name
+			case "functiondeclarations", "googlesearch", "googlesearchretrieval":
 			default:
 				u.unknown = "the tool " + name
 			}
@@ -423,8 +363,8 @@ func (u *uses) toolChoice(raw json.RawMessage) error {
 	return each(choice["tools"].raw, u.toolChoice)
 }
 
-// harmlessPlugins are OpenRouter's plugins that do not search.
-var harmlessPlugins = []string{"auto-router", "auto-beta-router", "pareto-router", "switchyard-router", "jev-router", "decisions-router",
+// knownPlugins are OpenRouter's plugins that do not make the answer longer.
+var knownPlugins = []string{"web", "auto-router", "auto-beta-router", "pareto-router", "switchyard-router", "jev-router", "decisions-router",
 	"moderation", "file-parser", "response-healing", "context-compression", "alignment", "armor"}
 
 func (u *uses) plugin(raw json.RawMessage) error {
@@ -432,21 +372,14 @@ func (u *uses) plugin(raw json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	id := text(plugin["id"].raw)
-	switch {
-	case contains(harmlessPlugins, id):
-	case id == "web":
-		if string(plugin["enabled"].raw) != "false" {
-			u.search = "the plugin web"
-		}
-	default:
+	if id := text(plugin["id"].raw); !contains(knownPlugins, id) {
 		u.unknown = fmt.Sprintf("the plugin %q", id)
 	}
 	return nil
 }
 
-// fallback reads a model that the backend may use instead. A Claude model does not search
-// unless the request asks for it, and OpenRouter reads a request for more after a colon or an at sign.
+// fallback reads a model that the backend may use instead. The longest answer of a Claude model is known,
+// and OpenRouter reads a request for more after a colon or an at sign.
 func (u *uses) fallback(raw json.RawMessage) error {
 	f, err := u.fields(raw)
 	if err != nil {
