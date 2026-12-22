@@ -92,3 +92,25 @@ func TestLinkedAudioIsRefused(t *testing.T) {
 		t.Error("a link to audio, whose length is not known, was not refused")
 	}
 }
+
+func TestASearchHoldsAShortAnswerAndCountsAWholeOneAgainstTheMostOutput(t *testing.T) {
+	for _, c := range []struct {
+		maxTokens, searches, hold, most int64
+	}{
+		{128_000, 8, 160_000, 1_152_000}, // a web search of Claude Code
+		{100, 8, 900, 900},
+	} {
+		q, err := readRequest(formatAnthropic, fmt.Appendf(nil, `{"model":"m","max_tokens":%d,"messages":[],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":%d}]}`, c.maxTokens, c.searches))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := q.most("m").Output; got != c.hold {
+			t.Errorf("%d tokens and %d searches: held %d output tokens, want %d", c.maxTokens, c.searches, got, c.hold)
+		}
+		for limit, ok := range map[int64]bool{c.most: true, c.most - 1: false} {
+			if err := (restrictions{MaxOutputTokens: &limit}).allowOutput(formatAnthropic, q); (err == nil) != ok {
+				t.Errorf("%d tokens and %d searches under a max-output-tokens of %d: got %v", c.maxTokens, c.searches, limit, err)
+			}
+		}
+	}
+}

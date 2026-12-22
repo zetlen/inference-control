@@ -189,7 +189,7 @@ type request struct {
 	thinkingBudget int64
 	media          media // images and audio the body links or embeds
 	webSearches    int64 // maximum billed web searches held for the request
-	searchTurns    int64 // searches that each allow another answer of maxOutput tokens
+	searchTurns    int64 // searches that each allow another answer
 	fast           bool  // speed: "fast", or a service tier of "priority" or "fast" (up to 2x token pricing)
 	flex           bool  // Gemini serviceTier "flex"
 	usGeo          bool  // inference_geo: "us" (1.1x token pricing)
@@ -497,23 +497,34 @@ func (r *request) readFallbacks(raw json.RawMessage) error {
 	return nil
 }
 
+// searchOutput is held for what Claude writes around each web search. The call allows a whole answer there, but
+// Claude writes a query and a few lines, and nine whole answers of Claude Code are more than most keys have.
+const searchOutput = 4_000
+
 // most is held for the call to a model while it runs, and counted when the backend does not say what the
 // call used. No text has more tokens than bytes. A flex call is held at the full price, because the answer
 // may not say that the lower one applied.
-func (r request) most(model string) usage {
+func (r request) most(model string) usage { return r.upTo(model, searchOutput) }
+
+// upTo is the most that a call to a model uses when what Claude writes around each search has at most
+// perSearch tokens.
+func (r request) upTo(model string, perSearch int64) usage {
 	prompt := int64(len(r.body)) + r.media.bytes + r.media.images*imageTokens(model)
 	// What bounds the answer comes from the caller, and the products can pass an int64.
-	turns := satAdd(1, r.searchTurns)
+	turns := int64(1)
 	if r.compacts {
 		// The answer reads the summary and what came after it, which can be nearly everything.
-		turns = satAdd(turns, 1)
+		turns = 2
 		prompt = satAdd(satMul(prompt, 2), r.maxOutput)
 	}
-	in, out := prompt, satMul(r.maxOutput, turns)
+	written := func(longest int64) int64 {
+		return satAdd(satMul(longest, turns), satMul(min(longest, perSearch), r.searchTurns))
+	}
+	in, out := prompt, written(r.maxOutput)
 	for _, longest := range r.fallbacks {
 		// A fallback also reads what the models before it wrote.
 		in = satAdd(in, satAdd(prompt, out))
-		out = satAdd(out, satMul(longest, turns))
+		out = satAdd(out, written(longest))
 	}
 	return usage{Input: in, Output: out, WebSearches: satMul(r.webSearches, int64(1+len(r.fallbacks))), Fast: r.fast || r.fallbackFast, USGeo: r.usGeo, Speed: r.speed, InferenceGeo: r.inferenceGeo, GeminiSearch: r.geminiSearch}
 }

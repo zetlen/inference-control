@@ -136,13 +136,15 @@ must have a token limit, because a dollar limit would never be reached.
 The gateway holds each key to its limits:
 
 - **Before a call**, it holds back the most the call can use: a token for each byte of text, the largest
-  size of each image, and the longest answer it allows. Calls that run at the same time
+  size of each image, and the longest answer it allows. The README lists the few features whose cost can pass
+  what is held, such as web search. Calls that run at the same time
   cannot pass a limit together.
 - **When a caller hangs up**, the call still counts. The gateway reads the backend's answer to the end,
   or counts the estimate.
 - **When a backend times out or breaks** (status 408, 500 or 504) and does not say what the call used, the
   call counts the most it could have used, because the backend may have done the work. Other errors
-  without reported use count nothing.
+  without reported use count nothing. A call with Claude's web search counts what was held for it, which is less
+  than the most it could have used: one failed search would otherwise use up the whole limit of most keys.
 - **When a backend reports use that cannot be true**, such as a count or a cost below zero, the call counts the
   most it could have used. A number above any real call counts as 10^15 tokens or 1,000,000 dollars.
 - **When a limit is reached**, the next call is refused with a message that names the limit and the time
