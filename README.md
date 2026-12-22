@@ -195,6 +195,9 @@ curl -X PUT localhost:8080/api/keys/1/limits -H "Authorization: Bearer $IC_ADMIN
   or `tokens`.
 - `max-in-flight` limits the calls that a key makes at the same time. It is one of the restrictions below.
 
+A key with `models` cannot use a tool that runs a model of its own, such as OpenRouter's `openrouter:advisor` or
+`openrouter:fusion`, or `image_generation`, because the tool could run one that the key may not use.
+
 `allow_model_fallback` defaults to `true` (set to `false` to allow only same-model failover across
 backends). `allow_paid_fallback` defaults to `false` (free backends never fall back to paid backends
 unless this is `true`). When a free backend comes first and its model list cannot be read, such as after a
