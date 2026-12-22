@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -257,26 +258,46 @@ func (s *server) authorize(h http.Header, b backend) error {
 	return nil
 }
 
-// notForwarded are the headers that belong to one connection, the caller's credentials, and
-// Accept-Encoding: the transport asks for compression itself, so the answer arrives here readable.
-var notForwarded = []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
-	"Authorization", "X-Api-Key", "X-Goog-Api-Key", "Cookie", "Accept-Encoding", "Content-Length"}
+// forwardedHeaders are the only headers of a caller that reach a backend on /v1. Others could choose which
+// project of the owner's account pays (OpenAI-Project), or leave out of the answer what its cost is counted
+// from (X-Codex-Exclude).
+var forwardedHeaders = []string{"Content-Type", "Accept", "User-Agent", "Anthropic-Version", "Anthropic-Beta", "X-Codex-Beta-Features",
+	"Session-Id", "X-Session-Id", // these can keep a conversation where its prompt cache is
+	"Http-Referer", "X-Title", "X-Openrouter-Title"} // OpenRouter's names for the calling program
 
-// geminiForwardedHeaders are the only caller request headers forwarded to Gemini endpoints,
-// preventing caller headers such as X-Goog-FieldMask from filtering usageMetadata or billing fields.
+// geminiForwardedHeaders are the same for Gemini. X-Goog-FieldMask, for one, could leave usageMetadata out of
+// the answer.
 var geminiForwardedHeaders = []string{"Content-Type", "Accept", "User-Agent", "X-Goog-Api-Client"}
 
-func copyGeminiHeaders(dst, src http.Header) {
-	for _, h := range geminiForwardedHeaders {
+func copyHeaders(dst, src http.Header, names []string) {
+	for _, h := range names {
 		if vs := src.Values(h); len(vs) > 0 {
-			dst[http.CanonicalHeaderKey(h)] = append([]string(nil), vs...)
+			dst[h] = slices.Clone(vs)
 		}
 	}
+}
+
+// allowQuery refuses a query that has more than beta, which Claude Code sends.
+func allowQuery(query string) error {
+	params, err := url.ParseQuery(query)
+	if err != nil {
+		return refusal{400, "invalid_request_error", "The query of the address cannot be read."}
+	}
+	for name := range params {
+		if name != "beta" {
+			return refusal{400, "invalid_request_error", fmt.Sprintf("Query parameter %.40q is not supported.", name)}
+		}
+	}
+	return nil
 }
 
 func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string) {
 	k, err := s.caller(r)
 	if err != nil {
+		s.refuse(w, k.Name, err)
+		return
+	}
+	if err := allowQuery(r.URL.RawQuery); err != nil {
 		s.refuse(w, k.Name, err)
 		return
 	}
@@ -516,19 +537,9 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err == nil {
 		if c.Format == formatGemini {
-			copyGeminiHeaders(req.Header, r.Header)
+			copyHeaders(req.Header, r.Header, geminiForwardedHeaders)
 		} else {
-			req.Header = r.Header.Clone()
-			for _, conn := range req.Header.Values("Connection") {
-				for h := range strings.SplitSeq(conn, ",") {
-					if h = strings.TrimSpace(h); h != "" {
-						req.Header.Del(h)
-					}
-				}
-			}
-			for _, h := range notForwarded {
-				req.Header.Del(h)
-			}
+			copyHeaders(req.Header, r.Header, forwardedHeaders)
 			if c.Format == formatAnthropic && req.Header.Get("Anthropic-Version") == "" {
 				req.Header.Set("Anthropic-Version", anthropicVersion)
 			}
@@ -1043,7 +1054,7 @@ func (s *server) serveGeminiCountTokens(w http.ResponseWriter, r *http.Request, 
 	targetURL := to.backend.BaseURL + "/v1beta/models/" + to.model + ":countTokens"
 	req, err := http.NewRequestWithContext(r.Context(), "POST", targetURL, bytes.NewReader(body))
 	if err == nil {
-		copyGeminiHeaders(req.Header, r.Header)
+		copyHeaders(req.Header, r.Header, geminiForwardedHeaders)
 		err = s.authorize(req.Header, to.backend)
 	}
 	if err != nil {

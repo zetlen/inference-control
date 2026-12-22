@@ -89,7 +89,8 @@ key wins and the model that failed is skipped.
 
 ## What it changes in a request
 
-It replaces the credential. It may replace the model name with the backend's name for the same model.
+It replaces the credential, and passes on only the headers and query parameters that it knows, because others could
+choose who pays or leave the usage out of the answer. It may replace the model name with the backend's name for the same model.
 It changes nothing else in the body.
 
 ## Checks on a backend
