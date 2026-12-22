@@ -17,9 +17,8 @@ import (
 // listed is a model a backend says it has.
 type listed struct {
 	ID               string
-	price            *price   // nil when the list gives none
-	outputTokenLimit int64    // Gemini Model.outputTokenLimit when reported
-	outputs          []string // what the model answers with, such as text and image, when the list says so
+	price            *price // nil when the list gives none
+	outputTokenLimit int64  // Gemini Model.outputTokenLimit when reported
 	geminiRaw        json.RawMessage
 	router           bool // the list gives it no price of its own, because it picks another model for each call
 }
@@ -105,10 +104,7 @@ func (s *server) fetchModelPages(ctx context.Context, b backend, listPath string
 	}
 	type modelPage struct {
 		Data []struct {
-			ID           string `json:"id"`
-			Architecture struct {
-				Outputs []string `json:"output_modalities"`
-			} `json:"architecture"`
+			ID      string `json:"id"`
 			Pricing *struct {
 				Prompt      string        `json:"prompt"`
 				Audio       string        `json:"audio"`
@@ -166,7 +162,7 @@ func (s *server) fetchModelPages(ctx context.Context, b backend, listPath string
 			return nil, status, decodeErr
 		}
 		for _, m := range list.Data {
-			l := listed{ID: m.ID, outputs: m.Architecture.Outputs}
+			l := listed{ID: m.ID}
 			if p := m.Pricing; p != nil {
 				l.router = p.Prompt == "-1"
 				in, ok1 := perMillion(p.Prompt)
