@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	stdlog "log"
 	"log/slog"
 	"net/http"
 	"os"
@@ -36,6 +37,8 @@ func run(args []string, out io.Writer, log *slog.Logger) error {
 		_, err := fmt.Fprintln(out, version)
 		return err
 	}
+	// Go's HTTP client writes here what a backend sends after the end of an answer, which can be its text.
+	stdlog.SetOutput(io.Discard)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	token := os.Getenv("IC_ADMIN_TOKEN")
@@ -61,7 +64,7 @@ func run(args []string, out io.Writer, log *slog.Logger) error {
 		defer close(watchDone)
 		s.watchBackends(ctx, checkPoll)
 	}()
-	web := &http.Server{Addr: addr, Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second}
+	web := &http.Server{Addr: addr, Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second, ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelError)}
 	failed := make(chan error, 1)
 	go func() { failed <- web.ListenAndServe() }()
 	log.Info("listening", "address", addr, "version", version)
