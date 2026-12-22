@@ -191,11 +191,11 @@ func parseSet(n *kdl.Node) (name string, set restrictions, err error) {
 		case "block":
 			set.Block, err = words(c)
 			if err == nil && len(set.Block) == 0 {
-				err = badLine(c, "block needs at least one of %s", strings.Join(features, ", "))
+				err = badLine(c, "block needs %s", featureWebSearch)
 			}
 			for _, f := range set.Block {
-				if !contains(features, f) {
-					err = badLine(c, "%q cannot be blocked. Use %s", f, strings.Join(features, ", "))
+				if f != featureWebSearch {
+					err = badLine(c, "%q cannot be blocked. Use %s", f, featureWebSearch)
 				}
 			}
 		case "max-request-bytes":

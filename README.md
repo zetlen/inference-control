@@ -25,7 +25,7 @@ Requests pass through unchanged except for the credential and model name, preser
 - falls back on rate limits, outages, or out-of-credit errors before any answer bytes are sent, trying the same model on other backends first and then configured fallback chains, with cooldowns and sticky conversation affinity
 - checks each backend for streamed tool calls, caching, token usage and complete call records before saving it, and again every day
 - makes keys with limits in dollars, tokens and calls, for periods from a minute to forever, and on calls at the same time, an expiry date, fallback permissions, and the backends and models they may use
-- refuses calls that use a feature the key may not use (web search, images, audio or PDFs), or that are larger than the key allows
+- refuses calls that search the web when the key may not, or that are larger than the key allows
 - records what each call used and cost
 - serves Prometheus metrics at `/metrics`
 
@@ -56,6 +56,10 @@ Each change to the tables is applied once and recorded in the table `schema_vers
 start are applied together or not at all, and two instances cannot apply them at once. Stop the old program
 before you start a newer one: a call that an old program ends after the change can be missing from `/metrics`. A
 program refuses to start on a database that a newer version has changed.
+
+`web_search` is the only feature that rules can block. v0.5.0 could also block `images`, `audio` and `pdfs`, and
+stored rules that name them do not block them any more. Remove those names from the rules, because
+`PUT /api/rules` refuses them.
 
 v0.5.0 moved fallback chains, which `/api/fallbacks` set, into the [rules](#rules). When you upgrade from v0.3.0,
 v0.4.0 or v0.4.1 and have chains, the program refuses to start and changes nothing. The same happens to a database
@@ -214,7 +218,7 @@ fallback default {
 
 // Candidates must not look answers up.
 rules interviews {
-  block web_search images audio pdfs
+  block web_search
   max-request-bytes 2_000_000
   max-output-tokens 16_000
   max-in-flight 8
@@ -246,12 +250,9 @@ A change to a set applies to every key that refers to it. A set that a key refer
 A call that breaks a restriction is refused with a 403 that names it, or for `max-in-flight`
 with a 429. The gateway never removes a tool or lowers a maximum, because the body must not change.
 
-- `images` and `audio` block both sending them and asking for them in the answer.
-- `pdfs` blocks a file unless the gateway recognises it as text, an image or audio, because no maker says how it
-  recognises a PDF.
-- `web_search` blocks search tools, plugins and settings, and models that search by themselves. No list of
+- `block web_search` blocks search tools, plugins and settings, and models that search by themselves. No list of
   models says which ones do, so it goes by name: any with `sonar`, `search` or `deep-research` in it.
-- Any blocked feature also blocks what could use it unseen: tools that run at the backend and are not known to be
+- It also blocks what could search unseen: tools that run at the backend and are not known to be
   harmless (such as `web_fetch`, code execution and remote MCP servers), unknown plugins, OpenRouter's presets
   and `provider.options`, models that pick another model (such as `openrouter/auto`), and `fallbacks` to a model that
   is not Claude.
