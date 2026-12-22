@@ -251,6 +251,10 @@ func TestACallLargerThanItsKeyAllowsIsRefused(t *testing.T) {
 		{"a byte more", pathMessages, small, opus + " ", 403},
 		{"a byte more in Gemini", pathGemini, small, gem + strings.Repeat(" ", len(opus)-len(gem)) + "}", 403},
 		{"a byte more in a token count", pathCount, small, gem + strings.Repeat(" ", len(opus)-len(gem)) + "}", 403},
+		// Reading these would be a 400, so the size is checked first.
+		{"too large to be read", pathMessages, small, strings.Repeat("[", len(opus)+1), 403},
+		{"too large to be read in Gemini", pathGemini, small, strings.Repeat("[", len(opus)+1), 403},
+		{"too large to be read as a token count", pathCount, small, strings.Repeat("[", len(opus)+1), 403},
 		{"as long an answer as allowed", pathMessages, short, opus, 200},
 		{"a longer answer", pathMessages, short, strings.Replace(opus, `100`, `101`, 1), 403},
 		{"no length in Responses", pathResponses, short, `{"model":"gpt-6.1-terra","input":"hi"}`, 403},
@@ -271,6 +275,37 @@ func TestACallLargerThanItsKeyAllowsIsRefused(t *testing.T) {
 		{"a token count, which has no answer", pathCount, short, gem + `}`, 200},
 	} {
 		if resp, b := x.do("POST", c.path, c.key, c.body); resp.StatusCode != c.want {
+			t.Errorf("%s: got %d %s, want %d", c.what, resp.StatusCode, b, c.want)
+		}
+	}
+}
+
+func TestABodyNestedTooDeepIsRefused(t *testing.T) {
+	x, _ := startWithGoogle(t, answer)
+	k := x.key(`{"name":"nested","limits":[{"period":"total","usd":1000,"tokens":1000000000}]}`)
+	// The object around a value is one level of the 64.
+	nest := func(levels int) string { return strings.Repeat("[", levels) + strings.Repeat("]", levels) }
+	claude := func(metadata string) string {
+		return `{"model":"claude-opus-5-5","max_tokens":10,"messages":[],"metadata":` + metadata + `}`
+	}
+	brackets := strings.Repeat("[{", 100)
+	deep := nest(64)
+	for _, c := range []struct {
+		what, path, body string
+		want             int
+		shape            string
+	}{
+		{"at the limit", pathMessages, claude(nest(63)), 200, ""},
+		{"brackets in a string", pathMessages, claude(`"` + brackets + `"`), 200, ""},
+		{"brackets after an escaped quote", pathMessages, claude(`"\"` + brackets + `"`), 200, ""},
+		{"a string that ends in a backslash", pathMessages, claude(`["\\",` + nest(63) + `]`), 400, `"type":"invalid_request_error"`},
+		{"Anthropic", pathMessages, claude(deep), 400, `"type":"invalid_request_error"`},
+		{"Responses", pathResponses, `{"model":"gpt-6.1-terra","input":` + deep + `}`, 400, `"type":"invalid_request_error"`},
+		{"Gemini", pathGemini, `{"contents":[],"labels":` + deep + `}`, 400, `"status":"INVALID_ARGUMENT"`},
+		{"a token count", pathCount, `{"contents":` + deep + `}`, 400, `"status":"INVALID_ARGUMENT"`},
+	} {
+		resp, b := x.do("POST", c.path, k, c.body)
+		if resp.StatusCode != c.want || !strings.Contains(b, c.shape) || (c.want == 400 && !strings.Contains(b, "64 deep")) {
 			t.Errorf("%s: got %d %s, want %d", c.what, resp.StatusCode, b, c.want)
 		}
 	}

@@ -294,6 +294,8 @@ embeddings callers (such as OpenAI SDKs sending `POST /v1/embeddings`): set
 in `~/.gemini/antigravity-cli/settings.json`, `GOOGLE_GEMINI_BASE_URL=http://localhost:8080`, and
 `GEMINI_API_KEY` to a key, then run `agy --model helium`.
 
+A body with arrays and objects more than 64 deep, the outer object included, is refused with a 400.
+
 A model can be named as its maker does, `claude-opus-5-5`, or with its backend,
 `anthropic/claude-opus-5-5` or `openrouter/claude-opus-5-5`. `GET /v1/models` lists the ones the key may
 use; `GET /v1beta/models` lists Gemini-format models in Google's shape. Caller keys are accepted in

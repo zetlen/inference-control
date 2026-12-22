@@ -282,6 +282,10 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		s.refuse(w, k.Name, refusal{400, "invalid_request_error", "Cannot read the body: " + err.Error()})
 		return
 	}
+	if err := k.Restrictions.allowBytes(body); err != nil {
+		s.refuse(w, k.Name, err)
+		return
+	}
 	q, err := readRequest(format, body)
 	if err != nil {
 		s.refuse(w, k.Name, refusal{400, "invalid_request_error", err.Error()})
@@ -856,6 +860,10 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
 		s.refuseGemini(w, k.Name, refusal{400, "invalid_request_error", "Cannot read the body: " + err.Error()})
+		return
+	}
+	if err := k.Restrictions.allowBytes(body); err != nil {
+		s.refuseGemini(w, k.Name, err)
 		return
 	}
 	if action == "countTokens" {
