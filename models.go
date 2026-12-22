@@ -172,8 +172,10 @@ func (s *server) fetchModelPages(ctx context.Context, b backend, listPath string
 			if m.MaxTokens > 0 {
 				l.outputTokenLimit = m.MaxTokens
 			}
-			if m.TopProvider != nil && m.TopProvider.MaxCompletionTokens > l.outputTokenLimit {
-				l.outputTokenLimit = m.TopProvider.MaxCompletionTokens
+			// top_provider.max_completion_tokens is one provider's limit on OpenRouter, not a cap across all
+			// providers, so it may only raise the hold above defaultMaxOutput and never lower it.
+			if m.TopProvider != nil && m.TopProvider.MaxCompletionTokens > defaultMaxOutput {
+				l.outputTokenLimit = max(l.outputTokenLimit, m.TopProvider.MaxCompletionTokens)
 			}
 			if p := m.Pricing; p != nil {
 				in, ok1 := perMillion(p.Prompt)
@@ -554,8 +556,12 @@ func (s *server) priceForModel(ctx context.Context, to route, modelID string) (p
 }
 
 // outputLimitForModel returns the backend's listed output limit for modelID, or 0 when unlisted.
+// An empty modelID means the backend chooses the fallback model, so it holds at least defaultMaxOutput.
 func (s *server) outputLimitForModel(ctx context.Context, to route, modelID string) int64 {
-	if modelID == "" || sameModel(modelID, to.model) {
+	if modelID == "" {
+		return max(to.outputTokenLimit, defaultMaxOutput)
+	}
+	if sameModel(modelID, to.model) {
 		return to.outputTokenLimit
 	}
 	models, err := s.modelsOf(ctx, to.backend, time.Hour)

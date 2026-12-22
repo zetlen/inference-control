@@ -151,11 +151,11 @@ func TestUnboundedCallsHoldTheModelsListedOutputLimit(t *testing.T) {
 		wantOut         int64
 	}{
 		{"OpenRouter top_provider.max_completion_tokens above default", pathResponses, body, 200_000},
-		{"OpenRouter top_provider.max_completion_tokens below default", pathResponses, `{"model":"gpt-small","input":"hi"}`, 8_192},
+		{"OpenRouter top_provider.max_completion_tokens below default never lowers hold", pathResponses, `{"model":"gpt-small","input":"hi"}`, defaultMaxOutput},
 		{"explicit max_output_tokens overrides listed limit", pathResponses, `{"model":"gpt-6.1-terra","max_output_tokens":500,"input":"hi"}`, 500},
 		{"OpenRouter listed limit multiplied by n", pathChat, `{"model":"gpt-6.1-terra","n":2,"messages":[{"role":"user","content":"hi"}]}`, 400_000},
-		{"unlisted model falls back to defaultMaxOutput", pathResponses, `{"model":"gpt-unlisted","input":"hi"}`, 128_000},
-		{"Anthropic /v1/models max_tokens", pathMessages, `{"model":"anthropic/claude-haiku-5-5","messages":[{"role":"user","content":"hi"}]}`, 64_000},
+		{"unlisted model falls back to defaultMaxOutput", pathResponses, `{"model":"gpt-unlisted","input":"hi"}`, defaultMaxOutput},
+		{"Anthropic /v1/models max_tokens lowers hold below default", pathMessages, `{"model":"anthropic/claude-haiku-5-5","messages":[{"role":"user","content":"hi"}]}`, 64_000},
 	} {
 		t.Run(c.what, func(t *testing.T) {
 			held = call{}
@@ -175,8 +175,21 @@ func TestUnboundedCallsHoldTheModelsListedOutputLimit(t *testing.T) {
 		if resp, b := x.do("POST", pathMessages, k, req); resp.StatusCode != 200 {
 			t.Fatalf("got %d %s", resp.StatusCode, b)
 		}
-		// Primary prompt + primary output (8,192) + fallback re-reads (prompt + 8,192) + fallback output (200,000).
-		wantTokens := 2*int64(len(req)) + 2*8_192 + 200_000
+		// Primary prompt + primary output (128,000; top_provider 8,192 does not lower) + fallback re-reads (prompt + 128,000) + fallback output (200,000).
+		wantTokens := 2*int64(len(req)) + 2*defaultMaxOutput + 200_000
+		if held.Tokens != wantTokens {
+			t.Errorf("held %d tokens, want %d", held.Tokens, wantTokens)
+		}
+	})
+
+	t.Run("default fallback holds at least defaultMaxOutput", func(t *testing.T) {
+		req := `{"model":"anthropic/claude-haiku-5-5","fallbacks":"default","messages":[{"role":"user","content":"hi"}]}`
+		held = call{}
+		if resp, b := x.do("POST", pathMessages, k, req); resp.StatusCode != 200 {
+			t.Fatalf("got %d %s", resp.StatusCode, b)
+		}
+		// Primary prompt + primary output (64,000) + fallback re-reads (prompt + 64,000) + fallback output (128,000).
+		wantTokens := 2*int64(len(req)) + 2*64_000 + defaultMaxOutput
 		if held.Tokens != wantTokens {
 			t.Errorf("held %d tokens, want %d", held.Tokens, wantTokens)
 		}

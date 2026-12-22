@@ -346,11 +346,12 @@ A call is refused when it could cost more than the key has left. Embedding calls
 have no output tokens and hold only for the input body and any linked images, settling from reported
 `usage.cost`, the model's listed input price, or the backend estimate. For generation formats, that hold covers the request body
 at one token for each byte of text, each image at 5,000 tokens for a Claude or Gemini model and 50,000 for any
-other, the longest answer it allows (when a call sets no maximum, the model's listed output limit—`outputTokenLimit` on
-Gemini, `top_provider.max_completion_tokens` on OpenRouter, `max_tokens` on Anthropic—or 128,000 tokens when the backend
-lists none; a model on a backend without a listed limit that writes more than 128,000 tokens can overshoot the hold
-until it settles), the one-hour cache write price, any prompt-size price tier the request could reach, `candidateCount`,
-audio/image rates,
+other, the longest answer it allows (when a call sets no maximum, the model's listed output limit on a maker's
+own list—`outputTokenLimit` on Gemini, `max_tokens` on Anthropic—or at least 128,000 tokens otherwise, raised by
+`top_provider.max_completion_tokens` on OpenRouter when higher; a model on a backend without a listed limit that
+writes more than 128,000 tokens, or a call that OpenRouter routes to a provider with a longer limit than the
+listed one, can overshoot the hold until it settles), the one-hour cache write price, any prompt-size price tier
+the request could reach, `candidateCount`, audio/image rates,
 service tiers (`flex` at the full price, in case the answer does not say that it applied), and billed server tool fees. A call with `fallbacks` holds for every model it lists, at the highest of their prices, because each one that starts to answer is billed. A call that lets Claude compact the conversation holds for the summary too: another answer, and reading the conversation twice. On Anthropic (where the backend does not report costs),
 `web_fetch` and `code_execution` are refused because their token or container costs cannot be bounded;
 `web_search` requires `max_uses` and holds the per-search fee, one whole answer, and up to 4,000 output tokens for each
