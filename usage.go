@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -96,18 +97,34 @@ type reader struct {
 	jsonArrayMode       int // 0=init, 1=single object, 2=in JSON array, 3=array done
 }
 
+// tally is a number of tokens or searches that a backend states. One below zero makes the usage unreadable,
+// because it would make room under a limit, and one above the ceiling counts as the ceiling.
+type tally int64
+
+func (c *tally) UnmarshalJSON(b []byte) error {
+	var n int64
+	if err := json.Unmarshal(b, &n); err != nil {
+		return err
+	}
+	if n < 0 {
+		return fmt.Errorf("a count cannot be %d", n)
+	}
+	*c = tally(min(n, ceiling))
+	return nil
+}
+
 // rawUsage has the names the three formats use. Each is nil until the backend states it.
 type rawUsage struct {
 	Cost         *json.Number `json:"cost"`
-	InputTokens  *int64       `json:"input_tokens"`
-	OutputTokens *int64       `json:"output_tokens"`
+	InputTokens  *tally       `json:"input_tokens"`
+	OutputTokens *tally       `json:"output_tokens"`
 
 	// Anthropic Messages. input_tokens leaves cache read and write tokens out.
-	CacheRead     *int64            `json:"cache_read_input_tokens"`
-	CacheWrite    *int64            `json:"cache_creation_input_tokens"`
+	CacheRead     *tally            `json:"cache_read_input_tokens"`
+	CacheWrite    *tally            `json:"cache_creation_input_tokens"`
 	CacheCreation *rawCacheCreation `json:"cache_creation"`
 	Iterations    []rawIteration    `json:"iterations"`
-	ServerToolUse map[string]*int64 `json:"server_tool_use"`
+	ServerToolUse map[string]*tally `json:"server_tool_use"`
 	Speed         *string           `json:"speed"`
 	InferenceGeo  *string           `json:"inference_geo"`
 
@@ -115,8 +132,8 @@ type rawUsage struct {
 	InputDetails *details `json:"input_tokens_details"`
 
 	// OpenAI Chat Completions. prompt_tokens includes the cached ones.
-	PromptTokens     *int64   `json:"prompt_tokens"`
-	CompletionTokens *int64   `json:"completion_tokens"`
+	PromptTokens     *tally   `json:"prompt_tokens"`
+	CompletionTokens *tally   `json:"completion_tokens"`
 	PromptDetails    *details `json:"prompt_tokens_details"`
 
 	// OpenRouter adds this to both OpenAI formats. It is read apart from the rest, so that a count in a
@@ -127,21 +144,21 @@ type rawUsage struct {
 type rawIteration struct {
 	Type          string            `json:"type"`
 	Model         string            `json:"model"`
-	InputTokens   *int64            `json:"input_tokens"`
-	OutputTokens  *int64            `json:"output_tokens"`
-	CacheRead     *int64            `json:"cache_read_input_tokens"`
-	CacheWrite    *int64            `json:"cache_creation_input_tokens"`
+	InputTokens   *tally            `json:"input_tokens"`
+	OutputTokens  *tally            `json:"output_tokens"`
+	CacheRead     *tally            `json:"cache_read_input_tokens"`
+	CacheWrite    *tally            `json:"cache_creation_input_tokens"`
 	CacheCreation *rawCacheCreation `json:"cache_creation"`
 }
 
 type rawCacheCreation struct {
-	Ephemeral5m *int64 `json:"ephemeral_5m_input_tokens"`
-	Ephemeral1h *int64 `json:"ephemeral_1h_input_tokens"`
+	Ephemeral5m *tally `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1h *tally `json:"ephemeral_1h_input_tokens"`
 }
 
 type details struct {
-	Cached *int64 `json:"cached_tokens"`
-	Write  *int64 `json:"cache_write_tokens"`
+	Cached *tally `json:"cached_tokens"`
+	Write  *tally `json:"cache_write_tokens"`
 }
 
 // merge keeps non-nil fields from next so an explicit null in a later stream event (such as Anthropic's
@@ -179,7 +196,7 @@ func (dst *rawUsage) merge(next rawUsage) {
 	for k, val := range next.ServerToolUse {
 		if val != nil {
 			if dst.ServerToolUse == nil {
-				dst.ServerToolUse = map[string]*int64{}
+				dst.ServerToolUse = map[string]*tally{}
 			}
 			dst.ServerToolUse[k] = val
 		}
@@ -265,10 +282,10 @@ func (r *reader) done() reported {
 		g.hasUsage = false
 		return *g
 	}
-	v := func(ps ...*int64) int64 {
+	v := func(ps ...*tally) int64 {
 		for _, p := range ps {
 			if p != nil {
-				return max(*p, 0)
+				return int64(*p)
 			}
 		}
 		return 0
@@ -335,11 +352,11 @@ func (r *reader) done() reported {
 					},
 				}
 				g.iterations = append(g.iterations, iu)
-				g.Input += iu.Input
-				g.CacheRead += iu.CacheRead
-				g.CacheWrite += iu.CacheWrite
-				g.CacheWrite1h += iu.CacheWrite1h
-				g.Output += iu.Output
+				g.Input = satAdd(g.Input, iu.Input)
+				g.CacheRead = satAdd(g.CacheRead, iu.CacheRead)
+				g.CacheWrite = satAdd(g.CacheWrite, iu.CacheWrite)
+				g.CacheWrite1h = satAdd(g.CacheWrite1h, iu.CacheWrite1h)
+				g.Output = satAdd(g.Output, iu.Output)
 				if it.Type == "fallback_message" && it.Model != "" {
 					g.model = it.Model
 				}
@@ -376,9 +393,12 @@ func (r *reader) done() reported {
 		}
 	}
 	if u.Cost != nil {
-		if c, err := parseUSD(u.Cost.String()); err == nil {
-			g.cost, g.hasCost = c, true
+		c, err := parseUSD(u.Cost.String())
+		if err != nil {
+			g.corruptUsage, g.hasUsage = true, false
+			return *g
 		}
+		g.cost, g.hasCost = c, true
 	}
 	return *g
 }
@@ -471,16 +491,16 @@ func searchItem(raw json.RawMessage) int64 {
 
 type geminiModalityCount struct {
 	Modality   string `json:"modality"`
-	TokenCount *int64 `json:"tokenCount"`
+	TokenCount *tally `json:"tokenCount"`
 }
 
 type geminiUsage struct {
-	PromptTokenCount           *int64                `json:"promptTokenCount"`
-	CachedContentTokenCount    *int64                `json:"cachedContentTokenCount"`
-	CandidatesTokenCount       *int64                `json:"candidatesTokenCount"`
-	ToolUsePromptTokenCount    *int64                `json:"toolUsePromptTokenCount"`
-	ThoughtsTokenCount         *int64                `json:"thoughtsTokenCount"`
-	TotalTokenCount            *int64                `json:"totalTokenCount"`
+	PromptTokenCount           *tally                `json:"promptTokenCount"`
+	CachedContentTokenCount    *tally                `json:"cachedContentTokenCount"`
+	CandidatesTokenCount       *tally                `json:"candidatesTokenCount"`
+	ToolUsePromptTokenCount    *tally                `json:"toolUsePromptTokenCount"`
+	ThoughtsTokenCount         *tally                `json:"thoughtsTokenCount"`
+	TotalTokenCount            *tally                `json:"totalTokenCount"`
 	ServiceTier                string                `json:"serviceTier"`
 	PromptTokensDetails        []geminiModalityCount `json:"promptTokensDetails"`
 	CacheTokensDetails         []geminiModalityCount `json:"cacheTokensDetails"`
@@ -670,15 +690,9 @@ func (r *reader) geminiEvent(b []byte) {
 			r.got.corruptUsage = true
 			return
 		}
-		for _, p := range []*int64{next.PromptTokenCount, next.CachedContentTokenCount, next.CandidatesTokenCount, next.ToolUsePromptTokenCount, next.ThoughtsTokenCount, next.TotalTokenCount} {
-			if p != nil && *p < 0 {
-				r.got.corruptUsage = true
-				return
-			}
-		}
 		for _, list := range [][]geminiModalityCount{next.PromptTokensDetails, next.CacheTokensDetails, next.CandidatesTokensDetails, next.ToolUsePromptTokensDetails} {
 			for _, item := range list {
-				if item.TokenCount == nil || *item.TokenCount < 0 {
+				if item.TokenCount == nil {
 					r.got.corruptUsage = true
 					return
 				}
@@ -703,13 +717,13 @@ func (r *reader) finishGemini(g *reported) {
 		g.hasUsage = false
 		return
 	}
-	promptTotal := *u.PromptTokenCount
+	promptTotal := int64(*u.PromptTokenCount)
 	if u.ToolUsePromptTokenCount != nil {
-		promptTotal += *u.ToolUsePromptTokenCount
+		promptTotal += int64(*u.ToolUsePromptTokenCount)
 	}
 	var cached int64
 	if u.CachedContentTokenCount != nil {
-		cached = *u.CachedContentTokenCount
+		cached = int64(*u.CachedContentTokenCount)
 	}
 	if cached > promptTotal {
 		g.corruptUsage = true
@@ -719,12 +733,12 @@ func (r *reader) finishGemini(g *reported) {
 	g.CacheRead = cached
 	g.Input = promptTotal - cached
 	if u.CandidatesTokenCount != nil {
-		g.Output += *u.CandidatesTokenCount
+		g.Output += int64(*u.CandidatesTokenCount)
 	}
 	if u.ThoughtsTokenCount != nil {
-		g.Output += *u.ThoughtsTokenCount
+		g.Output += int64(*u.ThoughtsTokenCount)
 	}
-	if u.TotalTokenCount == nil || *u.TotalTokenCount > promptTotal+g.Output {
+	if u.TotalTokenCount == nil || int64(*u.TotalTokenCount) > promptTotal+g.Output {
 		g.corruptUsage = true
 		g.hasUsage = false
 		return
@@ -752,15 +766,12 @@ func (r *reader) finishGemini(g *reported) {
 	sumMods := func(lists ...[]geminiModalityCount) (audio, image int64, bad bool) {
 		for _, list := range lists {
 			for _, m := range list {
-				if m.TokenCount == nil || *m.TokenCount < 0 {
-					return 0, 0, true
-				}
 				switch m.Modality {
 				case "", "MODALITY_UNSPECIFIED", "TEXT", "VIDEO":
 				case "AUDIO":
-					audio += *m.TokenCount
+					audio = satAdd(audio, int64(*m.TokenCount))
 				case "IMAGE", "DOCUMENT":
-					image += *m.TokenCount
+					image = satAdd(image, int64(*m.TokenCount))
 				default:
 					if *m.TokenCount > 0 {
 						return 0, 0, true

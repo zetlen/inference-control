@@ -448,7 +448,13 @@ func overLimit(err error) bool {
 
 // program names the caller's software, for the record.
 func program(r *http.Request) string {
-	p := []rune(r.UserAgent())
+	return label(r.UserAgent())
+}
+
+// label cuts a name that a caller or a backend chose to a length worth recording. Postgres accepts no zero
+// byte in a text, and a call with one could never be settled.
+func label(s string) string {
+	p := []rune(strings.ReplaceAll(s[:min(len(s), 800)], "\x00", ""))
 	return string(p[:min(len(p), 200)])
 }
 
@@ -637,14 +643,14 @@ func mayHaveRun(status int) bool {
 // have used, which stands when the backend did not say, or when its answer broke off before the final count.
 func (s *server) finish(ctx context.Context, c call, to route, o outcome) call {
 	end := s.now()
-	c.EndedAt, c.Status, c.ModelAnswered = &end, o.status, o.model
+	c.EndedAt, c.Status, c.ModelAnswered = &end, o.status, label(o.model)
 	c.CostSource = costHeld
 	switch {
 	case o.notRun:
 		c.Tokens, c.Cost, c.CostSource = 0, 0, costNone
 	case o.hasUsage && o.finished && (o.hasCost || !o.unknownToolFee):
 		c.Input, c.CacheRead, c.CacheWrite, c.CacheWrite1h, c.Output = o.Input, o.CacheRead, o.CacheWrite, o.CacheWrite1h, o.Output
-		c.WebSearches, c.Speed, c.InferenceGeo = o.WebSearches, o.Speed, o.InferenceGeo
+		c.WebSearches, c.Speed, c.InferenceGeo = o.WebSearches, label(o.Speed), label(o.InferenceGeo)
 		c.Tokens = o.total()
 		if o.hasCost {
 			c.Cost, c.CostSource = o.cost, costReported
@@ -669,6 +675,8 @@ func (s *server) finish(ctx context.Context, c call, to route, o outcome) call {
 			c.Cost, c.CostSource = p.cost(o.usage), src
 		}
 	}
+	// A cost near the end of an int64 would stop the sums of the key and of the metrics.
+	c.Cost = min(c.Cost, usd(ceiling))
 	c.CostEstimated = isEstimate(c.CostSource)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()

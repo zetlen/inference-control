@@ -143,6 +143,8 @@ The gateway holds each key to its limits:
 - **When a backend times out or breaks** (status 408, 500 or 504) and does not say what the call used, the
   call counts the most it could have used, because the backend may have done the work. Other errors
   without reported use count nothing.
+- **When a backend reports use that cannot be true**, such as a count or a cost below zero, the call counts the
+  most it could have used. A number above any real call counts as 10^15 tokens or 1,000,000 dollars.
 - **When a limit is reached**, the next call is refused with a message that names the limit and the time
   it resets, or for an hour, the time room starts to come back.
 - **An expired or revoked key** is refused from that moment.
