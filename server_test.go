@@ -951,6 +951,48 @@ func TestAHoldBelowZeroIsAFaultOfTheGateway(t *testing.T) {
 	}
 }
 
+func TestADearerServiceTierIsHeldAtItsPriceOrRefused(t *testing.T) {
+	for _, c := range []struct {
+		tier           string
+		dearer, refuse bool
+	}{
+		{`null`, false, false},
+		{`"auto"`, false, false},
+		{`"default"`, false, false},
+		{`"standard_only"`, false, false},
+		{`"flex"`, false, false},
+		{`"priority"`, true, false},
+		{`"fast"`, true, false},
+		{`"ultrafast"`, false, true},
+		{`["priority"]`, false, true},
+	} {
+		for _, format := range []string{formatAnthropic, formatResponses, formatChat} {
+			for _, place := range []string{
+				`"service_tier":%s`, `"fallbacks":[{"model":"a","service_tier":%s}]`, `"fallbacks":[{"model":"a","speed":%s}]`,
+				`"fallbacks":[{"model":"a","provider":{"options":{"openai":{"service_tier":%s}}}}]`,
+				`"provider":{"options":{"openai":{"service_tier":%s}}}`, `"provider":{"options":{"google":{"serviceTier":%s}}}`,
+			} {
+				field := fmt.Sprintf(place, c.tier)
+				r, err := readRequest(format, []byte(`{"model":"m",`+field+`}`))
+				if r.most("m").Fast != c.dearer || (err != nil) != c.refuse {
+					t.Errorf("%s in %s: held at the dearer price: %v, error %v", field, format, r.most("m").Fast, err)
+				}
+			}
+		}
+	}
+}
+
+func TestAFieldThatRaisesTheHoldIsRefusedInAnotherCase(t *testing.T) {
+	for _, field := range []string{
+		`"Max_Tool_Calls":100`, `"Web_Search_Options":{}`, `"Service_Tier":"priority"`, `"N_Predict":100000`,
+		`"Provider":{"options":{"openai":{"max_tokens":100000}}}`, `"provider":{"Options":{"openai":{"max_tokens":100000}}}`,
+	} {
+		if _, err := readRequest(formatChat, []byte(`{"model":"m","max_tokens":10,`+field+`}`)); err == nil {
+			t.Errorf("%s was accepted, and a backend that ignores case would act on it", field)
+		}
+	}
+}
+
 func TestMediaIsHeldAtItsMostOrRefused(t *testing.T) {
 	for _, c := range []struct {
 		what, format, content string
@@ -1861,6 +1903,15 @@ func TestAnthropicPricingHoldsEstimatesCacheSplitOverridesAndToolFees(t *testing
 	}
 	if c := x.calls()[0]; c.Cost.String() != "0.052800000" || c.CostSource != costOther || c.Speed != "fast" || c.InferenceGeo != "us" {
 		t.Errorf("fast+us recorded %+v, want 0.052800000 speed=fast geo=us", c)
+	}
+
+	// A fallback at the fast price may have answered when the answer names no speed: 2 * $0.024.
+	nextResp = `{"model":"claude-opus-5-5","usage":{"input_tokens":1000,"output_tokens":1000}}`
+	if resp, b := x.do("POST", "/v1/messages", k, `{"model":"claude-opus-5-5","max_tokens":1000,"fallbacks":[{"model":"claude-opus-5-5","speed":"fast"}],"messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 200 {
+		t.Fatalf("call with a fast fallback failed: %d %s", resp.StatusCode, b)
+	}
+	if c := x.calls()[0]; c.Cost.String() != "0.048000000" {
+		t.Errorf("call with a fast fallback recorded %+v, want 0.048000000", c)
 	}
 
 	// The call is priced as fast though the answer names another speed: 2 * $0.024.

@@ -418,6 +418,8 @@ func asRequested(o *outcome, format string, q request) {
 			o.Speed = q.speed
 		}
 	}
+	// Nothing says whether the dearer fallback answered, so the call counts as if it did.
+	o.Fast = o.Fast || (q.fallbackFast && o.Speed == "")
 	if q.usGeo && !o.USGeo {
 		o.USGeo = true
 		if o.InferenceGeo == "" {
