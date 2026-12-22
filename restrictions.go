@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 )
@@ -73,7 +74,7 @@ func (r restrictions) allowOutput(format string, q request) error {
 		}
 		return forbidden("This key's max-output-tokens is %d, so a call must set %s.", *r.MaxOutputTokens, name)
 	}
-	most := q.most("").Output
+	most := q.upTo("", math.MaxInt64).Output // the hold counts less for each search, and this is a promise
 	if q.wantsImageOut {
 		most = max(most, geminiImageTokens*q.candidateCount)
 	}

@@ -356,8 +356,9 @@ other, the longest answer it allows (or the model's `outputTokenLimit` on Gemini
 omitted), the one-hour cache write price, any prompt-size price tier the request could reach, `candidateCount`, audio/image rates,
 service tiers (`flex` at the full price, in case the answer does not say that it applied), and billed server tool fees. A call with `fallbacks` holds for every model it lists, at the highest of their prices, because each one that starts to answer is billed. A call that lets Claude compact the conversation holds for the summary too: another answer, and reading the conversation twice. On Anthropic (where the backend does not report costs),
 `web_fetch` and `code_execution` are refused because their token or container costs cannot be bounded;
-`web_search` requires `max_uses` and holds the per-search fee plus `1 + max_uses` output turns, though
-search result input tokens cannot be bounded ahead of time and can overshoot the hold until the call
+`web_search` requires `max_uses` and holds the per-search fee, one whole answer, and up to 4,000 output tokens for each
+search. A call that writes more than that around its searches can overshoot the hold until it settles. The
+input tokens of search results cannot be bounded ahead of time and can overshoot the hold until the call
 settles. On Responses, a web search tool holds the per-search fee for the number of searches in
 `max_tool_calls`, or for 30 when the call does not set it. Chat Completions has no such field, so it always holds
 for 30 there. Codex does not set it, so each of its

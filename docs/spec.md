@@ -136,7 +136,8 @@ must have a token limit, because a dollar limit would never be reached.
 The gateway holds each key to its limits:
 
 - **Before a call**, it holds back the most the call can use: a token for each byte of text, the largest
-  size of each image, and the longest answer it allows. Calls that run at the same time
+  size of each image, and the longest answer it allows. The README lists the few features whose cost can pass
+  what is held, such as web search. Calls that run at the same time
   cannot pass a limit together.
 - **When a caller hangs up**, the call still counts. The gateway reads the backend's answer to the end,
   or counts the estimate.
