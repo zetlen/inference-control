@@ -790,3 +790,72 @@ func TestFallbackGeminiCooldownAndTooDear(t *testing.T) {
 		t.Fatalf("gemini cooldown skip unsuitable: got %d from %q: %s", resp.StatusCode, resp.Header.Get("X-Inference-Backend"), b)
 	}
 }
+
+func TestAStreamedCallLeavesABackendThatSendsNoHeaders(t *testing.T) {
+	x := newCleanGateway(t)
+	// The time is what is under test. The second backend has all of it to send its headers.
+	x.s.headerWait = 2 * time.Second
+	stalled := newFallbackBackend(t, opusOnly, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		<-r.Context().Done()
+	})
+	next := newFallbackBackend(t, opusOnly, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n")
+		w.(http.Flusher).Flush()
+		// The rest of the answer arrives after the bound has passed, which must not cut it off.
+		<-time.After(x.s.headerWait)
+		io.WriteString(w, "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":20}}\n\ndata: {\"type\":\"message_stop\"}\n\n")
+	})
+	putAnthropicBackend(x, "anthropic", stalled.server.URL, "x-api-key", paidPrice, 0)
+	putOpenRouterBackend(x, next.server.URL, paidPrice, 1)
+
+	k := x.key(roomy)
+	streamed := strings.Replace(opus, `{`, `{"stream":true,`, 1)
+	resp, b := x.do("POST", "/v1/messages", k, streamed)
+	if resp.StatusCode != 200 || resp.Header.Get("X-Inference-Backend") != "openrouter" || !strings.Contains(b, "message_stop") {
+		t.Fatalf("got %d from %q: %s", resp.StatusCode, resp.Header.Get("X-Inference-Backend"), b)
+	}
+	var calls []call // of the key, newest first
+	for _, c := range x.calls() {
+		if c.KeyID != nil {
+			calls = append(calls, c)
+		}
+	}
+	if len(calls) != 2 || calls[1].Backend != "anthropic" || calls[1].CostSource != costHeld || calls[1].Tokens < 100 || calls[1].Cost <= 0 {
+		t.Fatalf("the abandoned call must count the most it could use: %+v", calls)
+	}
+	if calls[0].Output != 20 {
+		t.Errorf("the answer of the second backend was cut off: %+v", calls[0])
+	}
+	// The stalled backend cools down.
+	x.do("POST", "/v1/messages", k, streamed)
+	if n := len(stalled.recorded()); n != 1 {
+		t.Errorf("the stalled backend got %d calls, want 1", n)
+	}
+}
+
+// A bound of a nanosecond has always passed before the headers arrive, so each call shows whether the
+// bound applies to it.
+func TestOnlyAStreamedCallHasABoundOnItsHeaders(t *testing.T) {
+	x := start(t, answer)
+	g := newFakeGoogle(t, nil)
+	x.admin("PUT", "/api/backends/google", fmt.Sprintf(`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":4,"output":20}}`, g.server.URL), 200)
+	x.s.headerWait = time.Nanosecond
+	k := x.key(roomy)
+
+	for _, tc := range []struct {
+		path, body string
+		want       int
+	}{
+		{"/v1/messages", opus, 200},
+		{"/v1/messages", strings.Replace(opus, `{`, `{"stream":true,`, 1), 502},
+		{"/v1/chat/completions", `{"model":"gpt-6.1-terra","stream":true,"messages":[]}`, 502},
+		{"/v1/responses", `{"model":"gpt-6.1-terra","stream":true,"input":"hi"}`, 502},
+		{"/v1beta/models/gemini-helium:generateContent", `{"contents":[]}`, 200},
+		{"/v1beta/models/gemini-helium:streamGenerateContent", `{"contents":[]}`, 502},
+	} {
+		if resp, b := x.do("POST", tc.path, k, tc.body); resp.StatusCode != tc.want {
+			t.Errorf("%s %s: got %d, want %d: %s", tc.path, tc.body, resp.StatusCode, tc.want, b)
+		}
+	}
+}

@@ -86,7 +86,7 @@ var watched = []string{"model", "models", "background", "n", "max_tokens", "max_
 	"messages", "input", "tools", "tool", "definition", "context_management", "edits",
 	"preset", "plugins", "route", "fallbacks",
 	"type", "content", "output", "source", "url", "image_url", "video_url", "file", "file_id", "file_url", "file_data", "id",
-	"speed", "inference_geo", "container", "mcp_servers", "max_uses"}
+	"speed", "inference_geo", "container", "mcp_servers", "max_uses", "stream"}
 
 // topFields finds the top-level values of a JSON object without changing a byte of it. A name that
 // appears twice is refused: this program and the backend could each read a different one, and a caller
@@ -146,6 +146,7 @@ type request struct {
 	body           []byte
 	model          string
 	bodyModel      string
+	stream         bool // "stream": true; a Gemini call says it in its path instead
 	modelAt        field
 	maxOutput      int64
 	hasMaxOutput   bool
@@ -192,7 +193,7 @@ func readRequest(format string, body []byte) (request, error) {
 	if format == formatEmbeddings {
 		maxOut = 0
 	}
-	r := request{body: body, modelAt: fields["model"], maxOutput: maxOut, candidateCount: 1}
+	r := request{body: body, modelAt: fields["model"], maxOutput: maxOut, candidateCount: 1, stream: string(fields["stream"].raw) == "true"}
 	if json.Unmarshal(r.modelAt.raw, &r.model) != nil || r.model == "" {
 		return request{}, fmt.Errorf("the body names no model")
 	}

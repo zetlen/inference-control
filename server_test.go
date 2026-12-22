@@ -1084,6 +1084,7 @@ func TestAKeyReachesOnlyWhatItMay(t *testing.T) {
 		{"a model the key does not allow", narrow, gpt, 403},
 		{"a list of models for the backend to pick from", narrow, `{"model":"claude-opus-5-5","models":["openai/gpt-6.1-terra"]}`, 400},
 		{"a model name in capitals", narrow, `{"model":"claude-opus-5-5","Model":"openai/gpt-6.1-terra"}`, 400},
+		{"a request to stream in capitals", narrow, `{"model":"claude-opus-5-5","Stream":true}`, 400},
 		{"a conversation the backend kept", narrow, `{"model":"claude-opus-5-5","previous_response_id":"r1"}`, 400},
 		{"another maker's model", maker, opus, 403},
 		{"the maker the key allows", maker, gpt, 200},
