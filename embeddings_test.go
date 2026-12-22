@@ -151,7 +151,7 @@ func startEmbeddingsGateway(t *testing.T) *setup {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(ctx, schema); err != nil {
+	if err := migrate(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 	logs := &lockedBuffer{}

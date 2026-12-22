@@ -31,7 +31,7 @@ Requests pass through unchanged except for the credential and model name, preser
 
 ## Run it
 
-It needs Postgres and Go 1.27 or newer. It creates its tables at the first start.
+It needs Postgres and Go 1.27 or newer. At each start it creates or changes its tables as the version needs.
 
 ```sh
 export IC_DATABASE_URL=postgres://user:password@localhost/inference_control
@@ -49,6 +49,25 @@ unreachable.
 Run `inference-control -version` to print the embedded version string and exit 0 without setting
 `IC_ADMIN_TOKEN` or `IC_DATABASE_URL`. The version defaults to `dev` and is set at build time with
 `-ldflags "-X main.version=..."`.
+
+### Upgrade
+
+Each change to the tables is applied once and recorded in the table `schema_versions`. All the changes of one
+start are applied together or not at all, and two instances cannot apply them at once. A program refuses to start
+on a database that a newer version has changed.
+
+v0.5.0 moved fallback chains, which `/api/fallbacks` set, into the [rules](#rules). When you upgrade from v0.3.0,
+v0.4.0 or v0.4.1 and have chains, the program refuses to start and changes nothing. The same happens to a database
+from an untagged `main` that holds restrictions on keys.
+
+1. Read out what the error names, with the `SELECT` that it gives. Keep the result.
+2. Run the `DROP` or `ALTER` statement that it gives.
+3. Start the program again.
+4. Write the chains and restrictions as KDL and send them with `PUT /api/rules`. Give each restricted key its
+   rules with `PUT /api/keys/{id}/rules`. Until then, it is not restricted.
+
+v0.5.0 itself deletes the chains at its first start without a warning. If you have run it, only a backup of the
+database still has them.
 
 ### Container image
 
