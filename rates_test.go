@@ -145,3 +145,50 @@ func TestAGeminiCallThatIsTooFastIsToldSo(t *testing.T) {
 		t.Errorf("Retry-After is %q, want 61", got)
 	}
 }
+
+func TestACountOfTokensIsHeldToTheLimitsOnCalls(t *testing.T) {
+	began, release := make(chan bool, 1), make(chan bool)
+	x := start(t, answer)
+	fg := newFakeGoogle(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") == "slow" {
+			began <- true
+			<-release
+		}
+		io.WriteString(w, `{"totalTokens":42}`)
+	})
+	x.admin("PUT", "/api/backends/google", fmt.Sprintf(
+		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":1,"output":1},"position":2}`,
+		fg.server.URL), 200)
+	const body = `{"contents":[{"parts":[{"text":"hi"}]}]}`
+	count := func(when, k string, want int) {
+		t.Helper()
+		if resp, b := x.do("POST", pathCount, k, body); resp.StatusCode != want {
+			t.Errorf("%s: got %d %s, want %d", when, resp.StatusCode, b, want)
+		}
+		x.s.running.Wait()
+	}
+
+	k := x.key(`{"name":"rpm","limits":[{"period":"day","usd":9},{"period":"minute","calls":2,"tokens":1}]}`)
+	count("the first", k, 200)
+	count("the second", k, 200)
+	count("the third in a minute", k, 429)
+	x.pass(61 * time.Second)
+	count("a minute later", k, 200)
+
+	one := restrictedKey(x, "max-in-flight 1")
+	ended := make(chan int)
+	go func() {
+		resp, _ := x.doRaw("POST", pathCount, map[string]string{"x-goog-api-key": one, "User-Agent": "slow"}, body)
+		ended <- resp.StatusCode
+	}()
+	<-began
+	if resp, b := x.do("POST", pathCount, one, body); resp.StatusCode != 429 {
+		t.Errorf("one beside another: got %d %s, want 429", resp.StatusCode, b)
+	}
+	close(release)
+	if status := <-ended; status != 200 {
+		t.Errorf("the slow one got %d", status)
+	}
+	x.s.running.Wait()
+	count("after the slow one", one, 200)
+}

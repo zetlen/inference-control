@@ -675,7 +675,7 @@ func (s *server) finish(ctx context.Context, c call, to route, o outcome) call {
 	c.EndedAt, c.Status, c.ModelAnswered = &end, o.status, label(o.model)
 	c.CostSource = costHeld
 	switch {
-	case o.notRun:
+	case o.notRun, c.Tokens == 0: // only a count of tokens holds none, and it is free
 		c.Tokens, c.Cost, c.CostSource = 0, 0, costNone
 	case o.hasUsage && o.finished && (o.hasCost || !o.unknownToolFee):
 		c.Input, c.CacheRead, c.CacheWrite, c.CacheWrite1h, c.Output = o.Input, o.CacheRead, o.CacheWrite, o.CacheWrite1h, o.Output
@@ -1051,33 +1051,14 @@ func (s *server) serveGeminiCountTokens(w http.ResponseWriter, r *http.Request, 
 		s.refuseGemini(w, k.Name, refusal{500, "api_error", "The routed model name is not valid."})
 		return
 	}
-	targetURL := to.backend.BaseURL + "/v1beta/models/" + to.model + ":countTokens"
-	req, err := http.NewRequestWithContext(r.Context(), "POST", targetURL, bytes.NewReader(body))
-	if err == nil {
-		copyHeaders(req.Header, r.Header, geminiForwardedHeaders)
-		err = s.authorize(req.Header, to.backend)
-	}
-	if err != nil {
+	// The count is free, so it holds nothing. It is held and recorded because it takes from the backend's quota.
+	c := call{KeyID: &k.ID, Format: formatGemini, ModelAsked: modelPart, ModelSent: to.model, Backend: to.backend.Name, Program: program(r)}
+	var remainingUSD *usd
+	if c.ID, remainingUSD, err = s.store.hold(r.Context(), c, s.now()); err != nil {
 		s.refuseGemini(w, k.Name, err)
 		return
 	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		s.log.Warn("the backend did not answer", "backend", to.backend.Name, "error", err)
-		s.refuseGemini(w, k.Name, refusal{502, "api_error", to.backend.Name + " did not answer."})
-		return
-	}
-	defer resp.Body.Close()
-	for n, v := range resp.Header {
-		w.Header()[n] = v
-	}
-	for _, h := range []string{"Connection", "Keep-Alive", "Transfer-Encoding", "Set-Cookie"} {
-		w.Header().Del(h)
-	}
-	w.Header().Set("X-Inference-Backend", to.backend.Name)
-	w.Header().Set("X-Inference-Model", to.model)
-	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
+	s.attempt(w, r, k.Name, candidate{to: to, req: request{body: body}, suffix: "/v1beta/models/" + to.model + ":countTokens"}, c, remainingUSD, false)
 }
 
 func (s *server) serveGeminiModels(w http.ResponseWriter, r *http.Request) {
