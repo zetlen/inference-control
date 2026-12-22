@@ -390,6 +390,32 @@ and an allowed model, counts as a call for limits on `calls` and for `max-in-fli
 no cost. Calls whose cost is estimated (including all Anthropic and Gemini calls) are marked with
 `cost_estimated: true` and their `cost_source` in `GET /api/calls`.
 
+## Test it against real backends
+
+`make test` uses fake backends, which cannot show how a real one reads a request or reports its use. The live suite
+sends about six small calls for each format of each backend that a running gateway has, to the models in `check_models`.
+It checks that each call cost no more than was held for it, that the gateway could read its use, also when the caller
+hung up, and that the backend kept to the limit on the answer that the gateway read. Embeddings are left out.
+
+It spends money. Without `-spend` it lists the calls and makes none:
+
+```sh
+IC_ADMIN_TOKEN=... go run ./live
+IC_ADMIN_TOKEN=... go run ./live -spend 1.00
+```
+
+`-spend` is the most dollars to spend. It becomes the limit of a key that the suite makes for each backend, revokes at the
+end, and that expires after an hour. The gateway under test enforces it, so set a limit at each backend too. A call that
+sets no maximum holds the longest answer of its model, and is reported as not checked when `-spend` does not cover
+that. `-url` names another gateway than `http://127.0.0.1:8080`, and `-backend` runs one backend alone.
+
+This makes one call with Codex, whose handling of the answers the suite does not check:
+
+```sh
+IC_KEY=... codex exec -m gpt-6-luna -c model_provider=ic \
+  -c 'model_providers.ic={name="ic",base_url="http://127.0.0.1:8080/v1",env_key="IC_KEY",wire_api="responses"}' 'Say hi.'
+```
+
 ## Release
 
 Push a semantic version tag matching `vX.Y.Z` to trigger `.github/workflows/release.yml`.
