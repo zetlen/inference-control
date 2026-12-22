@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -323,7 +324,11 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 			no = freeNeedsTokenLimit(to.model)
 		}
 		if no == nil {
-			eligible = append(eligible, candidate{to: to, req: q})
+			cq := q
+			if format != formatEmbeddings && !cq.hasMaxOutput && to.outputTokenLimit > 0 {
+				cq.maxOutput = satMul(max(to.outputTokenLimit, cq.elsewhereMax), cq.candidateCount)
+			}
+			eligible = append(eligible, candidate{to: to, req: cq})
 			continue
 		}
 		unsuitable = no
@@ -355,11 +360,26 @@ func (s *server) serveCandidates(w http.ResponseWriter, r *http.Request, k key, 
 	var passOn func() // writes the last backend's error, for when no other backend can be tried
 	for i, cand := range eligible {
 		to, q := cand.to, cand.req
+		if len(q.fallbacks) > 0 && format != formatEmbeddings {
+			fbs := slices.Clone(q.fallbacks)
+			for j := range fbs {
+				if !fbs[j].hasBound {
+					limit := s.outputLimitForModel(r.Context(), to, fbs[j].model)
+					if limit == 0 {
+						limit = defaultMaxOutput
+					}
+					fbs[j].maxOutput = satMul(max(limit, fbs[j].elsewhere, q.elsewhereMax), q.candidateCount)
+				}
+			}
+			q.fallbacks = fbs
+		}
 		most := q.most(to.model)
 		dearest := to.price.dearest(most.promptTokens())
-		for _, model := range q.fallbackModels {
-			p, _ := s.priceForModel(r.Context(), to, model)
-			dearest = maxDearest(dearest, p.dearest(most.promptTokens()))
+		for _, fb := range q.fallbacks {
+			if fb.model != "" {
+				p, _ := s.priceForModel(r.Context(), to, fb.model)
+				dearest = maxDearest(dearest, p.dearest(most.promptTokens()))
+			}
 		}
 		if q.hasFallbacks && to.backend.Estimate != nil {
 			dearest = maxDearest(dearest, to.backend.Estimate.dearest(most.promptTokens()))

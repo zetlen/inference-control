@@ -318,7 +318,7 @@ func TestEmbeddingsHoldLimitsAndConcurrency(t *testing.T) {
 	x := startEmbeddingsGateway(t)
 	x.admin("PUT", "/api/backends/openrouter", `{"base_url":"`+fb.server.URL+`","credential_env":"IC_CREDENTIAL_OPENROUTER","formats":["embeddings"],"check_models":{"embeddings":"text-embedding-3-small"},"estimate":{"input":10,"output":50}}`, 200)
 
-	// A tight token limit far below defaultMaxOutput (32,000) succeeds for embeddings.
+	// A tight token limit far below defaultMaxOutput (128,000) succeeds for embeddings.
 	tight := x.key(`{"name":"tight-emb","limits":[{"period":"total","tokens":60}]}`)
 	small := `{"model":"text-embedding-3-small","input":["hi"]}` // holds a token for each of its 49 bytes
 	if resp, b := x.do("POST", "/v1/embeddings", tight, small); resp.StatusCode != 200 {

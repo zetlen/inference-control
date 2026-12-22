@@ -18,7 +18,7 @@ import (
 type listed struct {
 	ID               string
 	price            *price // nil when the list gives none
-	outputTokenLimit int64  // Gemini Model.outputTokenLimit when reported
+	outputTokenLimit int64  // maximum output tokens when listed by the backend
 	geminiRaw        json.RawMessage
 }
 
@@ -82,6 +82,9 @@ func mergeListedModels(base, extra []listed) []listed {
 			if out[i].price == nil && m.price != nil {
 				out[i].price = m.price
 			}
+			if out[i].outputTokenLimit == 0 && m.outputTokenLimit > 0 {
+				out[i].outputTokenLimit = m.outputTokenLimit
+			}
 			continue
 		}
 		index[m.ID] = len(out)
@@ -103,7 +106,11 @@ func (s *server) fetchModelPages(ctx context.Context, b backend, listPath string
 	}
 	type modelPage struct {
 		Data []struct {
-			ID      string `json:"id"`
+			ID          string `json:"id"`
+			MaxTokens   int64  `json:"max_tokens"` // Anthropic /v1/models
+			TopProvider *struct {
+				MaxCompletionTokens int64 `json:"max_completion_tokens"` // OpenRouter /v1/models
+			} `json:"top_provider"`
 			Pricing *struct {
 				Prompt      string        `json:"prompt"`
 				Audio       string        `json:"audio"`
@@ -162,6 +169,14 @@ func (s *server) fetchModelPages(ctx context.Context, b backend, listPath string
 		}
 		for _, m := range list.Data {
 			l := listed{ID: m.ID}
+			if m.MaxTokens > 0 {
+				l.outputTokenLimit = m.MaxTokens
+			}
+			// top_provider.max_completion_tokens is one provider's limit on OpenRouter, not a cap across all
+			// providers, so it may only raise the hold above defaultMaxOutput and never lower it.
+			if m.TopProvider != nil && m.TopProvider.MaxCompletionTokens > defaultMaxOutput {
+				l.outputTokenLimit = max(l.outputTokenLimit, m.TopProvider.MaxCompletionTokens)
+			}
 			if p := m.Pricing; p != nil {
 				in, ok1 := perMillion(p.Prompt)
 				out, ok2 := perMillion(p.Completion)
@@ -402,7 +417,7 @@ type route struct {
 	price            price
 	source           string // where the price is from
 	backendHasPrices bool   // true when the backend's model list carries prices (such as OpenRouter)
-	outputTokenLimit int64  // model's own output limit when listed by the backend (Gemini)
+	outputTokenLimit int64  // model's own output limit when listed by the backend
 	primary          bool   // where the call goes when nothing is wrong
 }
 
@@ -538,6 +553,27 @@ func (s *server) priceForModel(ctx context.Context, to route, modelID string) (p
 		return *b.Estimate, costBackend
 	}
 	return to.price, to.source
+}
+
+// outputLimitForModel returns the backend's listed output limit for modelID, or 0 when unlisted.
+// An empty modelID means the backend chooses the fallback model, so it holds at least defaultMaxOutput.
+func (s *server) outputLimitForModel(ctx context.Context, to route, modelID string) int64 {
+	if modelID == "" {
+		return max(to.outputTokenLimit, defaultMaxOutput)
+	}
+	if sameModel(modelID, to.model) {
+		return to.outputTokenLimit
+	}
+	models, err := s.modelsOf(ctx, to.backend, time.Hour)
+	if err != nil {
+		return 0
+	}
+	for _, name := range []string{modelID, stripDate(modelID)} {
+		if m, ok, err := find(models, name); err == nil && ok && m.outputTokenLimit > 0 {
+			return m.outputTokenLimit
+		}
+	}
+	return 0
 }
 
 // allows reports whether the key may use a model. A pattern such as claude-* is matched with the common
