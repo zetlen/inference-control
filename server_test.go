@@ -611,7 +611,7 @@ func TestARequestReachesTheBackendWithOnlyItsModelNameAndCredentialChanged(t *te
 	})
 	k := x.key(roomy)
 	// Odd spacing, number forms, escapes and key order, which re-encoding the JSON would change.
-	before, after := "{ \"system\":[{\"type\":\"text\",\"text\":\"caf\\u00e9 <b>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\n\t\"model\" :  ", ", \"temperature\":1.0,\"max_tokens\":1e2, \"z\":{\"model\":\"inner\"},\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]}\n"
+	before, after := "{ \"system\":[{\"type\":\"text\",\"text\":\"caf\\u00e9 <b>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\n\t\"model\" :  ", ", \"temperature\":1.0,\"max_tokens\":1e2, \"metadata\":{\"model\":\"inner\"},\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]}\n"
 	req, _ := http.NewRequest("POST", x.url+"/v1/messages?beta=true", strings.NewReader(before+`"claude-opus-5-5"`+after))
 	req.Header.Set("X-Api-Key", k)
 	req.Header.Set("Anthropic-Beta", "some-beta")
@@ -883,7 +883,7 @@ func TestACallerCannotUnderstateHowLongAnAnswerMayBe(t *testing.T) {
 		{"an exponent", formatAnthropic, `{"model":"m","max_tokens":1e5}`, 100_000},
 		{"no bound", formatAnthropic, `{"model":"m"}`, defaultMaxOutput},
 		{"a bound of zero", formatChat, `{"model":"m","max_tokens":0}`, defaultMaxOutput},
-		{"a field this format ignores", formatResponses, `{"model":"m","max_tokens":1}`, defaultMaxOutput},
+		{"a field that only other formats have", formatResponses, `{"model":"m","max_tokens":1}`, 0},
 		{"two fields that disagree", formatChat, `{"model":"m","max_tokens":1,"max_completion_tokens":900}`, 900},
 		{"several answers", formatChat, `{"model":"m","max_tokens":100,"n":5}`, 500},
 		{"text", formatAnthropic, `{"model":"m","max_tokens":"100000"}`, 0},
@@ -998,6 +998,30 @@ func TestAFieldThatRaisesTheHoldIsRefusedInAnotherCase(t *testing.T) {
 	}
 }
 
+func TestAFieldThatTheGatewayDoesNotKnowIsRefused(t *testing.T) {
+	for _, format := range []string{formatAnthropic, formatResponses, formatChat, formatEmbeddings, formatGemini} {
+		for _, field := range []string{`"brand_new":{}`, `"stop_server_tools_when":[{"type":"step_count_is","step_count":100}]`, `"search_parameters":{"mode":"on"}`} {
+			if _, err := readRequest(format, []byte(`{"model":"m",`+field+`}`)); err == nil || !strings.Contains(err.Error(), "not supported") {
+				t.Errorf("%s: %s: got %v, want a refusal", format, field, err)
+			}
+		}
+		if _, err := readRequest(format, []byte(`{"model":"m","brand_new":null}`)); err != nil {
+			t.Errorf("%s: a field that is null: %v", format, err)
+		}
+	}
+	for what, c := range map[string]struct{ format, fields string }{
+		"Codex": {formatResponses, `"stream":true,"service_tier":"priority","input":[],"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"reasoning":{"effort":"high"},"store":false,` +
+			`"stream_options":{},"include":["reasoning.encrypted_content"],"instructions":"i","prompt_cache_key":"k","prompt_cache_options":{},"text":{},"client_metadata":{"a":"b"},"access_programs":{},"request_country":"US"`},
+		"a chat":       {formatChat, `"messages":[],"stream":true,"stream_options":{"include_usage":true},"response_format":{},"reasoning_effort":"low","seed":1,"stop":["a"],"user":"u"`},
+		"OpenRouter":   {formatChat, `"messages":[],"provider":{"order":["openai"]},"reasoning":{},"usage":{"include":true},"session_id":"s","min_p":0.1`},
+		"an embedding": {formatEmbeddings, `"input":"hi","dimensions":256,"encoding_format":"float"`},
+	} {
+		if _, err := readRequest(c.format, []byte(`{"model":"m",`+c.fields+`}`)); err != nil {
+			t.Errorf("a request of %s: %v", what, err)
+		}
+	}
+}
+
 func TestMediaIsHeldAtItsMostOrRefused(t *testing.T) {
 	for _, c := range []struct {
 		what, format, content string
@@ -1026,7 +1050,11 @@ func TestMediaIsHeldAtItsMostOrRefused(t *testing.T) {
 		{"an earlier answer with no type", formatResponses, `{"id":"msg_1"}`, media{}, true},
 		{"a tool whose argument is called file_id", formatAnthropic, `{"type":"tool_use","name":"open","input":{"file_id":"f1","file_url":"https://x"}}`, media{}, false},
 	} {
-		r, err := readRequest(c.format, []byte(`{"model":"m","max_tokens":1,"messages":[{"role":"user","content":[`+c.content+`]},{"role":"user","content":"text"}]}`))
+		messages := "messages"
+		if c.format == formatResponses {
+			messages = "input"
+		}
+		r, err := readRequest(c.format, []byte(`{"model":"m","`+messages+`":[{"role":"user","content":[`+c.content+`]},{"role":"user","content":"text"}]}`))
 		if r.media != c.media || (err != nil) != c.refused {
 			t.Errorf("%s: held %+v, %v", c.what, r.media, err)
 		}
@@ -1157,9 +1185,6 @@ func TestAKeyReachesOnlyWhatItMay(t *testing.T) {
 		{"a function with a model of its own", narrow, `{"model":"claude-opus-5-5","tools":[{"name":"x","model":"openai/gpt-6.1-terra","input_schema":{}}]}`, 403},
 		{"a tool with a model under another name", narrow, `{"model":"claude-opus-5-5","tools":[{"type":"helper","settings":{"fallbackModel":"openai/gpt-6.1-terra"}}]}`, 403},
 		{"a tool with a setting twice", narrow, `{"model":"claude-opus-5-5","tools":[{"type":"helper","a":{"b":1,"b":2}}]}`, 403},
-		{"a tool with a model of its own in the input", narrow, `{"model":"claude-opus-5-5","input":[{"type":"additional_tools","tools":[{"type":"image_generation","model":"openai/gpt-image-2"}]}]}`, 403},
-		{"a found tool with a model of its own", narrow, `{"model":"claude-opus-5-5","input":[{"type":"tool_search_output","tools":[{"type":"image_generation","model":"openai/gpt-image-2"}]}]}`, 403},
-		{"a found function", narrow, `{"model":"claude-opus-5-5","input":[{"type":"tool_search_output","tools":[{"type":"function","name":"f","parameters":{"properties":{"model":{}}}}]}]}`, 200},
 		{"a group of functions with an argument called model", narrow, `{"model":"claude-opus-5-5","tools":[{"type":"namespace","name":"g","tools":[{"type":"function","name":"buy","parameters":{"properties":{"model":{}}}}]}]}`, 200},
 		{"a web search", narrow, `{"model":"claude-opus-5-5","tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}]}`, 200},
 		{"a function with an argument called model", narrow, `{"model":"claude-opus-5-5","tools":[{"name":"buy","input_schema":{"type":"object","properties":{"model":{"type":"string"}}}}]}`, 200},
@@ -1172,6 +1197,19 @@ func TestAKeyReachesOnlyWhatItMay(t *testing.T) {
 	} {
 		if resp, b := x.do("POST", "/v1/messages", c.key, c.body); resp.StatusCode != c.want {
 			t.Errorf("%s: got %d %s, want %d", c.what, resp.StatusCode, b, c.want)
+		}
+	}
+	for _, c := range []struct {
+		what, tool string
+		want       int
+	}{
+		{"a tool with a model of its own", `{"type":"image_generation","model":"openai/gpt-image-2"}`, 403},
+		{"a function", `{"type":"function","name":"f","parameters":{"properties":{"model":{}}}}`, 200},
+	} {
+		for _, item := range []string{"additional_tools", "tool_search_output"} {
+			if resp, b := x.do("POST", "/v1/responses", narrow, `{"model":"claude-opus-5-5","input":[{"type":"`+item+`","tools":[`+c.tool+`]}]}`); resp.StatusCode != c.want {
+				t.Errorf("%s in %s: got %d %s, want %d", c.what, item, resp.StatusCode, b, c.want)
+			}
 		}
 	}
 	x.pass(time.Hour)
@@ -2111,7 +2149,7 @@ func TestAnthropicIterationsFallbacksCorruptUsageAllowlistAndDefaults(t *testing
 		t.Errorf("listed price without cache_write_1h recorded %+v, want 0.400000000 (not 0.25)", c)
 	}
 	// 7. OpenRouter behaves as it did: accepts OpenRouter-side fields and web_fetch when routed there.
-	if resp, b := x.do("POST", "/v1/messages", k, `{"model":"openrouter/claude-opus-5-5","max_tokens":10,"z":{"custom":true},"tools":[{"type":"web_fetch_20260318","name":"web_fetch"}],"messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 200 {
+	if resp, b := x.do("POST", "/v1/messages", k, `{"model":"openrouter/claude-opus-5-5","max_tokens":10,"trace":{"custom":true},"tools":[{"type":"web_fetch_20260318","name":"web_fetch"}],"messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 200 {
 		t.Errorf("OpenRouter request regressed: got %d %s, want 200", resp.StatusCode, b)
 	}
 	// thread is still refused everywhere (including OpenRouter).

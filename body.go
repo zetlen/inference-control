@@ -194,6 +194,48 @@ var outputFields = map[string][]string{
 	formatChat:      {"max_tokens", "max_completion_tokens"},
 }
 
+// knownFields are the fields at the top of a body that a call may have, by format: those that the makers, OpenRouter
+// and Codex document and that add nothing to the cost, and those whose cost is held. Any other is refused, because
+// it could make the call cost more than is held for it. OpenRouter's stop_server_tools_when, for one, overrides
+// max_tool_calls. Messages also has anthropicTopFields, and Gemini has geminiTopFields.
+var knownFields = map[string]map[string]bool{
+	formatAnthropic: {"container": true, "mcp_servers": true},
+	formatChat: {
+		"audio": true, "cache_control": true, "frequency_penalty": true, "function_call": true, "functions": true,
+		"image_config": true, "include_reasoning": true, "logit_bias": true, "logprobs": true,
+		"max_completion_tokens": true, "max_tokens": true, "messages": true, "min_p": true, "modalities": true,
+		"parallel_tool_calls": true, "prediction": true, "presence_penalty": true, "prompt_cache_key": true,
+		"prompt_cache_options": true, "prompt_cache_retention": true, "reasoning": true, "reasoning_effort": true,
+		"repetition_penalty": true, "response_format": true, "safety_identifier": true, "seed": true, "stop": true,
+		"store": true, "stream_options": true, "temperature": true, "tool_choice": true, "tools": true,
+		"top_a": true, "top_k": true, "top_logprobs": true, "top_p": true, "usage": true, "verbosity": true,
+	},
+	formatResponses: {
+		"access_programs": true, "background": true, "cache_control": true, "client_metadata": true,
+		"frequency_penalty": true, "image_config": true, "include": true, "input": true, "instructions": true,
+		"max_output_tokens": true, "modalities": true, "parallel_tool_calls": true, "presence_penalty": true,
+		"prompt_cache_key": true, "prompt_cache_options": true, "prompt_cache_retention": true, "reasoning": true,
+		"request_country": true, "safety_identifier": true, "stop": true, "store": true, "stream_options": true,
+		"temperature": true, "text": true, "tool_choice": true, "tools": true, "top_k": true, "top_logprobs": true,
+		"top_p": true, "truncation": true,
+	},
+	formatEmbeddings: {
+		"dimensions": true, "encoding_format": true, "input": true, "input_type": true,
+	},
+}
+
+// fieldsEverywhere are known in every format but Gemini's, because OpenRouter takes them in each or because
+// readRequest reads them in each.
+var fieldsEverywhere = map[string]bool{
+	"fallbacks": true, "max_tool_calls": true, "metadata": true, "model": true, "n": true, "n_predict": true,
+	"plugins": true, "preset": true, "provider": true, "route": true, "service_tier": true, "session_id": true,
+	"stream": true, "trace": true, "user": true, "web_search_options": true,
+}
+
+func isKnownField(format, name string) bool {
+	return fieldsEverywhere[name] || knownFields[format][name] || (format == formatAnthropic && anthropicTopFields[name])
+}
+
 func readRequest(format string, body []byte) (request, error) {
 	if format == formatGemini {
 		return readGeminiRequest(body)
@@ -222,6 +264,11 @@ func readRequest(format string, body []byte) (request, error) {
 	for _, name := range []string{"previous_response_id", "previous_message_id", "conversation", "prompt", "thread"} {
 		if f, ok := fields[name]; ok && string(bytes.TrimSpace(f.raw)) != "null" {
 			return request{}, fmt.Errorf("%s is not supported, because what it adds cannot be counted; send the whole conversation", name)
+		}
+	}
+	for name, f := range fields {
+		if !isNullRaw(f.raw) && !isKnownField(format, name) {
+			return request{}, fmt.Errorf("field %q is not supported, because the gateway does not know what it costs", name)
 		}
 	}
 	if r.uses, err = usesOf(format, fields); err != nil {

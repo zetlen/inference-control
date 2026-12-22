@@ -341,6 +341,10 @@ When the key has a dollar limit, the answer also carries `X-Inference-Control-Re
 with the key's minimum remaining dollars across its limits, counting in-flight holds (including the
 call's own hold).
 
+A call is refused when it has a top-level field that the gateway does not know, because the field could add to the
+cost. This holds for every key and backend, so a new field of a maker works only after it is added to
+`knownFields` in `body.go`. A field that is `null` is let through.
+
 A call is refused when it could cost more than the key has left. Embedding calls (`/v1/embeddings`)
 have no output tokens and hold only for the input body and any linked images, settling from reported
 `usage.cost`, the model's listed input price, or the backend estimate. For generation formats, that hold covers the request body
