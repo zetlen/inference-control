@@ -301,7 +301,7 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		s.refuse(w, k.Name, err)
 		return
 	}
-	convKey, hasConv, useAffinity := conversationKey(k.ID, format, q.model, body)
+	convKey, hasConv, useAffinity := conversationKey(k.ID, format, q.model, q.fields)
 	candidates, err := s.routes(r.Context(), k, format, q.model, convKey, useAffinity)
 	if err != nil {
 		s.refuse(w, k.Name, err)
@@ -934,7 +934,7 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 		s.refuseGemini(w, k.Name, err)
 		return
 	}
-	convKey, hasConv, useAffinity := conversationKey(k.ID, formatGemini, modelPart, body)
+	convKey, hasConv, useAffinity := conversationKey(k.ID, formatGemini, modelPart, q.fields)
 	candidates, err := s.routes(r.Context(), k, formatGemini, modelPart, convKey, useAffinity)
 	if err != nil {
 		s.refuseGemini(w, k.Name, err)
@@ -997,7 +997,12 @@ func (s *server) serveGeminiCountTokens(w http.ResponseWriter, r *http.Request, 
 		s.refuseGemini(w, k.Name, refusal{400, "invalid_request_error", "cachedContent is not supported."})
 		return
 	}
-	if err := k.Restrictions.allowBody(formatGemini, body); err != nil {
+	u, err := usesOf(formatGemini, fields)
+	if err != nil {
+		s.refuseGemini(w, k.Name, refusal{400, "invalid_request_error", err.Error()})
+		return
+	}
+	if err := k.Restrictions.allowBody(u); err != nil {
 		s.refuseGemini(w, k.Name, err)
 		return
 	}

@@ -23,13 +23,12 @@ One address for every AI model its owner uses, hosted or local, with a key and l
 2. **Models.** It asks each backend which models it has, gives each model one name, and says which
    backends and formats serve it. There is no hand-kept model list.
 3. **Keys.** A key has spending limits, rate and concurrency limits (requests per minute, tokens per
-   minute, and maximum in-flight calls), an expiry date, modality and feature gating (blocking
-   capabilities such as web search, images, audio, or PDFs, or capping request and output sizes without
-   inspecting prompt prose), and the backends and models it may use. A spending limit is in dollars, in
+   minute, and maximum in-flight calls), an expiry date, restrictions (blocking web search, or capping
+   request and output sizes, without inspecting prompt prose), and the backends and models it may use. A spending limit is in dollars, in
    tokens, or both, for each period it names, such as a day and a month. An hour is the last
    60 minutes, not a clock hour, so a burst cannot spend the limit twice around a reset.
 4. **Routing and fallback.** A chain of models to try when a backend cannot answer. The chains, and the
-   named sets of feature-gating rules that keys refer to, are written in one KDL document.
+   named sets of restrictions that keys refer to, are written in one KDL document.
 
 Control is through a JSON HTTP API, with the KDL document sent as a raw body to an endpoint of its own. The
 gateway keeps it as it was written, so that its comments come back. If it ever has a web page, the page is static files that
@@ -147,17 +146,18 @@ The gateway holds each key to its limits:
 - **When a limit is reached**, the next call is refused with a message that names the limit and the time
   it resets, or for an hour, the time room starts to come back.
 - **An expired or revoked key** is refused from that moment.
+- **A field that the gateway does not know** at the top of a request is refused in every format, because it could
+  make the call cost more than is held for it.
 - **What reading a call costs** is bounded by its size. A body with arrays and objects more than 64 deep is
   refused, and `max-request-bytes` is checked, before the body is parsed.
 - **Rate and concurrency limits** cap requests per minute (RPM), tokens per minute (TPM), and
   simultaneous in-flight calls per key, so one runaway caller cannot exhaust a shared backend's quota.
   Each attempt at a backend counts as a request, and a running call counts as the most tokens it could use.
   They do not replace a spending limit, which every key has.
-- **Modality and feature gating** forbids specific request capabilities such as web search, images,
-  audio, or PDFs, or caps the bytes of a request and the tokens of an answer, without inspecting or
-  mutating prompt prose. Images and audio are blocked in the request and in the answer. A part of a
-  request that could use a blocked feature unseen, such as an unknown tool that runs at the backend, is
-  refused too. These rules are a named set that keys refer to. A set in use cannot be removed, because its
+- **Restrictions** forbid web search, or cap the bytes of a request and the tokens of an answer, without
+  inspecting or mutating prompt prose. A part of a request that could search unseen, such as an unknown
+  tool that runs at the backend, is refused too. The gateway does not block images, audio or files: a
+  policy on kinds of content is not a limit on spending. These rules are a named set that keys refer to. A set in use cannot be removed, because its
   keys would then be restricted by nothing.
 - **A key can be narrowed** to certain backends or models. A key with no such setting can use
   everything.

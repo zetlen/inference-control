@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"strings"
 )
@@ -83,16 +84,16 @@ func items(raw json.RawMessage) ([]json.RawMessage, error) {
 // "Model" for the model while this program reads "model".
 var watched = []string{"model", "models", "background", "n", "max_tokens", "max_output_tokens", "max_completion_tokens",
 	"previous_response_id", "previous_message_id", "conversation", "prompt", "thread",
-	"messages", "input", "tools", "tool", "definition", "context_management", "edits",
+	"messages", "input", "tools", "tool", "definition", "parameters", "input_schema", "context_management", "edits",
 	"preset", "plugins", "route", "fallbacks",
 	"type", "content", "output", "source", "url", "image_url", "video_url", "file", "file_id", "file_url", "file_data", "id",
 	"speed", "inference_geo", "container", "mcp_servers", "max_uses", "stream", "service_tier", "max_tool_calls", "web_search_options", "n_predict", "provider", "options"}
 
-// topFields finds the top-level values of a JSON object without changing a byte of it. A name that
-// appears twice is refused: this program and the backend could each read a different one, and a caller
-// could ask for one model and get another.
-func topFields(body []byte) (map[string]field, error) {
-	dec := json.NewDecoder(bytes.NewReader(body))
+// object finds the values of a JSON object without changing a byte of it. A name that appears twice is
+// refused: this program and the backend could each read a different one, and a caller could ask for one
+// model and get another. known gives the name that the program uses for one in the object, or refuses it.
+func object(raw json.RawMessage, known func(string) (string, error)) (map[string]field, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
 		return nil, fmt.Errorf("the body is not a JSON object")
 	}
@@ -102,16 +103,14 @@ func topFields(body []byte) (map[string]field, error) {
 		if err != nil {
 			return nil, fmt.Errorf("the body is not valid JSON: %w", err)
 		}
-		name := t.(string)
+		name, err := known(t.(string))
+		if err != nil {
+			return nil, err
+		}
 		if _, twice := fields[name]; twice {
-			return nil, fmt.Errorf("the body has %q twice", name)
+			return nil, fmt.Errorf("the body has %q twice", t)
 		}
-		for _, w := range watched {
-			if name != w && strings.EqualFold(name, w) {
-				return nil, fmt.Errorf("the body has %q; spell it %q", name, w)
-			}
-		}
-		f, err := next(dec, body)
+		f, err := next(dec, raw)
 		if err != nil {
 			return nil, fmt.Errorf("the body is not valid JSON: %w", err)
 		}
@@ -120,10 +119,22 @@ func topFields(body []byte) (map[string]field, error) {
 	if _, err := dec.Token(); err != nil {
 		return nil, fmt.Errorf("the body is not valid JSON: %w", err)
 	}
-	if dec.More() {
+	if _, err := dec.Token(); err != io.EOF {
 		return nil, fmt.Errorf("the body has more than one JSON value")
 	}
 	return fields, nil
+}
+
+// topFields reads an object in the formats of Anthropic and OpenAI.
+func topFields(raw json.RawMessage) (map[string]field, error) {
+	return object(raw, func(name string) (string, error) {
+		for _, w := range watched {
+			if name != w && strings.EqualFold(name, w) {
+				return "", fmt.Errorf("the body has %q; spell it %q", name, w)
+			}
+		}
+		return name, nil
+	})
 }
 
 // replace puts v in place of the field's value and leaves every other byte as it is.
@@ -144,6 +155,8 @@ func (f field) count() (int64, bool) {
 // request is what the program reads of a call before it passes the call on.
 type request struct {
 	body           []byte
+	fields         map[string]field // the values at the top of the body
+	uses           uses
 	model          string
 	bodyModel      string
 	stream         bool // "stream": true; a Gemini call says it in its path instead
@@ -181,6 +194,48 @@ var outputFields = map[string][]string{
 	formatChat:      {"max_tokens", "max_completion_tokens"},
 }
 
+// knownFields are the fields at the top of a body that a call may have, by format: those that the makers, OpenRouter
+// and Codex document and that add nothing to the cost, and those whose cost is held. Any other is refused, because
+// it could make the call cost more than is held for it. OpenRouter's stop_server_tools_when, for one, overrides
+// max_tool_calls. Messages also has anthropicTopFields, and Gemini has geminiTopFields.
+var knownFields = map[string]map[string]bool{
+	formatAnthropic: {"container": true, "mcp_servers": true},
+	formatChat: {
+		"audio": true, "cache_control": true, "frequency_penalty": true, "function_call": true, "functions": true,
+		"image_config": true, "include_reasoning": true, "logit_bias": true, "logprobs": true,
+		"max_completion_tokens": true, "max_tokens": true, "messages": true, "min_p": true, "modalities": true,
+		"parallel_tool_calls": true, "prediction": true, "presence_penalty": true, "prompt_cache_key": true,
+		"prompt_cache_options": true, "prompt_cache_retention": true, "reasoning": true, "reasoning_effort": true,
+		"repetition_penalty": true, "response_format": true, "safety_identifier": true, "seed": true, "stop": true,
+		"store": true, "stream_options": true, "temperature": true, "tool_choice": true, "tools": true,
+		"top_a": true, "top_k": true, "top_logprobs": true, "top_p": true, "usage": true, "verbosity": true,
+	},
+	formatResponses: {
+		"access_programs": true, "background": true, "cache_control": true, "client_metadata": true,
+		"frequency_penalty": true, "image_config": true, "include": true, "input": true, "instructions": true,
+		"max_output_tokens": true, "modalities": true, "parallel_tool_calls": true, "presence_penalty": true,
+		"prompt_cache_key": true, "prompt_cache_options": true, "prompt_cache_retention": true, "reasoning": true,
+		"request_country": true, "safety_identifier": true, "stop": true, "store": true, "stream_options": true,
+		"temperature": true, "text": true, "tool_choice": true, "tools": true, "top_k": true, "top_logprobs": true,
+		"top_p": true, "truncation": true,
+	},
+	formatEmbeddings: {
+		"dimensions": true, "encoding_format": true, "input": true, "input_type": true,
+	},
+}
+
+// fieldsEverywhere are known in every format but Gemini's, because OpenRouter takes them in each or because
+// readRequest reads them in each.
+var fieldsEverywhere = map[string]bool{
+	"fallbacks": true, "max_tool_calls": true, "metadata": true, "model": true, "n": true, "n_predict": true,
+	"plugins": true, "preset": true, "provider": true, "route": true, "service_tier": true, "session_id": true,
+	"stream": true, "trace": true, "user": true, "web_search_options": true,
+}
+
+func isKnownField(format, name string) bool {
+	return fieldsEverywhere[name] || knownFields[format][name] || (format == formatAnthropic && anthropicTopFields[name])
+}
+
 func readRequest(format string, body []byte) (request, error) {
 	if format == formatGemini {
 		return readGeminiRequest(body)
@@ -193,7 +248,7 @@ func readRequest(format string, body []byte) (request, error) {
 	if format == formatEmbeddings {
 		maxOut = 0
 	}
-	r := request{body: body, modelAt: fields["model"], maxOutput: maxOut, candidateCount: 1, stream: string(fields["stream"].raw) == "true"}
+	r := request{body: body, fields: fields, modelAt: fields["model"], maxOutput: maxOut, candidateCount: 1, stream: string(fields["stream"].raw) == "true"}
 	if json.Unmarshal(r.modelAt.raw, &r.model) != nil || r.model == "" {
 		return request{}, fmt.Errorf("the body names no model")
 	}
@@ -211,14 +266,16 @@ func readRequest(format string, body []byte) (request, error) {
 			return request{}, fmt.Errorf("%s is not supported, because what it adds cannot be counted; send the whole conversation", name)
 		}
 	}
-	for _, name := range []string{"messages", "input"} {
-		m, err := linked(fields[name].raw)
-		if err != nil {
-			return request{}, err
+	for name, f := range fields {
+		if !isNullRaw(f.raw) && !isKnownField(format, name) {
+			return request{}, fmt.Errorf("field %q is not supported, because the gateway does not know what it costs", name)
 		}
-		r.media.add(m)
 	}
-	r.picks = picksModel(fields)
+	if r.uses, err = usesOf(format, fields); err != nil {
+		return request{}, err
+	}
+	r.media = r.uses.media
+	r.picks = picksModel(fields, r.uses.tools)
 	if f, ok := fields["fallbacks"]; ok && string(bytes.TrimSpace(f.raw)) != "null" {
 		r.hasFallbacks = true
 	}
@@ -245,11 +302,11 @@ func readRequest(format string, body []byte) (request, error) {
 				return request{}, fmt.Errorf("inference_geo %q is not supported; use global or us", g)
 			}
 		}
-		r.webSearches, r.strictErr = anthropicValidate(fields)
+		r.webSearches, r.strictErr = anthropicValidate(fields, r.uses)
 		// On Anthropic, max_tokens bounds each sampling iteration; web_search can run up to 1+max_uses iterations.
 		r.searchTurns = r.webSearches
 	} else {
-		r.webSearches = openAISearches(fields)
+		r.webSearches = openAISearches(fields, r.uses.tools)
 	}
 	// OpenRouter takes a service tier in every format, and OpenAI in its own.
 	dearer, err := dearerTier("service_tier", fields["service_tier"].raw)
