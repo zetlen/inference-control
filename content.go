@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -53,44 +54,18 @@ func first(raw json.RawMessage) byte {
 	return 0
 }
 
-// linked returns the images of the content, in the body or linked to. It refuses anything else that the
-// body names and does not hold, such as a file or an earlier answer, because nothing here says how long
-// it is. It looks only where the formats put content, so the arguments of a tool may have any names.
-func linked(raw json.RawMessage) (media, error) {
-	switch first(raw) {
-	case '[':
-		parts, err := items(raw)
-		if err != nil {
-			return media{}, err
-		}
-		var sum media
-		for _, p := range parts {
-			n, err := linked(p)
-			if err != nil {
-				return media{}, err
-			}
-			sum.add(n)
-		}
-		return sum, nil
-	case '{':
-		return linkedPart(raw)
-	}
-	return media{}, nil // text
-}
-
-func linkedPart(raw json.RawMessage) (media, error) {
-	b, err := topFields(raw)
-	if err != nil {
-		return media{}, fmt.Errorf("a piece of the content cannot be read: %w", err)
-	}
-	has := func(name string) bool { f, ok := b[name]; return ok && first(f.raw) != 'n' && string(f.raw) != `""` }
-	kind := text(b["type"].raw)
+// mediaOf returns the images of a piece of content, in the body or linked to. It refuses anything else that
+// the piece names and does not hold, such as a file or an earlier answer, because nothing here says how long
+// it is.
+func mediaOf(part map[string]field) (media, error) {
+	has := func(name string) bool { f, ok := part[name]; return ok && string(f.raw) != `""` }
+	kind := text(part["type"].raw)
 	image := kind == "image" || kind == "input_image" || kind == "image_url"
 	link := has("file_id") || has("file_url") || has("video_url")
 
 	var data int64
 	if has("image_url") {
-		u := b["image_url"].raw
+		u := part["image_url"].raw
 		if first(u) == '{' {
 			inner, err := topFields(u)
 			if err != nil {
@@ -104,9 +79,8 @@ func linkedPart(raw json.RawMessage) (media, error) {
 			data -= int64(len(u))
 		}
 	}
-	var sum media
-	if has("source") && first(b["source"].raw) == '{' {
-		src, err := topFields(b["source"].raw)
+	if has("source") && first(part["source"].raw) == '{' {
+		src, err := topFields(part["source"].raw)
 		if err != nil {
 			return media{}, err
 		}
@@ -115,18 +89,14 @@ func linkedPart(raw json.RawMessage) (media, error) {
 			if image && isPicture(text(src["media_type"].raw)) {
 				data -= int64(len(src["data"].raw))
 			}
-		case "text":
-		case "content":
-			if sum, err = linked(src["content"].raw); err != nil {
-				return media{}, err
-			}
+		case "text", "content":
 		default:
 			link = true
 		}
 	}
-	files := []map[string]field{b}
-	if has("file") && first(b["file"].raw) == '{' {
-		inner, err := topFields(b["file"].raw)
+	files := []map[string]field{part}
+	if has("file") && first(part["file"].raw) == '{' {
+		inner, err := topFields(part["file"].raw)
 		if err != nil {
 			return media{}, err
 		}
@@ -140,83 +110,54 @@ func linkedPart(raw json.RawMessage) (media, error) {
 			link = true
 		}
 	}
-	_, named := b["id"]
+	_, named := part["id"]
 	if kind == "item_reference" || (named && kind == "" && !has("content")) {
 		link = true
 	}
-
 	if link && !image {
 		return media{}, fmt.Errorf("the content links to something whose length cannot be counted; put it in the body")
 	}
 	if image {
-		sum.add(media{images: 1, bytes: data})
+		return media{images: 1, bytes: data}, nil
 	}
-	for _, name := range []string{"content", "output"} {
-		n, err := linked(b[name].raw)
-		if err != nil {
-			return media{}, err
-		}
-		sum.add(n)
-	}
-	return sum, nil
+	return media{}, nil
 }
 
 // picksModel names a part of the body that can bring in a model other than the one in "model", or "".
-func picksModel(fields map[string]field) string {
+func picksModel(fields map[string]field, tools []tool) string {
 	for _, name := range []string{"preset", "plugins", "route", "fallbacks"} {
 		if f, ok := fields[name]; ok && string(f.raw) != "null" {
 			return name
 		}
 	}
-	if toolsPickModel(fields["tools"].raw) || messagesPickModel(fields["messages"].raw) || slices.ContainsFunc(inputTools(fields), toolsPickModel) {
+	if slices.ContainsFunc(tools, tool.picksModel) {
 		return "a tool with its own model"
 	}
 	return ""
 }
 
-// inputTools returns the lists of tools in the input of a Responses request. Codex can send its tools
-// there, and a tool search can add the tools it found.
-func inputTools(fields map[string]field) []json.RawMessage {
-	var values, lists []json.RawMessage
-	if first(fields["input"].raw) == '[' {
-		values, _ = items(fields["input"].raw)
-	}
-	for _, it := range values {
-		if item, err := topFields(it); err == nil {
-			lists = append(lists, item["tools"].raw)
-		}
-	}
-	return lists
+// tool is a tool that a request defines, wherever it does so. One that cannot be read has no fields.
+type tool struct {
+	kind   string
+	fields map[string]field
+	err    error
 }
 
-func toolsPickModel(raw json.RawMessage) bool {
-	if first(raw) != '[' {
-		return false
-	}
-	tools, err := items(raw)
-	if err != nil {
-		return true
-	}
-	return slices.ContainsFunc(tools, toolPicksModel)
-}
+// toolGroups are the fields of a tool that hold other tools, which are found as tools of their own.
+var toolGroups = []string{"tools", "definition", "add"}
 
-// toolPicksModel reports whether a tool has a setting for a model. What a caller's own function takes as
+// picksModel reports whether a tool has a setting for a model. What a caller's own function takes as
 // arguments may have any names, so the description of those is left out, and nothing else is.
-func toolPicksModel(raw json.RawMessage) bool {
-	tool, err := topFields(raw)
-	if err != nil {
+func (t tool) picksModel() bool {
+	if t.err != nil {
 		return true
 	}
-	kind := text(tool["type"].raw)
-	for name, f := range tool {
+	for name, f := range t.fields {
 		switch {
-		case (kind == "" || kind == "custom") && name == "input_schema",
-			kind == "function" && (name == "parameters" || name == "function"),
-			kind == "custom" && name == "format":
-		case kind == "namespace" && name == "tools": // a group of functions
-			if toolsPickModel(f.raw) {
-				return true
-			}
+		case (t.kind == "" || t.kind == "custom") && name == "input_schema",
+			t.kind == "function" && (name == "parameters" || name == "function"),
+			t.kind == "custom" && name == "format",
+			contains(toolGroups, name):
 		default:
 			if aboutModel(name) || settingPicksModel(f.raw) {
 				return true
@@ -240,58 +181,6 @@ func settingPicksModel(raw json.RawMessage) bool {
 		}
 		for name, f := range fields {
 			if aboutModel(name) || settingPicksModel(f.raw) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// messagesPickModel checks mid-conversation tool_addition blocks for tools that configure their own model.
-func messagesPickModel(raw json.RawMessage) bool {
-	if first(raw) != '[' {
-		return false
-	}
-	msgs, err := items(raw)
-	if err != nil {
-		return true
-	}
-	for _, m := range msgs {
-		fields, err := topFields(m)
-		if err != nil {
-			return true
-		}
-		if blocksPickModel(fields["content"].raw) {
-			return true
-		}
-	}
-	return false
-}
-
-func blocksPickModel(raw json.RawMessage) bool {
-	if first(raw) != '[' {
-		return false
-	}
-	blocks, err := items(raw)
-	if err != nil {
-		return true
-	}
-	for _, b := range blocks {
-		fields, err := topFields(b)
-		if err != nil {
-			return true
-		}
-		switch text(fields["type"].raw) {
-		case "tool_addition":
-			t, err := topFields(fields["tool"].raw)
-			if err != nil {
-				return true
-			}
-			if text(t["type"].raw) == "tool_definition" && toolPicksModel(t["definition"].raw) {
-				return true
-			}
-		case "tool_result":
-			if blocksPickModel(fields["content"].raw) {
 				return true
 			}
 		}
@@ -325,10 +214,9 @@ var anthropicBlockTypes = map[string]bool{
 }
 
 // anthropicValidate checks an Anthropic Messages request against the allowlists of top-level fields,
-// context_management edits, message content block types, and tools (both in tools[] and in
-// mid-conversation tool_addition blocks). It returns the total bounded web_search max_uses across
-// valid tools even if a strict allowlist check fails, so OpenRouter callers still get accurate holds.
-func anthropicValidate(fields map[string]field) (int64, error) {
+// context_management edits, content block types and tools. It returns the total bounded web_search max_uses
+// even if a strict allowlist check fails, so OpenRouter callers still get accurate holds.
+func anthropicValidate(fields map[string]field, u uses) (int64, error) {
 	var firstErr error
 	note := func(err error) {
 		if firstErr == nil && err != nil {
@@ -336,25 +224,26 @@ func anthropicValidate(fields map[string]field) (int64, error) {
 		}
 	}
 	for name, f := range fields {
-		if string(bytes.TrimSpace(f.raw)) == "null" {
-			continue
-		}
-		if !anthropicTopFields[name] {
+		if !isNullRaw(f.raw) && !anthropicTopFields[name] {
 			note(fmt.Errorf("field %q is not supported on this backend because its cost cannot be counted", name))
 		}
 	}
-	if f, ok := fields["context_management"]; ok && string(bytes.TrimSpace(f.raw)) != "null" {
+	if f := fields["context_management"]; !isNullRaw(f.raw) {
 		note(anthropicContextManagement(f.raw))
 	}
-	searches, err := anthropicTools(fields["tools"].raw)
-	note(err)
-	if f, ok := fields["system"]; ok && first(f.raw) == '[' {
-		n, err := anthropicBlocks(f.raw)
-		searches += n
-		note(err)
+	for _, name := range []string{"messages", "tools"} {
+		if f := fields[name]; !isNullRaw(f.raw) && first(f.raw) != '[' {
+			note(fmt.Errorf("%s must be a JSON array", name))
+		}
 	}
-	if f, ok := fields["messages"]; ok && string(bytes.TrimSpace(f.raw)) != "null" {
-		n, err := anthropicMessages(f.raw)
+	for _, kind := range u.blocks {
+		if !anthropicBlockTypes[kind] {
+			note(fmt.Errorf("content block type %q is not supported on this backend", kind))
+		}
+	}
+	var searches int64
+	for _, t := range u.tools {
+		n, err := anthropicTool(t)
 		searches += n
 		note(err)
 	}
@@ -387,133 +276,20 @@ func anthropicContextManagement(raw json.RawMessage) error {
 	return nil
 }
 
-func anthropicMessages(raw json.RawMessage) (int64, error) {
-	msgs, err := items(raw)
-	if err != nil {
-		return 0, fmt.Errorf("messages must be a JSON array")
+// anthropicTool checks a tool in an Anthropic request against the tools whose costs are bounded: zero-fee
+// client and server tools are allowed, web_search requires max_uses so its fee and turn count can be held
+// before the call, and any other tool type (such as web_fetch or code_execution) is refused.
+func anthropicTool(t tool) (int64, error) {
+	if t.err != nil {
+		return 0, fmt.Errorf("a tool cannot be read: %w", t.err)
 	}
-	var searches int64
-	var firstErr error
-	for _, m := range msgs {
-		fields, err := topFields(m)
-		if err != nil {
-			return searches, fmt.Errorf("a message cannot be read: %w", err)
-		}
-		if c, ok := fields["content"]; ok && first(c.raw) == '[' {
-			n, err := anthropicBlocks(c.raw)
-			searches += n
-			if firstErr == nil && err != nil {
-				firstErr = err
-			}
-		}
-	}
-	return searches, firstErr
-}
-
-func anthropicBlocks(raw json.RawMessage) (int64, error) {
-	blocks, err := items(raw)
-	if err != nil {
-		return 0, fmt.Errorf("content must be a JSON array")
-	}
-	var searches int64
-	var firstErr error
-	note := func(err error) {
-		if firstErr == nil && err != nil {
-			firstErr = err
-		}
-	}
-	for _, b := range blocks {
-		fields, err := topFields(b)
-		if err != nil {
-			note(fmt.Errorf("a content block cannot be read: %w", err))
-			continue
-		}
-		var kind string
-		if tf, ok := fields["type"]; !ok || json.Unmarshal(tf.raw, &kind) != nil || !anthropicBlockTypes[kind] {
-			note(fmt.Errorf("content block type %q is not supported on this backend", kind))
-			continue
-		}
-		switch kind {
-		case "tool_addition":
-			tf, ok := fields["tool"]
-			if !ok {
-				note(fmt.Errorf("tool_addition requires a tool object"))
-				continue
-			}
-			toolObj, err := topFields(tf.raw)
-			if err != nil {
-				note(fmt.Errorf("tool_addition.tool cannot be read: %w", err))
-				continue
-			}
-			var toolKind string
-			if k, ok := toolObj["type"]; !ok || json.Unmarshal(k.raw, &toolKind) != nil {
-				note(fmt.Errorf("tool_addition.tool.type must be a string"))
-				continue
-			}
-			switch toolKind {
-			case "tool_reference":
-			case "tool_definition":
-				def, ok := toolObj["definition"]
-				if !ok {
-					note(fmt.Errorf("tool_definition requires a definition object"))
-					continue
-				}
-				n, err := anthropicTool(def.raw)
-				searches += n
-				note(err)
-			default:
-				note(fmt.Errorf("tool_addition type %q is not supported on this backend", toolKind))
-			}
-		case "tool_result":
-			if c, ok := fields["content"]; ok && first(c.raw) == '[' {
-				n, err := anthropicBlocks(c.raw)
-				searches += n
-				note(err)
-			}
-		}
-	}
-	return searches, firstErr
-}
-
-// anthropicTools checks every tool in an Anthropic request against the tools whose costs are bounded:
-// zero-fee client and server tools are allowed, web_search requires max_uses so its fee and turn count
-// can be held before the call, and any other tool type (such as web_fetch or code_execution) is refused.
-func anthropicTools(raw json.RawMessage) (int64, error) {
-	if len(raw) == 0 || string(bytes.TrimSpace(raw)) == "null" {
-		return 0, nil
-	}
-	tools, err := items(raw)
-	if err != nil {
-		return 0, fmt.Errorf("tools must be a JSON array")
-	}
-	var searches int64
-	var firstErr error
-	for _, t := range tools {
-		n, err := anthropicTool(t)
-		searches += n
-		if firstErr == nil && err != nil {
-			firstErr = err
-		}
-	}
-	return searches, firstErr
-}
-
-func anthropicTool(raw json.RawMessage) (int64, error) {
-	fields, err := topFields(raw)
-	if err != nil {
-		return 0, fmt.Errorf("a tool cannot be read: %w", err)
-	}
-	var kind string
-	if f, ok := fields["type"]; ok && string(bytes.TrimSpace(f.raw)) != "null" {
-		if err := json.Unmarshal(f.raw, &kind); err != nil {
-			return 0, fmt.Errorf("tool type must be a string")
-		}
+	kind, fields := t.kind, t.fields
+	if f, ok := fields["type"]; ok && first(f.raw) != '"' {
+		return 0, fmt.Errorf("tool type must be a string")
 	}
 	switch {
-	case kind == "", kind == "custom", kind == "function":
+	case contains([]string{"", "custom", "function", "namespace", "tool_definition", "tool_reference"}, kind):
 		return 0, nil
-	case kind == "namespace":
-		return anthropicTools(fields["tools"].raw)
 	case strings.HasPrefix(kind, "bash_"),
 		strings.HasPrefix(kind, "text_editor_"),
 		strings.HasPrefix(kind, "computer_"),
@@ -548,40 +324,23 @@ const uncappedSearches = 30
 
 // openAISearches returns the most web searches that the tools of a Responses or Chat Completions request
 // allow. All of the backend's tools share the limit in max_tool_calls.
-func openAISearches(fields map[string]field) int64 {
+func openAISearches(fields map[string]field, tools []tool) int64 {
 	most := int64(uncappedSearches)
 	if f := fields["max_tool_calls"]; !isNullRaw(f.raw) {
 		if n, ok := f.count(); ok {
 			most = n
 		}
 	}
-	searches := toolSearches(fields["tools"].raw, most)
-	for _, tools := range inputTools(fields) {
-		searches += toolSearches(tools, most)
-	}
-	return min(searches, most)
-}
-
-// toolSearches adds up the web searches that a list of tools allows, at most `most` for each tool.
-func toolSearches(raw json.RawMessage, most int64) int64 {
-	tools, err := items(raw)
-	if err != nil {
-		return 0
-	}
 	var searches int64
 	for _, t := range tools {
-		tool, err := topFields(t)
-		if err != nil {
-			continue
-		}
-		switch kind := text(tool["type"].raw); {
-		case kind == openRouterSearch:
-			searches += min(openRouterSearches(tool), most)
-		case kind == "web_search" || strings.HasPrefix(kind, "web_search_"):
-			searches += most
+		switch {
+		case t.kind == openRouterSearch:
+			searches += min(openRouterSearches(t.fields), most)
+		case t.err != nil, t.kind == "web_search", strings.HasPrefix(t.kind, "web_search_"):
+			return most
 		}
 	}
-	return searches
+	return min(searches, most)
 }
 
 // openRouterSearch is OpenRouter's own search tool, which it takes in every format.
@@ -679,46 +438,19 @@ var geminiKeyMap = map[string]string{
 	"response_json_schema_ref":             "responseJsonSchemaRef",
 }
 
-// geminiFields parses a JSON object without modifying any byte, canonicalizing snake_case keys and
-// rejecting duplicate keys (including camelCase/snake_case or case-variant collisions).
+// geminiFields reads an object in Gemini's format, with its names in camel case. It refuses a name that
+// appears in two cases.
 func geminiFields(raw json.RawMessage) (map[string]field, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
-		return nil, fmt.Errorf("the body is not a JSON object")
-	}
-	fields := map[string]field{}
 	lower := map[string]string{}
-	for dec.More() {
-		t, err := dec.Token()
-		if err != nil {
-			return nil, fmt.Errorf("the body is not valid JSON: %w", err)
-		}
-		name := t.(string)
-		canon := name
-		if mapped, ok := geminiKeyMap[name]; ok {
-			canon = mapped
-		}
-		if _, twice := fields[canon]; twice {
-			return nil, fmt.Errorf("the body has %q twice", name)
-		}
+	return object(raw, func(name string) (string, error) {
+		canon := cmp.Or(geminiKeyMap[name], name)
 		lk := strings.ToLower(canon)
 		if prev, clash := lower[lk]; clash && prev != canon {
-			return nil, fmt.Errorf("the body has %q; spell it %q", name, prev)
+			return "", fmt.Errorf("the body has %q; spell it %q", name, prev)
 		}
 		lower[lk] = canon
-		f, err := next(dec, raw)
-		if err != nil {
-			return nil, fmt.Errorf("the body is not valid JSON: %w", err)
-		}
-		fields[canon] = f
-	}
-	if _, err := dec.Token(); err != nil {
-		return nil, fmt.Errorf("the body is not valid JSON: %w", err)
-	}
-	if dec.More() {
-		return nil, fmt.Errorf("the body has more than one JSON value")
-	}
-	return fields, nil
+		return canon, nil
+	})
 }
 
 var geminiTopFields = map[string]bool{
@@ -769,7 +501,10 @@ func readGeminiRequest(body []byte) (request, error) {
 	if err != nil {
 		return request{}, err
 	}
-	r := request{body: body, candidateCount: 1, geminiSearch: true}
+	r := request{body: body, fields: fields, candidateCount: 1, geminiSearch: true}
+	if r.uses, err = usesOf(formatGemini, fields); err != nil {
+		return request{}, err
+	}
 	if f, ok := fields["cachedContent"]; ok && !isNullRaw(f.raw) {
 		return request{}, fmt.Errorf("cachedContent is not supported; send the full prompt so implicit caching can apply")
 	}

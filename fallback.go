@@ -151,17 +151,17 @@ func isSystemOrDeveloper(raw json.RawMessage) bool {
 }
 
 func leadingPrefixMessages(raw json.RawMessage, skipLeadingSystem bool) (prefix [][]byte, ok bool, isContinuation bool) {
-	var items []json.RawMessage
-	if json.Unmarshal(raw, &items) != nil || len(items) == 0 {
+	turns, err := items(raw)
+	if err != nil || len(turns) == 0 {
 		return nil, false, false
 	}
 	if !skipLeadingSystem {
-		return [][]byte{items[0]}, true, len(items) > 1
+		return [][]byte{turns[0]}, true, len(turns) > 1
 	}
 	var out [][]byte
 	collected := false
 	nonSys := 0
-	for _, item := range items {
+	for _, item := range turns {
 		if !collected {
 			out = append(out, item)
 		}
@@ -171,7 +171,7 @@ func leadingPrefixMessages(raw json.RawMessage, skipLeadingSystem bool) (prefix 
 		}
 	}
 	if !collected {
-		return [][]byte{items[0]}, true, false
+		return [][]byte{turns[0]}, true, false
 	}
 	return out, true, nonSys > 1
 }
@@ -181,20 +181,8 @@ func leadingPrefixMessages(raw json.RawMessage, skipLeadingSystem bool) (prefix 
 // hasConv reports whether a prefix could be extracted (for recording affinity), and isContinuation
 // reports whether this call should consult existing affinity (multi-turn calls or explicit
 // prompt_cache_key).
-func conversationKey(keyID int64, format, asked string, body []byte) (sum [32]byte, hasConv bool, isContinuation bool) {
+func conversationKey(keyID int64, format, asked string, fields map[string]field) (sum [32]byte, hasConv bool, isContinuation bool) {
 	if format == formatEmbeddings {
-		return [32]byte{}, false, false
-	}
-	var (
-		fields map[string]field
-		err    error
-	)
-	if format == formatGemini {
-		fields, err = geminiFields(body)
-	} else {
-		fields, err = topFields(body)
-	}
-	if err != nil {
 		return [32]byte{}, false, false
 	}
 	var parts [][]byte
@@ -244,8 +232,6 @@ func conversationKey(keyID int64, format, asked string, body []byte) (sum [32]by
 		}
 	case formatGemini:
 		if f, ok := fields["systemInstruction"]; ok && !isNullRaw(f.raw) {
-			parts = append(parts, f.raw)
-		} else if f, ok := fields["system_instruction"]; ok && !isNullRaw(f.raw) {
 			parts = append(parts, f.raw)
 		}
 		msgs, ok, cont := leadingPrefixMessages(fields["contents"].raw, false)
