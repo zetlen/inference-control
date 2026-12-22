@@ -185,6 +185,7 @@ type request struct {
 	modelAt        field
 	maxOutput      int64
 	hasMaxOutput   bool
+	elsewhereMax   int64
 	candidateCount int64
 	thinkingBudget int64
 	media          media // images and audio the body links or embeds
@@ -198,17 +199,25 @@ type request struct {
 	geminiSearch   bool
 	wantsImageOut  bool
 	wantsAudioOut  bool
-	hasFallbacks   bool     // request asked for server-side fallback models
-	fallbacks      []int64  // the longest answer of each fallback, which is billed on top of the answer it replaces
-	fallbackModels []string // the models of the fallbacks that name one
-	compacts       bool     // Claude can sum up the conversation first, which is an answer of its own
-	fallbackFast   bool     // a fallback runs at the fast speed and price
-	picks          string   // what can bring in another model, if anything
-	strictErr      error    // violation of the strict Anthropic allowlist (enforced when backend does not report costs)
+	hasFallbacks   bool              // request asked for server-side fallback models
+	fallbacks      []requestFallback // each fallback, which is billed on top of the answer it replaces
+	compacts       bool              // Claude can sum up the conversation first, which is an answer of its own
+	fallbackFast   bool              // a fallback runs at the fast speed and price
+	picks          string            // what can bring in another model, if anything
+	strictErr      error             // violation of the strict Anthropic allowlist (enforced when backend does not report costs)
 }
 
-// defaultMaxOutput is held back for a call that does not say how long its answer may be.
-const defaultMaxOutput = 32_000
+// requestFallback is one model in a request's fallbacks list.
+type requestFallback struct {
+	model     string
+	maxOutput int64
+	elsewhere int64
+	hasBound  bool
+}
+
+// defaultMaxOutput is held back for a call that does not say how long its answer may be when the
+// backend's list of models gives no output limit for the model.
+const defaultMaxOutput = 128_000
 
 // outputFields are the fields that bound the answer in each format. A bound in another format's field is
 // one the backend ignores, so it does not lower what is held back.
@@ -363,6 +372,7 @@ func readRequest(format string, body []byte) (request, error) {
 	if dearer && !r.fast {
 		r.fast, r.speed = true, "fast"
 	}
+	r.elsewhereMax = longest
 	r.maxOutput = max(r.maxOutput, longest)
 	if f, ok := fields["n"]; ok && string(f.raw) != "null" {
 		n, ok := f.count()
@@ -370,7 +380,7 @@ func readRequest(format string, body []byte) (request, error) {
 			return request{}, fmt.Errorf("n is not a whole number from 1 to 128")
 		}
 		r.candidateCount = n
-		r.maxOutput *= n
+		r.maxOutput = satMul(r.maxOutput, n)
 	}
 	if r.hasFallbacks {
 		if err := r.readFallbacks(fields["fallbacks"].raw); err != nil {
@@ -452,7 +462,7 @@ func boundsElsewhere(fields map[string]field) (longest int64, dearer bool, err e
 // longer answer or a dearer speed than the request does.
 func (r *request) readFallbacks(raw json.RawMessage) error {
 	if text(raw) == "default" {
-		r.fallbacks = []int64{r.maxOutput}
+		r.fallbacks = []requestFallback{{maxOutput: r.maxOutput, elsewhere: r.elsewhereMax, hasBound: r.hasMaxOutput}}
 		return nil
 	}
 	entries, err := items(raw)
@@ -469,22 +479,24 @@ func (r *request) readFallbacks(raw json.RawMessage) error {
 		if err != nil {
 			return fmt.Errorf("a fallback cannot be read: %w", err)
 		}
-		if m := text(entry["model"].raw); m != "" {
-			r.fallbackModels = append(r.fallbackModels, m)
-		}
-		out := r.maxOutput
+		fb := requestFallback{model: text(entry["model"].raw), maxOutput: r.maxOutput, hasBound: r.hasMaxOutput}
 		if f := entry["max_tokens"]; !isNullRaw(f.raw) {
 			n, ok := f.count()
 			if !ok {
 				return fmt.Errorf("max_tokens of a fallback is not a whole number")
 			}
-			out = n
+			if n > 0 {
+				fb.maxOutput = n
+				fb.hasBound = true
+			}
 		}
 		longest, dearer, err := boundsElsewhere(entry)
 		if err != nil {
 			return fmt.Errorf("a fallback cannot be read: %w", err)
 		}
-		r.fallbacks = append(r.fallbacks, max(out, longest))
+		fb.elsewhere = longest
+		fb.maxOutput = max(fb.maxOutput, longest)
+		r.fallbacks = append(r.fallbacks, fb)
 		r.fallbackFast = r.fallbackFast || dearer
 		for _, name := range []string{"service_tier", "speed"} {
 			dearer, err := dearerTier(name+" of a fallback", entry[name].raw)
@@ -521,10 +533,10 @@ func (r request) upTo(model string, perSearch int64) usage {
 		return satAdd(satMul(longest, turns), satMul(min(longest, perSearch), r.searchTurns))
 	}
 	in, out := prompt, written(r.maxOutput)
-	for _, longest := range r.fallbacks {
+	for _, fb := range r.fallbacks {
 		// A fallback also reads what the models before it wrote.
 		in = satAdd(in, satAdd(prompt, out))
-		out = satAdd(out, written(longest))
+		out = satAdd(out, written(fb.maxOutput))
 	}
 	return usage{Input: in, Output: out, WebSearches: satMul(r.webSearches, int64(1+len(r.fallbacks))), Fast: r.fast || r.fallbackFast, USGeo: r.usGeo, Speed: r.speed, InferenceGeo: r.inferenceGeo, GeminiSearch: r.geminiSearch}
 }

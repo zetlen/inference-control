@@ -346,8 +346,11 @@ A call is refused when it could cost more than the key has left. Embedding calls
 have no output tokens and hold only for the input body and any linked images, settling from reported
 `usage.cost`, the model's listed input price, or the backend estimate. For generation formats, that hold covers the request body
 at one token for each byte of text, each image at 5,000 tokens for a Claude or Gemini model and 50,000 for any
-other, the longest answer it allows (or the model's `outputTokenLimit` on Gemini when `maxOutputTokens` is
-omitted), the one-hour cache write price, any prompt-size price tier the request could reach, `candidateCount`, audio/image rates,
+other, the longest answer it allows (when a call sets no maximum, the model's listed output limit—`outputTokenLimit` on
+Gemini, `top_provider.max_completion_tokens` on OpenRouter, `max_tokens` on Anthropic—or 128,000 tokens when the backend
+lists none; a model on a backend without a listed limit that writes more than 128,000 tokens can overshoot the hold
+until it settles), the one-hour cache write price, any prompt-size price tier the request could reach, `candidateCount`,
+audio/image rates,
 service tiers (`flex` at the full price, in case the answer does not say that it applied), and billed server tool fees. A call with `fallbacks` holds for every model it lists, at the highest of their prices, because each one that starts to answer is billed. A call that lets Claude compact the conversation holds for the summary too: another answer, and reading the conversation twice. On Anthropic (where the backend does not report costs),
 `web_fetch` and `code_execution` are refused because their token or container costs cannot be bounded;
 `web_search` requires `max_uses` and holds the per-search fee, one whole answer, and up to 4,000 output tokens for each
@@ -363,7 +366,15 @@ tool holds for its `max_uses`, but for no more than 30, and its `web` plugin and
 call at a lower tier. A tier whose price is not known, such as `ultrafast`, is refused. A
 tier that is set in the backend account's own settings is not seen, so leave it at the default there. An uncapped
 call that searches more than 30 times, the text that searches add to the input, and a search that costs more than the
-model's listed price can overshoot the hold until the call settles. On Gemini, `cachedContent`, `fileData`, inline video, and unbounded server tools (`codeExecution`,
+model's listed price can overshoot the hold until the call settles. On backends that report costs (such as OpenRouter),
+server-side tools with costs of their own besides web search—`image_generation`, `code_interpreter`, Anthropic's advisor
+(`advisor_20260301`), OpenRouter's `openrouter:advisor`, `openrouter:fusion`, `openrouter:subagent`, and
+`openrouter:image_generation`, and hosted shell or code tools—hold only for the outer call and can overshoot the hold
+until the call settles; the next call is refused once the key is over its limit, so a key can pass its limit by one
+round of in-flight calls. Outside Gemini, inline PDFs (and compressed files in Responses such as `.docx`, `.pptx` and
+`.xlsx`) hold only for their bytes in the body, so multi-page PDFs, compressed text, and OpenRouter's `mistral-ocr`
+per-page fee can overshoot the hold until the call settles. On Gemini, `cachedContent`, `fileData`, inline video, and
+unbounded server tools (`codeExecution`,
 `urlContext`, `googleMaps`, `fileSearch`, `computerUse`, `mcpServers`) are refused; `googleSearch` is
 allowed and holds for 5 search queries per call before settling for the number reported in the answer, so
 a call that executes more than 5 search queries can overshoot the hold until it settles. Inline PDFs are
