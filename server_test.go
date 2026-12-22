@@ -2653,3 +2653,28 @@ func TestABackendThatCannotListItsModelsIsLeftAloneForAWhile(t *testing.T) {
 		t.Fatalf("the backend with no list had been asked %d times, want 3", n)
 	}
 }
+
+// A copy of a strings.Builder that was used points to where the first one was, which can be a stack that Go
+// has freed. The garbage collector then ends the program. Go refuses to write to such a copy.
+func TestTheTextOfACheckIsNotACopyOfAUsedBuilder(t *testing.T) {
+	x := start(t, answer)
+	back := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"some text\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer back.Close()
+	backends, err := x.s.store.backends(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	to := route{backend: backends[0], model: "m"}
+	to.backend.BaseURL = back.URL
+	got, err := x.s.sendCheck(context.Background(), formatChat, "m", []byte(`{"model":"m","max_tokens":5,"messages":[]}`), to, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got.stream.textBuf.WriteString(" and more") // panics in a copy
+	if text := got.stream.text(); text != "some text and more" {
+		t.Errorf("got %q", text)
+	}
+}

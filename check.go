@@ -133,7 +133,7 @@ func (s *server) checkBackend(ctx context.Context, b backend, models []listed) e
 type checkResult struct {
 	call    call
 	outcome outcome
-	stream  streamCheck
+	stream  *streamCheck // not a copy, because a strings.Builder that is in use must not be copied
 }
 
 func (s *server) checkFormat(ctx context.Context, format, asked string, to route) error {
@@ -563,7 +563,7 @@ func (s *server) sendCheck(ctx context.Context, format, asked string, body []byt
 	if broke || !sc.done {
 		return checkResult{}, fmt.Errorf("proper inference: call %d stream ended before its completion event", n)
 	}
-	return checkResult{call: c, outcome: o, stream: *sc}, nil
+	return checkResult{call: c, outcome: o, stream: sc}, nil
 }
 
 type streamedToolCall struct {
