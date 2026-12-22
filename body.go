@@ -395,12 +395,19 @@ func (r *request) readFallbacks(raw json.RawMessage) error {
 			}
 			out = n
 		}
-		r.fallbacks = append(r.fallbacks, out)
-		dearer, err := dearerTier("service_tier of a fallback", entry["service_tier"].raw)
+		longest, dearer, err := boundsElsewhere(entry)
 		if err != nil {
-			return err
+			return fmt.Errorf("a fallback cannot be read: %w", err)
 		}
-		r.fallbackFast = r.fallbackFast || dearer || text(entry["speed"].raw) == "fast"
+		r.fallbacks = append(r.fallbacks, max(out, longest))
+		r.fallbackFast = r.fallbackFast || dearer
+		for _, name := range []string{"service_tier", "speed"} {
+			dearer, err := dearerTier(name+" of a fallback", entry[name].raw)
+			if err != nil {
+				return err
+			}
+			r.fallbackFast = r.fallbackFast || dearer
+		}
 	}
 	return nil
 }
