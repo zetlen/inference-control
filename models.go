@@ -547,50 +547,6 @@ func (s *server) priceForModel(ctx context.Context, to route, modelID string) (p
 	return to.price, to.source
 }
 
-func (s *server) route(ctx context.Context, k key, format, asked string) (route, error) {
-	all, err := s.store.backends(ctx)
-	if err != nil {
-		return route{}, err
-	}
-	backends := all
-	name := asked
-	if first, rest, ok := strings.Cut(asked, "/"); ok {
-		if i := slices.IndexFunc(backends, func(b backend) bool { return b.Name == first }); i >= 0 {
-			backends, name = backends[i:i+1], rest
-		}
-	}
-	var unreachable []string
-	// An hour-old list is good enough for a model it has. A model it lacks may have come out since.
-	for _, age := range []time.Duration{time.Hour, time.Minute} {
-		unreachable = nil
-		for _, b := range backends {
-			if !contains(b.Formats, format) || (len(k.Backends) > 0 && !contains(k.Backends, b.Name)) {
-				continue
-			}
-			models, err := s.modelsOf(ctx, b, age)
-			if err != nil {
-				unreachable = append(unreachable, b.Name)
-				continue
-			}
-			m, ok, err := find(models, name)
-			if err != nil {
-				return route{}, err
-			}
-			if !ok {
-				continue
-			}
-			if !k.allows(m.ID) {
-				return route{}, refusal{403, "permission_error", fmt.Sprintf("This key may not use %s. It may use %s.", asked, strings.Join(k.Models, ", "))}
-			}
-			return s.resolveRoute(ctx, all, b, models, m), nil
-		}
-	}
-	if len(unreachable) > 0 {
-		return route{}, refusal{502, "api_error", "Cannot read the models of " + strings.Join(unreachable, ", ") + "."}
-	}
-	return route{}, refusal{404, "not_found_error", fmt.Sprintf("No backend this key may use has %s in the %s format.", asked, format)}
-}
-
 // allows reports whether the key may use a model. A pattern such as claude-* is matched with the common
 // name. One that names a maker, such as openai/*, is matched with the backend's whole name, so that it
 // does not allow another maker's models.

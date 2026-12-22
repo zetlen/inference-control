@@ -1786,6 +1786,15 @@ func TestAnthropicPricingHoldsEstimatesCacheSplitOverridesAndToolFees(t *testing
 		t.Errorf("fast+us recorded %+v, want 0.052800000 speed=fast geo=us", c)
 	}
 
+	// The call is priced as fast though the answer names another speed: 2 * $0.024.
+	nextResp = `{"model":"claude-opus-5-5","usage":{"input_tokens":1000,"output_tokens":1000,"speed":"standard"}}`
+	if resp, b := x.do("POST", "/v1/messages", k, `{"model":"claude-opus-5-5","max_tokens":1000,"speed":"fast","messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != 200 {
+		t.Fatalf("fast call failed: %d %s", resp.StatusCode, b)
+	}
+	if c := x.calls()[0]; c.Cost.String() != "0.048000000" || c.Speed != "standard" {
+		t.Errorf("fast call answered as standard recorded %+v, want 0.048000000 standard", c)
+	}
+
 	// 7. Tools and features with uncountable or unbounded fees are refused on an allowlist basis.
 	for _, tc := range []struct {
 		what, body string

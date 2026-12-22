@@ -621,6 +621,17 @@ func TestGeminiEndpointsPathSafetyAndCountTokens(t *testing.T) {
 	assertGeminiError(t, resp, body, 403, "PERMISSION_DENIED")
 	resp, body = x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:countTokens", map[string]string{"x-goog-api-key": "ic-wrong", "Content-Type": "application/json"}, `{"contents":[{"parts":[{"text":"hi"}]}]}`)
 	assertGeminiError(t, resp, body, 401, "UNAUTHENTICATED")
+
+	// A later backend that lists two spellings of the model makes the name ambiguous, for a count as for a call.
+	two := newFakeGoogle(t, nil)
+	two.pages = []string{`{"models":[{"name":"models/gemini-helium"},{"name":"models/gemini-3-1-pro-preview"},{"name":"models/gemini-3.1.pro-preview"}]}`}
+	x.admin("PUT", "/api/backends/google-two", fmt.Sprintf(
+		`{"base_url":%q,"credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":1,"output":1},"position":2}`,
+		two.server.URL), 200)
+	for _, action := range []string{"countTokens", "generateContent"} {
+		resp, body = x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:"+action, headers, validBody)
+		assertGeminiError(t, resp, body, 400, "INVALID_ARGUMENT")
+	}
 }
 
 func TestGeminiUsageStreamingPricingHoldsAndRefusals(t *testing.T) {
@@ -799,6 +810,15 @@ func TestGeminiUsageStreamingPricingHoldsAndRefusals(t *testing.T) {
 	// Confirmed priority: 2 * (1000*$2 + 1000*$12) = $0.028.
 	if c := x.calls()[0]; c.Cost.String() != "0.028000000" || c.Speed != "priority" {
 		t.Errorf("priority confirmed recorded %+v, want 0.028000000 priority", c)
+	}
+
+	// An answer that names no tier is priced at the one asked for.
+	nextResp = `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":1000,"totalTokenCount":2000},"modelVersion":"gemini-3.1-pro-preview"}`
+	if resp, body := x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:generateContent", hdr, `{"contents":[{"parts":[{"text":"hi"}]}],"serviceTier":"priority","generationConfig":{"maxOutputTokens":1000}}`); resp.StatusCode != 200 {
+		t.Fatalf("priority call with no tier in the answer failed: %d %s", resp.StatusCode, body)
+	}
+	if c := x.calls()[0]; c.Cost.String() != "0.028000000" || c.Speed != "priority" {
+		t.Errorf("priority with no tier answered recorded %+v, want 0.028000000 priority", c)
 	}
 
 	nextResp = `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2000,"cachedContentTokenCount":1000,"candidatesTokenCount":1000,"totalTokenCount":3000,"serviceTier":"flex"},"modelVersion":"gemini-3.1-pro-preview"}`

@@ -443,6 +443,23 @@ func stablePartitionCooldown(in []route, isCooledDown func(string) bool) []route
 	return append(warm, cool...)
 }
 
+// lookup finds the backends that have the model the caller asked for, in their order, and those whose
+// lists could not be read. Finding none is a refusal.
+func (s *server) lookup(ctx context.Context, all []backend, k key, format, asked string) ([]route, []backend, error) {
+	matches, unreachable, permErr, ambigErr := s.resolveTarget(ctx, all, k, format, asked, "")
+	switch {
+	case ambigErr != nil:
+		return nil, nil, ambigErr
+	case len(matches) > 0:
+		return matches, unreachable, nil
+	case permErr != nil:
+		return nil, nil, permErr
+	case len(unreachable) > 0:
+		return nil, nil, refusal{502, "api_error", "Cannot read the models of " + namesOf(unreachable) + "."}
+	}
+	return nil, nil, refusal{404, "not_found_error", fmt.Sprintf("No backend this key may use has %s in the %s format.", asked, format)}
+}
+
 // routes resolves the ordered list of candidate backends/models for a call:
 // primary and same-model backends first, then configured fallback chain targets allowed by k,
 // demoting cooled-down backends within each tier and promoting a live sticky affinity target.
@@ -491,18 +508,9 @@ func (s *server) routes(ctx context.Context, k key, format, asked string, convKe
 		otherSame, _, _, _ := s.resolveTarget(ctx, all, k, format, askedModel, pinnedBackend)
 		sameModelAll = append(sameModelAll, otherSame...)
 	} else {
-		matches, unreach, permErr, ambigErr := s.resolveTarget(ctx, all, k, format, asked, "")
-		if ambigErr != nil {
-			return nil, ambigErr
-		}
-		if len(matches) == 0 {
-			if permErr != nil {
-				return nil, permErr
-			}
-			if len(unreach) > 0 {
-				return nil, refusal{502, "api_error", "Cannot read the models of " + namesOf(unreach) + "."}
-			}
-			return nil, refusal{404, "not_found_error", fmt.Sprintf("No backend this key may use has %s in the %s format.", asked, format)}
+		matches, unreach, err := s.lookup(ctx, all, k, format, asked)
+		if err != nil {
+			return nil, err
 		}
 		primary, primaryFound = matches[0], true
 		sameModelAll = matches
