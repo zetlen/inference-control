@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -259,5 +260,23 @@ func TestAnEmbeddingCallObeysItsKeysRestrictions(t *testing.T) {
 	}
 	if resp, b := x.do("POST", "/v1/embeddings", k, `{"model":"text-embedding-3-small","input":"hi","web_search_options":{}}`); resp.StatusCode != 403 {
 		t.Errorf("a search: got %d %s, want 403", resp.StatusCode, b)
+	}
+}
+
+// These tools run a model, or draw with one, when the call names none.
+func TestAKeyLimitedToAModelCannotUseAToolThatRunsAnother(t *testing.T) {
+	x := start(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"usage":{"input_tokens":10,"output_tokens":10,"prompt_tokens":10,"completion_tokens":10}}`)
+	})
+	k := x.key(`{"name":"narrow","limits":[{"period":"month","usd":1}],"models":["gpt-6.1-terra"]}`)
+	for kind, want := range map[string]int{
+		"openrouter:fusion": 403, "openrouter:advisor": 403, "openrouter:subagent": 403, "openrouter:image_generation": 403,
+		"image_generation": 403, "openrouter:of_tomorrow": 403, "openrouter:datetime": 200, "openrouter:web_search": 200,
+	} {
+		for path, content := range map[string]string{pathChat: `"messages":[]`, "/v1/responses": `"input":"hi"`} {
+			if resp, b := x.do("POST", path, k, `{"model":"gpt-6.1-terra",`+content+`,"tools":[{"type":"`+kind+`"}]}`); resp.StatusCode != want {
+				t.Errorf("%s on %s: got %d %s, want %d", kind, path, resp.StatusCode, b, want)
+			}
+		}
 	}
 }

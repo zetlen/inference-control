@@ -146,10 +146,15 @@ type tool struct {
 // toolGroups are the fields of a tool that hold other tools, which are found as tools of their own.
 var toolGroups = []string{"tools", "definition", "add"}
 
-// picksModel reports whether a tool has a setting for a model. What a caller's own function takes as
+// modelessTools are OpenRouter's tools that run no model. The others, such as its advisor, run one of their
+// own choice when the call names none.
+var modelessTools = []string{openRouterSearch, "openrouter:web_fetch", "openrouter:datetime", "openrouter:apply_patch",
+	"openrouter:tool_search", "openrouter:experimental__search_models"}
+
+// picksModel reports whether a tool runs another model or has a setting for one. What a caller's own function takes as
 // arguments may have any names, so the description of those is left out, and nothing else is.
 func (t tool) picksModel() bool {
-	if t.err != nil {
+	if t.err != nil || t.kind == "image_generation" || (strings.HasPrefix(t.kind, "openrouter:") && !contains(modelessTools, t.kind)) {
 		return true
 	}
 	for name, f := range t.fields {
