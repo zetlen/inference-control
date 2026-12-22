@@ -248,12 +248,16 @@ with a 429. The gateway never removes a tool or lowers a maximum, because the bo
 
 #### Fallback chains
 
-A `fallback` names what failed: `backend/model`, a model, `backend/*`, or `default`. The most specific one wins,
-whatever their order. Each `try` is a model, or `backend/model`, in the order to try them. Other backends that have the
-same model are always tried first. Failed backends cool down for 30 seconds (respecting integer `Retry-After` up to
-5 minutes). Multi-turn conversations stick to the backend that answered earlier turns for an hour using an in-memory
-hash of the conversation prefix. Embedding calls move only to another backend with the same model, because vectors from
-different models cannot be compared. When no other backend can be tried, the caller gets the last backend's error.
+A `fallback` names what failed: `backend/model`, a model, `backend/*`, or `default`. The most specific one
+wins, whatever their order. Each `try` is a model, or `backend/model`, in the order to try them. Other
+backends that have the same model are always tried first. Failed backends cool down for 30 seconds (respecting
+integer `Retry-After` up to 5 minutes). A backend that sends no response headers for a streamed call within 5
+minutes is left for the next one, and that attempt counts the most it could have used. A plain call waits up
+to 30 minutes, the limit on every call, because its headers come with the finished answer. Multi-turn
+conversations stick to the backend that answered earlier turns for an hour using an in-memory hash of the
+conversation prefix. Embedding calls move only to another backend with the same model, because vectors from
+different models cannot be compared. When no other backend can be tried, the caller gets the last backend's
+error.
 
 ### Every control call
 

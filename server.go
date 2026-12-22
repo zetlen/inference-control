@@ -43,6 +43,10 @@ const (
 	maxBody = 64 << 20
 	// maxCall ends a call whose backend never finishes, and then the call counts the most it could use.
 	maxCall = 30 * time.Minute
+	// maxHeaderWait is how long a backend may take to send the headers of a streamed answer before the call
+	// is abandoned. It is minutes long because a local server may read the whole prompt before it sends them.
+	// A plain answer sends its headers when it is complete, so only maxCall bounds it.
+	maxHeaderWait = 5 * time.Minute
 	// maxWrite is how long a caller may take to accept a piece of the answer.
 	maxWrite = time.Minute
 	// healthTimeout bounds how long GET /healthz waits for Postgres to answer a ping.
@@ -55,6 +59,7 @@ type server struct {
 	env        func(string) string
 	now        func() time.Time
 	client     *http.Client
+	headerWait time.Duration // maxHeaderWait, which tests shorten
 	log        *slog.Logger
 
 	running   sync.WaitGroup // the calls whose use is not recorded yet
@@ -66,7 +71,7 @@ type server struct {
 }
 
 func newServer(st *store, adminToken string, env func(string) string, now func() time.Time, log *slog.Logger) *server {
-	return &server{store: st, adminToken: adminToken, env: env, now: now, log: log, lists: map[string]modelList{}, refusals: map[refusalKey]int64{},
+	return &server{store: st, adminToken: adminToken, env: env, now: now, log: log, headerWait: maxHeaderWait, lists: map[string]modelList{}, refusals: map[refusalKey]int64{},
 		cooldowns: map[string]time.Time{}, affinity: map[[32]byte]affinityEntry{},
 		// A redirect could carry the backend's credential to another host.
 		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
@@ -446,6 +451,8 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 			targetURL += "?" + r.URL.RawQuery
 		}
 	}
+	ctx, abandon := context.WithCancel(ctx)
+	defer abandon()
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err == nil {
 		if c.Format == formatGemini {
@@ -484,7 +491,21 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 		refuse(err)
 		return outcome{notRun: true}
 	}
+	// The timer covers only the wait for the headers. Transport.ResponseHeaderTimeout would cover plain
+	// answers too.
+	var headerTimer *time.Timer
+	if q.stream || strings.Contains(upstreamSuffix, ":streamGenerateContent") {
+		headerTimer = time.AfterFunc(s.headerWait, abandon)
+	}
 	resp, err := s.client.Do(req)
+	if headerTimer != nil && !headerTimer.Stop() {
+		// The context is canceled or about to be, so headers that arrived as the time ran out have no body
+		// that can be read.
+		if err == nil {
+			resp.Body.Close()
+		}
+		err = fmt.Errorf("no response headers within %s", s.headerWait)
+	}
 	if err != nil {
 		s.log.Warn("the backend did not answer", "call", c.ID, "backend", to.backend.Name, "error", err)
 		// When the connection was never made, the backend did nothing. After that, it may have.

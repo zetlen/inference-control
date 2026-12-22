@@ -73,6 +73,9 @@ key wins and the model that failed is skipped.
 
 - It moves on only for a rate limit, an outage, or a backend that is out of credit. It does not move on
   for a request the backend refused as wrong.
+- A streamed call whose backend sends no response headers for 5 minutes counts as an outage, and the
+  call counts the most it could have used. A plain answer can take longer than that to begin, so only
+  the 30-minute limit on a whole call ends one.
 - It moves on only before any of the answer has been sent.
 - It tries only backends that speak the caller's format.
 - **It never moves from a free or prepaid backend to one that charges per token**, unless the key
