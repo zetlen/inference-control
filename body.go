@@ -19,33 +19,46 @@ type field struct {
 // arguments of a tool come to about 30.
 const maxDepth = 64
 
-// maxItems is the most values that one array or object of a body may have, and the most tools of a call. Each
-// takes far more memory than the two bytes that it can have in the body. Embeddings of tokens have the
-// longest arrays, of about 8,000.
-const maxItems = 100_000
+// maxParts is the most commas, arrays and objects that a body may have, which bounds its values. Reading a value
+// takes about a microsecond, and far more memory than the two bytes that it can have in the body. The longest
+// calls are embeddings of 300,000 tokens, each a number.
+const maxParts = 500_000
 
-var errTooMany = fmt.Errorf("the body has an array, an object or a set of tools with more than %d values", maxItems)
+// maxReading is the most bytes that a body may take to read, where each level reads what it holds again. An
+// image in the result of a tool is 8 levels deep, so a body of nothing but images fits.
+const maxReading = 10 * maxBody
 
-// tooDeep reports whether a body is nested further than maxDepth. Every level that is read costs another
-// pass over what it holds, so the depth is bounded before anything parses the body, and this allocates nothing.
-func tooDeep(body []byte) bool {
-	depth, quoted := 0, false
+// readable refuses a body that would take too long to read. It runs before anything parses the body, and
+// allocates nothing.
+func readable(body []byte) error {
+	depth, parts, reading, quoted := 0, 0, 0, false
 	for i := 0; i < len(body); i++ {
+		reading += depth
 		switch c := body[i]; {
 		case quoted && c == '\\':
 			i++
+			reading += depth
 		case c == '"':
 			quoted = !quoted
 		case quoted:
 		case c == '[' || c == '{':
-			if depth++; depth > maxDepth {
-				return true
-			}
+			depth++
+			parts++
+		case c == ',':
+			parts++
 		case c == ']' || c == '}':
 			depth--
 		}
+		switch {
+		case depth > maxDepth:
+			return bad("The body has arrays and objects more than %d deep.", maxDepth)
+		case parts > maxParts:
+			return bad("The body has more than %d commas, arrays and objects.", maxParts)
+		case reading > maxReading:
+			return bad("The body has too much text inside too many arrays and objects.")
+		}
 	}
-	return false
+	return nil
 }
 
 // length takes the length of a JSON value and keeps no copy of it.
@@ -80,9 +93,6 @@ func items(raw json.RawMessage) ([]json.RawMessage, error) {
 		f, err := next(dec, raw)
 		if err != nil {
 			return nil, err
-		}
-		if len(out) == maxItems {
-			return nil, errTooMany
 		}
 		out = append(out, f.raw)
 	}
@@ -123,9 +133,6 @@ func object(raw json.RawMessage, known func(string) (string, error)) (map[string
 		f, err := next(dec, raw)
 		if err != nil {
 			return nil, fmt.Errorf("the body is not valid JSON: %w", err)
-		}
-		if len(fields) == maxItems {
-			return nil, errTooMany
 		}
 		fields[name] = f
 	}

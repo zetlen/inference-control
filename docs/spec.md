@@ -153,9 +153,9 @@ The gateway holds each key to its limits:
 - **An expired or revoked key** is refused from that moment.
 - **A field that the gateway does not know** at the top of a request is refused in every format, because it could
   make the call cost more than is held for it.
-- **What reading a call costs** is bounded by its size. A body with arrays and objects more than 64 deep is
-  refused, and `max-request-bytes` is checked, before the body is parsed. So is an array or object with more than
-  100,000 values, as it is read.
+- **What reading a call costs** is bounded. A body is refused before it is parsed when it is larger than 64 MiB
+  or the key's `max-request-bytes`, has more than 500,000 commas, arrays and objects, has arrays and objects more than 64 deep, or
+  has so much text so deep that reading it at every level would take long.
 - **What reading an answer costs** is bounded too. The gateway keeps at most 64 MiB of an answer that it has not
   read the usage of: a line of a stream, or a whole answer that is not streamed. A longer one still reaches the
   caller, and the call counts the most it could have used.
