@@ -5,15 +5,14 @@ VERSION ?= dev
 # Each test opens up to 11 connections, and Postgres allows 97 by default.
 GO_TEST = go test -race -shuffle=on -parallel 8 ./...
 
-# The merge gate.
+# Linting and surface checks.
 check:
 	test -z "$$(gofmt -l .)"
 	go vet ./...
-	$(MAKE) test
 
-# Runs the tests against a Postgres of their own, which is removed afterwards. With IC_TEST_DATABASE_URL
-# set, it uses that one.
-test:
+# The merge gate. Runs the tests against a Postgres of their own, which is
+# removed afterwards. With IC_TEST_DATABASE_URL set, it uses that one.
+test: check
 	@if [ -n "$$IC_TEST_DATABASE_URL" ]; then $(GO_TEST); exit; fi; \
 	id=$$(docker run -d --rm -e POSTGRES_PASSWORD=test -p 127.0.0.1::5432 postgres:17) || exit 1; \
 	trap 'docker stop -t 1 '$$id' >/dev/null' EXIT; \
