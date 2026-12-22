@@ -2,8 +2,6 @@ package main
 
 import (
 	"bytes"
-	"errors"
-	"fmt"
 	"strings"
 	"testing"
 )
@@ -33,31 +31,23 @@ func TestWhatAnAnswerCostsToReadIsBounded(t *testing.T) {
 	}
 }
 
-func TestARequestWithTooManyValuesIsRefused(t *testing.T) {
-	many := func(value string) string { return strings.Repeat(value+",", maxItems) + value }
-	var names strings.Builder
-	for i := range maxItems + 1 {
-		fmt.Fprintf(&names, `"%d":0,`, i)
+func TestABodyThatTakesTooLongToReadIsRefused(t *testing.T) {
+	many := func(value string, n int) string { return strings.Repeat(value+",", n-1) + value }
+	inside := func(levels, bytes int) string {
+		return strings.Repeat(`{"a":`, levels) + `"` + strings.Repeat("x", bytes) + `"` + strings.Repeat("}", levels)
 	}
-	group := `{"tools":[` + strings.Repeat("{},", maxItems/2) + `{}]}`
-	for what, body := range map[string]string{
-		"numbers in the input":      `"input":[` + many("0") + `]`,
-		"messages":                  `"messages":[` + many("{}") + `]`,
-		"numbers beside a message":  `"messages":[{"label":[` + many("0") + `]}]`,
-		"names":                     `"messages":[{` + names.String() + `"a":0}]`,
-		"names beside the content":  `"instructions":{` + names.String() + `"a":0}`,
-		"tools before a search":     `"tools":[` + many("{}") + `,{"type":"openrouter:web_search"}]`,
-		"tools in groups":           `"tools":[` + group + "," + group + `]`,
-		"tools that cannot be read": `"tools":[` + strings.Replace(group, "{}", `{"a":1,"a":2}`, -1) + "," + group + `]`,
-		"plugins before a search":   `"plugins":[` + many("{}") + `,{"id":"web"}]`,
+	small := `{"a":[` + many("0", 998) + `]}` // 1,000 parts with the comma after it
+	for _, c := range []struct{ what, body, says string }{
+		{"as many parts as allowed", `[` + many(small, maxParts/1000) + `]`, ""},
+		{"too many parts in small arrays", `[` + many(small, maxParts/1000+1) + `]`, "commas"},
+		{"too many numbers in one array", `[` + many("0", maxParts+1) + `]`, "commas"},
+		{"commas and brackets in a text", `{"a":"` + strings.Repeat(`,[{\"`, maxParts) + `"}`, ""},
+		{"as large an image as fits, in the result of a tool", inside(8, maxBody-1000), ""},
+		{"a long text at every level", inside(60, maxBody/5), "too much text"},
 	} {
-		for _, format := range []string{formatChat, formatResponses, formatAnthropic} {
-			if name := strings.Split(body, `"`)[1]; !isKnownField(format, name) {
-				continue
-			}
-			if _, err := readRequest(format, []byte(`{"model":"m",`+body+`}`)); !errors.Is(err, errTooMany) {
-				t.Errorf("%s in %s: got %v", what, format, err)
-			}
+		err := readable([]byte(c.body))
+		if (err == nil) != (c.says == "") || (err != nil && !strings.Contains(err.Error(), c.says)) {
+			t.Errorf("%s: got %v, want %q", c.what, err, c.says)
 		}
 	}
 }

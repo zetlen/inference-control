@@ -39,7 +39,7 @@ func FuzzNoRequestHoldsLessThanNothing(f *testing.F) {
 	f.Add(4, []byte(`{"model":"models/gemini-2.5-flash","contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":64,"candidateCount":2}}`))
 	f.Fuzz(func(t *testing.T, which int, body []byte) {
 		format := pickFormat(which)
-		if tooDeep(body) {
+		if readable(body) != nil {
 			return // the server refuses this before it is read
 		}
 		q, err := readRequest(format, body)

@@ -3,7 +3,6 @@ package main
 import (
 	"cmp"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -29,10 +28,7 @@ func (r restrictions) allowBytes(body []byte) error {
 	if r.MaxRequestBytes != nil && int64(len(body)) > *r.MaxRequestBytes {
 		return forbidden("This request has %d bytes, and this key's max-request-bytes is %d.", len(body), *r.MaxRequestBytes)
 	}
-	if tooDeep(body) {
-		return refusal{400, "invalid_request_error", fmt.Sprintf("The body has arrays and objects more than %d deep.", maxDepth)}
-	}
-	return nil
+	return readable(body)
 }
 
 // allowOutput checks the longest answer that a call allows, with everything that adds another answer to it.
@@ -73,7 +69,6 @@ type uses struct {
 	tools   []tool
 	media   media   // counted for every format but Gemini, which readGeminiRequest counts
 	block   *string // a type of block in Claude's messages that is not known
-	tooMany bool    // a part has more values than are read
 	unread  error   // why a part could not be read, which matters only to a key with max-output-tokens
 }
 
@@ -85,19 +80,11 @@ func usesOf(format string, top map[string]field) (uses, error) {
 	if err != nil {
 		return u, err
 	}
-	if err := u.request(top); err != nil {
-		return u, err
-	}
-	// The rest of the values were not read, and could be anything.
-	if u.tooMany {
-		return u, errTooMany
-	}
-	return u, nil
+	return u, u.request(top)
 }
 
 // skip notes a part that cannot be read and goes on.
 func (u *uses) skip(err error) {
-	u.tooMany = u.tooMany || errors.Is(err, errTooMany)
 	if u.unread == nil {
 		u.unread = err
 	}
@@ -301,10 +288,6 @@ func (u *uses) toolKind(kind string) bool {
 // unreadTool keeps a tool that cannot be read, which could be any tool.
 func (u *uses) unreadTool(err error) {
 	u.skip(err)
-	if len(u.tools) == maxItems {
-		u.tooMany = true
-		return
-	}
 	u.tools = append(u.tools, tool{err: err})
 }
 
@@ -324,9 +307,6 @@ func (u *uses) tool(raw json.RawMessage) error {
 			}
 		}
 		return nil
-	}
-	if len(u.tools) == maxItems {
-		return errTooMany
 	}
 	kind := text(fields["type"].raw)
 	u.tools = append(u.tools, tool{kind: kind, fields: fields})
