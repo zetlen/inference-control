@@ -23,7 +23,7 @@ One address for every AI model its owner uses, hosted or local, with a key and l
 2. **Models.** It asks each backend which models it has, gives each model one name, and says which
    backends and formats serve it. There is no hand-kept model list.
 3. **Keys.** A key has spending limits, rate and concurrency limits (requests per minute, tokens per
-   minute, and maximum in-flight calls), an expiry date, restrictions (blocking web search, or capping
+   minute, and maximum in-flight calls), an expiry date, restrictions (caps on
    request and output sizes, without inspecting prompt prose), and the backends and models it may use. A spending limit is in dollars, in
    tokens, or both, for each period it names, such as a day and a month. An hour is the last
    60 minutes, not a clock hour, so a burst cannot spend the limit twice around a reset.
@@ -162,10 +162,10 @@ The gateway holds each key to its limits:
   simultaneous in-flight calls per key, so one runaway caller cannot exhaust a shared backend's quota.
   Each attempt at a backend counts as a request, and a running call counts as the most tokens it could use.
   They do not replace a spending limit, which every key has.
-- **Restrictions** forbid web search, or cap the bytes of a request and the tokens of an answer, without
-  inspecting or mutating prompt prose. A part of a request that could search unseen, such as an unknown
-  tool that runs at the backend, is refused too. The gateway does not block images, audio or files: a
-  policy on kinds of content is not a limit on spending. These rules are a named set that keys refer to. A set in use cannot be removed, because its
+- **Restrictions** cap the bytes of a request and the tokens of an answer, without inspecting or mutating
+  prompt prose. A call whose longest answer cannot be known, such as one with an unknown tool that runs at
+  the backend, is refused to a key with a cap on the answer. The gateway blocks no feature and no kind of
+  content: a policy on those is not a limit on spending. These rules are a named set that keys refer to. A set in use cannot be removed, because its
   keys would then be restricted by nothing.
 - **A key can be narrowed** to certain backends or models. A key with no such setting can use
   everything.

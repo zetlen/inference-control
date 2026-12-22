@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"testing"
 )
 
@@ -41,7 +40,7 @@ func startWithGoogle(t *testing.T, h http.HandlerFunc) (*setup, *fakeGoogle) {
 	return x, fg
 }
 
-func TestABlockedSearchIsRefusedInEveryFormItTakes(t *testing.T) {
+func TestAPartThatCouldLengthenTheAnswerIsRefusedToAKeyWithAMaximum(t *testing.T) {
 	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
 	pdf, txt := b64("%PDF-1.7\n\xe2\xe3"), b64("only text")
 	claude := func(block string) string {
@@ -67,32 +66,19 @@ func TestABlockedSearchIsRefusedInEveryFormItTakes(t *testing.T) {
 	}
 
 	x, _ := startWithGoogle(t, answer)
-	k := restrictedKey(x, "block web_search")
+	k := restrictedKey(x, "max-output-tokens 1000")
 	for _, c := range []struct {
 		what, path, body string
 		want             int
 	}{
-		// Web search.
-		{"Claude's search tool", pathMessages, claudeWith(`"tools":[{"type":"web_search_20260318","name":"web_search","max_uses":1}]`), 403},
-		{"a search tool added in the middle of a conversation", pathMessages, claude(`{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"web_search_20250305","name":"web_search","max_uses":1}}}`), 403},
-		{"a search tool added inside a tool's result", pathMessages, claude(`{"type":"tool_result","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"web_search_20250305","max_uses":1}}}]}`), 403},
 		{"OpenAI's search tool", pathResponses, responsesWith(`"tools":[{"type":"web_search"}]`), 403},
-		{"OpenAI's search tool with no calls allowed", pathResponses, responsesWith(`"tools":[{"type":"web_search_preview_2025_03_11"}],"max_tool_calls":0`), 403},
 		{"a search tool written with escapes", pathResponses, responsesWith(`"tools":[{"type":"web\u005fsearch"}]`), 403},
 		{"a search tool in a group", pathResponses, responsesWith(`"tools":[{"type":"namespace","name":"n","tools":[{"type":"web_search"}]}]`), 403},
 		{"Codex's search tool", pathResponses, responses(`{"type":"additional_tools","role":"developer","tools":[{"type":"web_search"}]}`), 403},
 		{"a search tool that a tool search found", pathResponses, responses(`{"type":"tool_search_output","tools":[{"type":"web_search"}]}`), 403},
 		{"a search tool that is only chosen", pathChat, chatWith(`"tool_choice":{"type":"openrouter:web_search"}`), 403},
-		{"OpenRouter's search tool", pathChat, chatWith(`"tools":[{"type":"openrouter:web_search"}]`), 403},
-		{"OpenRouter's search plugin", pathChat, chatWith(`"plugins":[{"id":"web"}]`), 403},
-		{"OpenRouter's search plugin in Messages", pathMessages, claudeWith(`"plugins":[{"id":"file-parser"},{"id":"web","enabled":true}]`), 403},
 		{"a fallback that searches", pathMessages, claudeWith(`"fallbacks":[{"model":"claude-opus-5-5:online"}]`), 403},
-		{"search options", pathChat, chatWith(`"web_search_options":{}`), 403},
-		{"Gemini's search tool", pathGemini, geminiWith(`"tools":[{"googleSearch":{}}],`, ``), 403},
-		{"Gemini's search tool in snake case", pathGemini, geminiWith(`"tools":[{"google_search":{}}],`, ``), 403},
-		{"Gemini's search tool in a token count", pathCount, `{"generateContentRequest":{"model":"models/gemini-helium","contents":[],"tools":[{"googleSearch":{}}]}}`, 403},
-
-		// Parts that could search unseen.
+		{"a tool named almost like Claude's search", pathMessages, claudeWith(`"tools":[{"type":"web_searches","name":"web_search"}]`), 403},
 		{"a tool that fetches pages", pathMessages, claudeWith(`"tools":[{"type":"web_fetch_20260318","name":"web_fetch"}]`), 403},
 		{"a tool that runs code", pathResponses, responsesWith(`"tools":[{"type":"code_interpreter","container":{"type":"auto"}}]`), 403},
 		{"a tool nobody knows yet", pathChat, chatWith(`"tools":[{"type":"openrouter:brand_new"}]`), 403},
@@ -105,7 +91,9 @@ func TestABlockedSearchIsRefusedInEveryFormItTakes(t *testing.T) {
 		{"servers of tools", pathMessages, claudeWith(`"mcp_servers":[{"type":"url","url":"https://x"}]`), 403},
 		{"a fallback to a model that is not Claude", pathMessages, claudeWith(`"fallbacks":[{"model":"perplexity/sonar"}]`), 403},
 
-		// Calls that do not search.
+		// Calls whose longest answer is known.
+		{"OpenRouter's search plugin", pathChat, chatWith(`"plugins":[{"id":"web"}]`), 200},
+		{"Gemini's search tool", pathGemini, geminiWith(`"tools":[{"googleSearch":{}}],`, ``), 200},
 		{"the caller's own tools", pathMessages, claudeWith(`"tools":[{"name":"web_search","input_schema":{"type":"object","properties":{"image_url":{"type":"string"},"audio":{"type":"string"}}}},{"type":"bash_20250124","name":"bash"},{"type":"text_editor_20250728","name":"e"},{"type":"tool_search_tool_regex","name":"s"}]`), 200},
 		{"a call to the caller's own tool", pathMessages, claude(`{"type":"tool_use","id":"t","name":"draw","input":{"type":"image","image_url":"data:application/pdf;base64,` + pdf + `","tools":[{"type":"web_search"}]}}`), 200},
 		{"reasoning and the results of an earlier search", pathMessages, claude(`{"type":"redacted_thinking","data":"` + pdf + `"},{"type":"server_tool_use","id":"s","name":"web_search","input":{"query":"q"}},{"type":"web_search_tool_result","tool_use_id":"s","content":[{"type":"web_search_result","url":"https://x","title":"t"}]}`), 200},
@@ -120,61 +108,24 @@ func TestABlockedSearchIsRefusedInEveryFormItTakes(t *testing.T) {
 		{"a search plugin that is off", pathChat, chatWith(`"plugins":[{"id":"web","enabled":false},{"id":"response-healing"}],"web_search_options":null`), 200},
 		{"an image", pathChat, chat(`{"type":"image_url","image_url":{"url":"https://x/y.png"}}`), 200},
 		{"a PDF", pathMessages, claude(`{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"` + pdf + `"}}`), 200},
-		{"a tool that draws", pathResponses, responsesWith(`"tools":[{"type":"image_generation"}]`), 200},
+		{"a tool that draws", pathResponses, responsesWith(`"tools":[{"type":"image_generation"}]`), 403},
 		{"a function in Gemini", pathGemini, geminiWith(`"tools":[{"functionDeclarations":[{"name":"googleSearch","parameters":{"type":"object"}}]}],`, `,"responseModalities":["TEXT"]`), 200},
 	} {
 		resp, b := x.do("POST", c.path, k, c.body)
-		if resp.StatusCode != c.want || (c.want == 403 && !strings.Contains(b, "may not use web_search")) {
+		if resp.StatusCode != c.want || (c.want == 403 && !strings.Contains(b, "the gateway cannot tell how much")) {
 			t.Errorf("%s: got %d %s, want %d", c.what, resp.StatusCode, b, c.want)
 		}
 	}
 }
 
-func TestABlockedSearchIsRefusedInAModelThatSearchesByItself(t *testing.T) {
-	var down atomic.Bool
-	const models = `{"data":[
-		{"id":"claude-opus-5-5","pricing":{"prompt":"0.000001","completion":"0.000001"}},
-		{"id":"perplexity/sonar","pricing":{"prompt":"0.000001","completion":"0.000001"}},
-		{"id":"google/gemini-nano-banana-3","pricing":{"prompt":"0.000001","completion":"0.000001"}},
-		{"id":"typesafe/jev-router","pricing":{"prompt":"-1","completion":"-1"}},
-		{"id":"openrouter/free","pricing":{"prompt":"0.000001","completion":"0.000001"}}]}`
-	x := newCleanGateway(t)
-	back := newFailingBackend(t, models, &down, 429, `{"error":{"message":"busy"}}`)
-	putOpenRouterBackend(x, back.server.URL, paidPrice, 0)
-	body := func(model string) string { return strings.Replace(opus, "claude-opus-5-5", model, 1) }
-
-	open := x.key(`{"name":"open","limits":[{"period":"total","usd":1000,"tokens":1000000000}]}`)
-	k := restrictedKey(x, "block web_search")
-	for model, blocked := range map[string]bool{
-		"claude-opus-5-5":             false,
-		"perplexity/sonar":            true,
-		"google/gemini-nano-banana-3": false,
-		"openrouter/free":             true,
-		"typesafe/jev-router":         true,
-	} {
-		if resp, b := x.do("POST", pathMessages, open, body(model)); resp.StatusCode != 200 {
-			t.Errorf("%s with nothing blocked: got %d %s", model, resp.StatusCode, b)
-		}
-		if resp, b := x.do("POST", pathMessages, k, body(model)); (resp.StatusCode == 403) != blocked {
-			t.Errorf("%s with web_search blocked: got %d %s", model, resp.StatusCode, b)
-		}
-		if _, list := x.do("GET", "/v1/models", k, ""); strings.Contains(list, `"openrouter/`+model+`"`) == blocked {
-			t.Errorf("%s with web_search blocked: the list of models is %s", model, list)
-		}
-	}
-
-	// A variant or a preset in the name is not in the backend's list of models, so no key can use it.
+// A variant or a preset in the name can add a search or anything else that nothing is held for.
+func TestAVariantOfAModelIsNotAModel(t *testing.T) {
+	x := start(t, answer)
+	k := x.key(roomy)
 	for _, model := range []string{"claude-opus-5-5:online", "@preset/x", "claude-opus-5-5@preset/x"} {
-		if resp, b := x.do("POST", pathMessages, open, body(model)); resp.StatusCode != 404 {
+		if resp, b := x.do("POST", pathMessages, k, strings.Replace(opus, "claude-opus-5-5", model, 1)); resp.StatusCode != 404 {
 			t.Errorf("%s: got %d %s, want 404", model, resp.StatusCode, b)
 		}
-	}
-
-	x.addRules(`fallback claude-opus-5-5 { try "perplexity/sonar" }`)
-	down.Store(true)
-	back.reset()
-	if resp, b := x.do("POST", pathMessages, restrictedKey(x, "block web_search"), opus); resp.StatusCode != 429 || len(back.recorded()) != 1 {
-		t.Errorf("a fallback to a model that searches: got %d %s after %d calls, want the first backend's 429", resp.StatusCode, b, len(back.recorded()))
 	}
 }
 
@@ -254,12 +205,9 @@ func TestAnEmbeddingCallObeysItsKeysRestrictions(t *testing.T) {
 	x := startEmbeddingsGateway(t)
 	fb := newFakeEmbeddingsBackend(t, nil)
 	x.admin("PUT", "/api/backends/openrouter", `{"base_url":"`+fb.server.URL+`","credential_env":"IC_CREDENTIAL_OPENROUTER","formats":["embeddings"],"check_models":{"embeddings":"text-embedding-3-small"},"estimate":{"input":10,"output":50}}`, 200)
-	k := restrictedKey(x, "block web_search; max-output-tokens 1")
+	k := restrictedKey(x, "max-output-tokens 1")
 	if resp, b := x.do("POST", "/v1/embeddings", k, `{"model":"text-embedding-3-small","input":"hi"}`); resp.StatusCode != 200 {
 		t.Errorf("text: got %d %s", resp.StatusCode, b)
-	}
-	if resp, b := x.do("POST", "/v1/embeddings", k, `{"model":"text-embedding-3-small","input":"hi","web_search_options":{}}`); resp.StatusCode != 403 {
-		t.Errorf("a search: got %d %s, want 403", resp.StatusCode, b)
 	}
 }
 

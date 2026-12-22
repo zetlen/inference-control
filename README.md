@@ -9,12 +9,12 @@ An AI gateway has one job: control the inference requests between its clients an
 To do this job, an AI gateway project has to prioritize:
 
 1. Faithful support for major native LLM wire protocols (Anthropic Messages, OpenAI Chat, Responses, and Embeddings, and Gemini) without format translation
-2. Per-key controls: dollar and token budgets, requests-per-minute (RPM), tokens-per-minute (TPM), and concurrency limits, modality and feature gating (such as `web_search`, media inputs, or token caps), the backends and models a key may use, and the order in which other backends and models are tried when one fails
+2. Per-key controls: dollar and token budgets, requests-per-minute (RPM), tokens-per-minute (TPM), and concurrency limits, caps on the size of a request and an answer, the backends and models a key may use, and the order in which other backends and models are tried when one fails
 3. Real-time observability on cost and remaining budget (Prometheus metrics, call logs, caller budget endpoints, and remaining-budget response headers)
 
 It **does not** have to have, to improvise a list that isn't at all taken from featuresets of competing software, prompt-text guardrails, MCPs, plugins, its own caching that conflicts with provider-native caching, RBAC, ABAC, "Business Units", "Access Profiles", its own concept of agents, a "Prompt Repository", "Edge Control", "Relays" for stuff that isn't inference, a "Policy Flow Builder", "Memory Management", its own "Intelligence Layer", "Context Mesh", or a 25,000LOC web frontend that does CRUD on any of the aforementioned. It does not have to have a UI at all (and I love making UIs!)
 
-All of those features are impressive and some of them are even useful, but the gateway is the wrong place for them to live. Most of those things are already provided by proven enterprise-grade backplane software. In contrast, `inference-control` just does routing, keys, and cost control, so it doesn't need a UI. It is controlled by a JSON REST API, with human-authored fallback and feature-gating rules written in [KDL](https://github.com/kdl-org/kdl).
+All of those features are impressive and some of them are even useful, but the gateway is the wrong place for them to live. Most of those things are already provided by proven enterprise-grade backplane software. In contrast, `inference-control` just does routing, keys, and cost control, so it doesn't need a UI. It is controlled by a JSON REST API, with human-authored fallback and size-cap rules written in [KDL](https://github.com/kdl-org/kdl).
 
 Requests pass through unchanged except for the credential and model name, preserving prompt caching and tool calls. Budget holds are taken transactionally before calls go upstream, so concurrent calls and hang-ups cannot get around a limit. A few features [can overshoot their hold](#call-it). Backends are live-checked before acceptance, and no prompt or response text is logged or stored.
 
@@ -57,9 +57,10 @@ start are applied together or not at all, and two instances cannot apply them at
 before you start a newer one: a call that an old program ends after the change can be missing from `/metrics`. A
 program refuses to start on a database that a newer version has changed.
 
-`web_search` is the only feature that rules can block. v0.5.0 could also block `images`, `audio` and `pdfs`, and
-stored rules that name them do not block them any more. Remove those names from the rules, because
-`PUT /api/rules` refuses them.
+Rules cannot block a feature. v0.5.0 could block `web_search`, `images`, `audio` and `pdfs`, and stored rules that
+name them do not block them any more, with no warning at the start. Remove the `block` lines from the rules, because
+`PUT /api/rules` refuses them. A key whose rules had only a `block` line is restricted by nothing until you give it
+other rules.
 
 v0.5.0 moved fallback chains, which `/api/fallbacks` set, into the [rules](#rules). When you upgrade from v0.3.0,
 v0.4.0 or v0.4.1 and have chains, the program refuses to start and changes nothing. The same happens to a database
@@ -206,7 +207,7 @@ backend would have served.
 
 ### Rules
 
-Fallback chains, and what a key's calls may not ask for, are written in one [KDL](https://github.com/kdl-org/kdl)
+Fallback chains, and caps on a key's calls, are written in one [KDL](https://github.com/kdl-org/kdl)
 document, such as this `rules.kdl`:
 
 ```kdl
@@ -219,9 +220,7 @@ fallback default {
   try claude-sonnet-5-5
 }
 
-// Candidates must not look answers up.
 rules interviews {
-  block web_search
   max-request-bytes 2_000_000
   max-output-tokens 16_000
   max-in-flight 8
@@ -253,18 +252,13 @@ A change to a set applies to every key that refers to it. A set that a key refer
 A call that breaks a restriction is refused with a 403 that names it, or for `max-in-flight`
 with a 429. The gateway never removes a tool or lowers a maximum, because the body must not change.
 
-- `block web_search` blocks search tools, plugins and settings, and models that search by themselves. No list of
-  models says which ones do, so it goes by name: any with `sonar`, `search` or `deep-research` in it.
-- It also blocks what could search unseen: tools that run at the backend and are not known to be
-  harmless (such as `web_fetch`, code execution and remote MCP servers), unknown plugins, OpenRouter's presets
-  and `provider.options`, models that pick another model (such as `openrouter/auto`), and `fallbacks` to a model that
-  is not Claude.
-- What a tool of the caller's own does is not seen. Neither are plugins that are switched on by default in the
-  settings of an OpenRouter account. Leave web search off there.
 - `max-request-bytes` counts the bytes of the body. The number of tokens is not known before the call.
 - `max-output-tokens` is for the whole call. The answers of `n` or `candidateCount`, the extra answer that each of
   Claude's web searches allows, the summary of a compacted conversation, and the answers of `fallbacks` all count. A call that sets no maximum above zero is
-  refused, and so is one with the unseen parts above or with a tool that OpenRouter runs. Codex sets no maximum,
+  refused, and so is one with a tool that OpenRouter runs. So is one with a part that could make the answer longer
+  unseen: a tool that runs at the backend and is not known (such as `web_fetch`, code execution and remote MCP
+  servers), an unknown plugin, OpenRouter's presets and `provider.options`, and `fallbacks` to a model that is not
+  Claude. Codex sets no maximum,
   so it cannot use a key with this restriction.
 - `max-in-flight` counts the calls that are running. When the gateway is killed in the middle of a call, nobody
   records its end. It then takes up room here for 31 minutes after it began, and its tokens count against a limit for

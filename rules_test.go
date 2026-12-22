@@ -17,7 +17,6 @@ fallback default {
   try claude-sonnet-5-5
 }
 rules interviews {
-  block web_search
   max-request-bytes 2_000_000
   max-output-tokens 16000
   max-in-flight 8
@@ -30,7 +29,7 @@ func TestRulesAreKeptAsTheyWereWritten(t *testing.T) {
 		t.Errorf("a new gateway has the rules %q", got)
 	}
 	const read = `{"fallbacks":{"anthropic/claude-opus-5-5":["openrouter/claude-sonnet-5-5","gpt-6.1-terra"],"default":["claude-sonnet-5-5"],"fake/*":["claude-sonnet-5-5"]},` +
-		`"rules":{"interviews":{"block":["web_search"],"max-request-bytes":2000000,"max-output-tokens":16000,"max-in-flight":8}}}`
+		`"rules":{"interviews":{"max-request-bytes":2000000,"max-output-tokens":16000,"max-in-flight":8}}}`
 	if got := strings.TrimSpace(x.admin("PUT", "/api/rules", someRules, 200)); got != read {
 		t.Errorf("the rules were read as\n%s\nwant\n%s", got, read)
 	}
@@ -78,9 +77,7 @@ func TestRulesWithAMistakeAreRefusedWithItsLine(t *testing.T) {
 		{"a set with a name in capitals", "rules A { max-in-flight 1 }", "lowercase"},
 		{"an unknown restriction", "rules a {\n  blocks images\n}", `Line 2 of the rules: "blocks"`},
 		{"a restriction twice", "rules a { max-in-flight 1; max-in-flight 2 }", "already have"},
-		{"an unknown feature", "rules a { block web_serach }", "web_serach"},
-		{"a kind of content", "rules a { block web_search images }", "images"},
-		{"no feature", "rules a { block }", "block needs web_search"},
+		{"a feature to block", "rules a { block web_search }", `"block" is not known`},
 		{"a cap of zero", "rules a { max-in-flight 0 }", "above zero"},
 		{"a cap that is not whole", "rules a { max-output-tokens 1.5 }", "above zero"},
 		{"a cap in quotes", `rules a { max-request-bytes "5" }`, "above zero"},
@@ -97,13 +94,13 @@ func TestRulesWithAMistakeAreRefusedWithItsLine(t *testing.T) {
 
 func TestAKeyObeysTheRulesItRefersTo(t *testing.T) {
 	x := start(t, answer)
-	x.admin("PUT", "/api/rules", "rules quiet { block web_search }", 200)
+	x.admin("PUT", "/api/rules", "rules quiet { max-output-tokens 10 }", 200)
 	k := x.key(roomy)
 	id := tokKeyID(t, x, k)
 	path := fmt.Sprintf("/api/keys/%d/rules", id)
 	expect := func(when string, want int) {
 		t.Helper()
-		if resp, b := x.do("POST", pathResponses, k, `{"model":"gpt-6.1-terra","tools":[{"type":"web_search"}],"input":"hi"}`); resp.StatusCode != want {
+		if resp, b := x.do("POST", pathResponses, k, `{"model":"gpt-6.1-terra","max_output_tokens":11,"input":"hi"}`); resp.StatusCode != want {
 			t.Errorf("%s: got %d %s, want %d", when, resp.StatusCode, b, want)
 		}
 	}
@@ -113,17 +110,17 @@ func TestAKeyObeysTheRulesItRefersTo(t *testing.T) {
 	if list := x.admin("GET", "/api/keys", "", 200); !strings.Contains(list, `"rules":"quiet"`) {
 		t.Errorf("the list of keys is %s", list)
 	}
-	for _, body := range []string{`"nowhere"`, `{"block":["web_search"]}`, ``} {
+	for _, body := range []string{`"nowhere"`, `{"max-in-flight":8}`, ``} {
 		x.admin("PUT", path, body, 400)
 	}
 	x.admin("PUT", "/api/keys/999999/rules", `"quiet"`, 404)
 	x.admin("PUT", "/api/rules", "rules quiet { max-in-flight 8 }", 200)
 	expect("after its rules change", 200)
-	x.admin("PUT", "/api/rules", "rules quiet { block web_search }", 200)
+	x.admin("PUT", "/api/rules", "rules quiet { max-output-tokens 10 }", 200)
 
 	// Without its rules the key would be restricted by nothing.
 	used := fmt.Sprintf("quiet (key %d)", id)
-	if got := x.admin("PUT", "/api/rules", "rules loud { block web_search }", 400); !strings.Contains(got, used) {
+	if got := x.admin("PUT", "/api/rules", "rules loud { max-output-tokens 10 }", 400); !strings.Contains(got, used) {
 		t.Errorf("the refusal does not name the key: %s", got)
 	}
 	x.admin("DELETE", "/api/rules", "", 400)

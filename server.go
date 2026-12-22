@@ -297,7 +297,7 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		s.refuse(w, k.Name, refusal{400, "invalid_request_error", err.Error()})
 		return
 	}
-	if err := k.allowsRequest(format, q); err != nil {
+	if err := k.Restrictions.allowOutput(format, q); err != nil {
 		s.refuse(w, k.Name, err)
 		return
 	}
@@ -321,8 +321,6 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 			no = refusal{400, "invalid_request_error", q.strictErr.Error()}
 		} else if to.price.free() && !k.limitsTokens() {
 			no = freeNeedsTokenLimit(to.model)
-		} else {
-			no = k.Restrictions.allowModel(to.listing)
 		}
 		if no == nil {
 			eligible = append(eligible, candidate{to: to, req: q})
@@ -716,7 +714,7 @@ func (s *server) serveModels(w http.ResponseWriter, r *http.Request) {
 			continue // modelsOf logged it, and the other backends still have models to list
 		}
 		for _, m := range models {
-			if k.allows(m.ID) && k.Restrictions.allowModel(m) == nil {
+			if k.allows(m.ID) {
 				data = append(data, model{b.Name + "/" + m.ID, "model", "model", commonName(m.ID), b.Name, b.Formats})
 			}
 		}
@@ -942,7 +940,7 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 		s.refuseGemini(w, k.Name, refusal{400, "invalid_request_error", "The model in the body does not match the model in the URL path."})
 		return
 	}
-	if err := k.allowsRequest(formatGemini, q); err != nil {
+	if err := k.Restrictions.allowOutput(formatGemini, q); err != nil {
 		s.refuseGemini(w, k.Name, err)
 		return
 	}
@@ -967,8 +965,6 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 			no = freeNeedsTokenLimit(to.model)
 		} else if !q.hasMaxOutput && to.outputTokenLimit <= 0 {
 			no = refusal{400, "invalid_request_error", "The request sets no maxOutputTokens and the model lists no outputTokenLimit, so its output cannot be bounded."}
-		} else {
-			no = k.Restrictions.allowModel(to.listing)
 		}
 		if no != nil {
 			unsuitable = no
@@ -1007,15 +1003,6 @@ func (s *server) serveGeminiCountTokens(w http.ResponseWriter, r *http.Request, 
 	}
 	if f, ok := fields["cachedContent"]; ok && !isNullRaw(f.raw) {
 		s.refuseGemini(w, k.Name, refusal{400, "invalid_request_error", "cachedContent is not supported."})
-		return
-	}
-	u, err := usesOf(formatGemini, fields)
-	if err != nil {
-		s.refuseGemini(w, k.Name, refusal{400, "invalid_request_error", err.Error()})
-		return
-	}
-	if err := k.Restrictions.allowBody(u); err != nil {
-		s.refuseGemini(w, k.Name, err)
 		return
 	}
 	all, err := s.store.backends(r.Context())
@@ -1084,7 +1071,7 @@ func (s *server) serveGeminiModels(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		for _, m := range models {
-			if !k.allows(m.ID) || seen[m.ID] || k.Restrictions.allowModel(m) != nil {
+			if !k.allows(m.ID) || seen[m.ID] {
 				continue
 			}
 			seen[m.ID] = true

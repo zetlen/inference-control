@@ -88,7 +88,7 @@ func FuzzAnAnswerReadsTheSameHoweverItIsSplit(f *testing.F) {
 func FuzzRulesNeverPanic(f *testing.F) {
 	f.Add(someRules)
 	f.Add("fallback default { try claude-sonnet-5-5 }")
-	f.Add("rules interviews {\n  block web_search\n  max-in-flight 8\n}")
+	f.Add("rules interviews {\n  max-output-tokens 16_000\n  max-in-flight 8\n}")
 	f.Fuzz(func(t *testing.T, text string) {
 		parseRules(text, []backend{{Name: "fake"}})
 		parseRules(text, []backend{{Name: "fake"}, {Name: "openrouter"}})
