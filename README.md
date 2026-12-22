@@ -384,8 +384,9 @@ unbounded server tools (`codeExecution`,
 allowed and holds for 5 search queries per call before settling for the number reported in the answer, so
 a call that executes more than 5 search queries can overshoot the hold until it settles. Inline PDFs are
 held as one image plus byte size rather than Google's 1,000-page maximum, so a multi-page
-PDF can overshoot the hold until it settles. `countTokens` is free but still requires a valid key and an
-allowed model. Calls whose cost is estimated (including all Anthropic and Gemini calls) are marked with
+PDF can overshoot the hold until it settles. `countTokens` is free and holds nothing, but it needs a valid key
+and an allowed model, counts as a call for limits on `calls` and for `max-in-flight`, and is recorded with no tokens and
+no cost. Calls whose cost is estimated (including all Anthropic and Gemini calls) are marked with
 `cost_estimated: true` and their `cost_source` in `GET /api/calls`.
 
 ## Release

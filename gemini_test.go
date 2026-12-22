@@ -609,8 +609,8 @@ func TestGeminiEndpointsPathSafetyAndCountTokens(t *testing.T) {
 	if resp.StatusCode != 200 || !strings.Contains(body, `"totalTokens":42`) {
 		t.Fatalf("countTokens failed: %d %s", resp.StatusCode, body)
 	}
-	if len(x.calls()) != beforeCalls {
-		t.Fatalf("countTokens created a billed call record")
+	if calls := x.calls(); len(calls) != beforeCalls+1 || calls[0].Status != 200 || calls[0].Tokens != 0 || calls[0].Cost != 0 || calls[0].CostSource != costNone || calls[0].CostEstimated || calls[0].EndedAt == nil {
+		t.Fatalf("countTokens was recorded as %+v", calls[0])
 	}
 	narrow := x.key(`{"name":"only-flash","limits":[{"period":"day","usd":10}],"models":["gemini-3.1-flash-*"]}`)
 	resp, body = x.doRaw("POST", "/v1beta/models/gemini-3.1-pro-preview:countTokens", map[string]string{"x-goog-api-key": narrow, "Content-Type": "application/json"}, `{"contents":[{"parts":[{"text":"hi"}]}]}`)
