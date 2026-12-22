@@ -53,8 +53,9 @@ Run `inference-control -version` to print the embedded version string and exit 0
 ### Upgrade
 
 Each change to the tables is applied once and recorded in the table `schema_versions`. All the changes of one
-start are applied together or not at all, and two instances cannot apply them at once. A program refuses to start
-on a database that a newer version has changed.
+start are applied together or not at all, and two instances cannot apply them at once. Stop the old program
+before you start a newer one: a call that an old program ends after the change can be missing from `/metrics`. A
+program refuses to start on a database that a newer version has changed.
 
 v0.5.0 moved fallback chains, which `/api/fallbacks` set, into the [rules](#rules). When you upgrade from v0.3.0,
 v0.4.0 or v0.4.1 and have chains, the program refuses to start and changes nothing. The same happens to a database
@@ -295,7 +296,8 @@ error.
 
 `GET /metrics` requires `Authorization: Bearer $IC_ADMIN_TOKEN`. It returns HTTP 401 when the token is
 missing or wrong. It makes no calls to AI backends and responds with
-`Content-Type: text/plain; version=0.0.4; charset=utf-8`.
+`Content-Type: text/plain; version=0.0.4; charset=utf-8`. The counts of calls, tokens and cost are totals that grow
+as calls end, so a scrape does not take longer as the records of calls pile up.
 
 | Metric | Type | Labels | What it reports |
 |---|---|---|---|

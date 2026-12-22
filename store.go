@@ -509,11 +509,24 @@ func (k key) usable(now time.Time) error {
 	return nil
 }
 
-// settle replaces what was held with what the call used.
+// settle replaces what was held with what the call used, and adds it to the totals. A call is settled
+// once: settling it again changes nothing, so that the totals count it once.
 func (s *store) settle(ctx context.Context, c call) error {
-	_, err := s.db.Exec(ctx, `UPDATE calls SET ended_at = $2, model_answered = $3, status = $4, input_tokens = $5, cache_read_tokens = $6,
-		cache_write_tokens = $7, cache_write_1h_tokens = $8, output_tokens = $9, web_searches = $10, speed = $11, inference_geo = $12,
-		tokens = $13, cost_nano = $14, cost_source = $15 WHERE id = $1`,
+	_, err := s.db.Exec(ctx, `WITH settled AS (
+			UPDATE calls SET ended_at = $2, model_answered = $3, status = $4, input_tokens = $5, cache_read_tokens = $6,
+				cache_write_tokens = $7, cache_write_1h_tokens = $8, output_tokens = $9, web_searches = $10, speed = $11, inference_geo = $12,
+				tokens = $13, cost_nano = $14, cost_source = $15
+			WHERE id = $1 AND ended_at IS NULL RETURNING *)
+		INSERT INTO call_totals AS t
+		SELECT backend, format, key_id, status, cost_source, 1, input_tokens, cache_read_tokens, cache_write_tokens,
+			cache_write_1h_tokens, output_tokens, cost_nano FROM settled
+		ON CONFLICT (backend, format, key_id, status, cost_source) DO UPDATE SET calls = t.calls + 1,
+			input_tokens = t.input_tokens + excluded.input_tokens,
+			cache_read_tokens = t.cache_read_tokens + excluded.cache_read_tokens,
+			cache_write_tokens = t.cache_write_tokens + excluded.cache_write_tokens,
+			cache_write_1h_tokens = t.cache_write_1h_tokens + excluded.cache_write_1h_tokens,
+			output_tokens = t.output_tokens + excluded.output_tokens,
+			cost_nano = t.cost_nano + excluded.cost_nano`,
 		c.ID, c.EndedAt, c.ModelAnswered, c.Status, c.Input, c.CacheRead, c.CacheWrite, c.CacheWrite1h, c.Output, c.WebSearches, c.Speed, c.InferenceGeo,
 		c.Tokens, int64(c.Cost), c.CostSource)
 	return err
@@ -639,17 +652,16 @@ type callMetricRow struct {
 }
 
 func (s *store) callMetrics(ctx context.Context) ([]callMetricRow, error) {
-	rows, err := s.db.Query(ctx, `SELECT c.backend, c.format, coalesce(k.name, ''), c.status, c.cost_source,
-		count(*)::bigint,
-		coalesce(sum(c.input_tokens), 0)::bigint,
-		coalesce(sum(c.cache_read_tokens), 0)::bigint,
-		coalesce(sum(c.cache_write_tokens), 0)::bigint,
-		coalesce(sum(c.cache_write_1h_tokens), 0)::bigint,
-		coalesce(sum(c.output_tokens), 0)::bigint,
-		coalesce(sum(c.cost_nano), 0)::bigint
-		FROM calls c LEFT JOIN keys k ON k.id = c.key_id
-		WHERE c.ended_at IS NOT NULL
-		GROUP BY c.backend, c.format, coalesce(k.name, ''), c.status, c.cost_source`)
+	rows, err := s.db.Query(ctx, `SELECT t.backend, t.format, coalesce(k.name, ''), t.status, t.cost_source,
+		sum(t.calls)::bigint,
+		sum(t.input_tokens)::bigint,
+		sum(t.cache_read_tokens)::bigint,
+		sum(t.cache_write_tokens)::bigint,
+		sum(t.cache_write_1h_tokens)::bigint,
+		sum(t.output_tokens)::bigint,
+		sum(t.cost_nano)::bigint
+		FROM call_totals t LEFT JOIN keys k ON k.id = t.key_id
+		GROUP BY t.backend, t.format, coalesce(k.name, ''), t.status, t.cost_source`)
 	if err != nil {
 		return nil, err
 	}
