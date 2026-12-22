@@ -252,15 +252,12 @@ func readRequest(format string, body []byte) (request, error) {
 		r.webSearches = openAISearches(fields)
 	}
 	// OpenRouter takes a service tier in every format, and OpenAI in its own.
-	if f := fields["service_tier"]; !isNullRaw(f.raw) {
-		switch tier := text(f.raw); tier {
-		case "auto", "default", "standard", "standard_only", "flex":
-		case "priority", "fast":
-			r.fast, r.speed = true, tier
-		default:
-			// A tier such as ultrafast costs more than the price that is held, by an amount nobody lists.
-			return request{}, fmt.Errorf("service_tier %.40s is not supported, because its price is not known; use default, flex, priority or fast", f.raw)
-		}
+	dearer, err := dearerTier("service_tier", fields["service_tier"].raw)
+	if err != nil {
+		return request{}, err
+	}
+	if dearer {
+		r.fast, r.speed = true, text(fields["service_tier"].raw)
 	}
 	r.webSearches += searchesFirst(fields)
 	var bound int64
@@ -277,9 +274,12 @@ func readRequest(format string, body []byte) (request, error) {
 		r.maxOutput = bound
 		r.hasMaxOutput = true
 	}
-	longest, err := longestElsewhere(fields)
+	longest, dearer, err := boundsElsewhere(fields)
 	if err != nil {
 		return request{}, err
+	}
+	if dearer && !r.fast {
+		r.fast, r.speed = true, "fast"
 	}
 	r.maxOutput = max(r.maxOutput, longest)
 	if f, ok := fields["n"]; ok && string(f.raw) != "null" {
@@ -298,11 +298,26 @@ func readRequest(format string, body []byte) (request, error) {
 	return r, nil
 }
 
-// longestElsewhere is the highest limit on the answer outside the format's own fields. A backend that knows
-// such a limit can let it win, and one that does not ignores it, so it raises what is held and never
-// lowers it. llama.cpp has n_predict, and OpenRouter passes provider.options on to the service it picks.
-func longestElsewhere(fields map[string]field) (int64, error) {
-	var longest int64
+// dearerTier reports whether a service tier costs more than the standard price, at most twice as much. It
+// refuses a tier whose price nobody lists, such as ultrafast, because no limit could hold it.
+func dearerTier(name string, raw json.RawMessage) (bool, error) {
+	if isNullRaw(raw) {
+		return false, nil
+	}
+	switch text(raw) {
+	case "auto", "default", "standard", "standard_only", "flex":
+		return false, nil
+	case "priority", "fast":
+		return true, nil
+	}
+	return false, fmt.Errorf("%s %.40s is not supported, because its price is not known; use default, flex, priority or fast", name, raw)
+}
+
+// boundsElsewhere is the highest limit on the answer outside the format's own fields, and whether a service
+// tier or speed in provider.options makes the call dearer. A backend that knows such a limit can let it win,
+// and one that does not ignores it, so it raises what is held and never lowers it. llama.cpp has n_predict,
+// and OpenRouter passes provider.options on to the service it picks.
+func boundsElsewhere(fields map[string]field) (longest int64, dearer bool, err error) {
 	take := func(name string, f field) error {
 		n, ok := f.count()
 		if !ok && !isNullRaw(f.raw) {
@@ -312,14 +327,14 @@ func longestElsewhere(fields map[string]field) (int64, error) {
 		return nil
 	}
 	if err := take("n_predict", fields["n_predict"]); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if first(fields["provider"].raw) != '{' {
-		return longest, nil
+		return longest, false, nil
 	}
 	provider, err := topFields(fields["provider"].raw)
 	if err != nil {
-		return 0, fmt.Errorf("provider cannot be read: %w", err)
+		return 0, false, fmt.Errorf("provider cannot be read: %w", err)
 	}
 	var search func(raw json.RawMessage) error
 	search = func(raw json.RawMessage) error {
@@ -334,6 +349,10 @@ func longestElsewhere(fields map[string]field) (int64, error) {
 			switch strings.ToLower(strings.ReplaceAll(name, "_", "")) {
 			case "maxtokens", "maxoutputtokens", "maxcompletiontokens", "maxnewtokens", "npredict", "numpredict":
 				err = take("provider.options "+name, f)
+			case "servicetier", "speed":
+				var more bool
+				more, err = dearerTier("provider.options "+name, f.raw)
+				dearer = dearer || more
 			default:
 				err = search(f.raw)
 			}
@@ -344,7 +363,7 @@ func longestElsewhere(fields map[string]field) (int64, error) {
 		return nil
 	}
 	err = search(provider["options"].raw)
-	return longest, err
+	return longest, dearer, err
 }
 
 // readFallbacks reads the models that the backend tries when one declines the request. An entry can set a
@@ -377,7 +396,11 @@ func (r *request) readFallbacks(raw json.RawMessage) error {
 			out = n
 		}
 		r.fallbacks = append(r.fallbacks, out)
-		r.fallbackFast = r.fallbackFast || text(entry["speed"].raw) == "fast"
+		dearer, err := dearerTier("service_tier of a fallback", entry["service_tier"].raw)
+		if err != nil {
+			return err
+		}
+		r.fallbackFast = r.fallbackFast || dearer || text(entry["speed"].raw) == "fast"
 	}
 	return nil
 }

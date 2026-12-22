@@ -967,9 +967,15 @@ func TestADearerServiceTierIsHeldAtItsPriceOrRefused(t *testing.T) {
 		{`["priority"]`, false, true},
 	} {
 		for _, format := range []string{formatAnthropic, formatResponses, formatChat} {
-			r, err := readRequest(format, []byte(`{"model":"m","service_tier":`+c.tier+`}`))
-			if r.most("m").Fast != c.dearer || (err != nil) != c.refuse {
-				t.Errorf("%s in %s: held at the dearer price: %v, error %v", c.tier, format, r.most("m").Fast, err)
+			for _, place := range []string{
+				`"service_tier":%s`, `"fallbacks":[{"model":"a","service_tier":%s}]`,
+				`"provider":{"options":{"openai":{"service_tier":%s}}}`, `"provider":{"options":{"google":{"serviceTier":%s}}}`,
+			} {
+				field := fmt.Sprintf(place, c.tier)
+				r, err := readRequest(format, []byte(`{"model":"m",`+field+`}`))
+				if r.most("m").Fast != c.dearer || (err != nil) != c.refuse {
+					t.Errorf("%s in %s: held at the dearer price: %v, error %v", field, format, r.most("m").Fast, err)
+				}
 			}
 		}
 	}
