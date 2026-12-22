@@ -54,13 +54,14 @@ const (
 )
 
 type server struct {
-	store      *store
-	adminToken string
-	env        func(string) string
-	now        func() time.Time
-	client     *http.Client
-	headerWait time.Duration // maxHeaderWait, which tests shorten
-	log        *slog.Logger
+	store          *store
+	adminToken     string
+	env            func(string) string
+	now            func() time.Time
+	client         *http.Client
+	headerWait     time.Duration // maxHeaderWait, which tests shorten
+	cacheRetryWait time.Duration // geminiCacheRetryWait, which tests shorten
+	log            *slog.Logger
 
 	running   sync.WaitGroup // the calls whose use is not recorded yet
 	mu        sync.Mutex
@@ -71,7 +72,7 @@ type server struct {
 }
 
 func newServer(st *store, adminToken string, env func(string) string, now func() time.Time, log *slog.Logger) *server {
-	return &server{store: st, adminToken: adminToken, env: env, now: now, log: log, headerWait: maxHeaderWait, lists: map[string]modelList{}, refusals: map[refusalKey]int64{},
+	return &server{store: st, adminToken: adminToken, env: env, now: now, log: log, headerWait: maxHeaderWait, cacheRetryWait: geminiCacheRetryWait, lists: map[string]modelList{}, refusals: map[refusalKey]int64{},
 		cooldowns: map[string]time.Time{}, affinity: map[[32]byte]affinityEntry{},
 		// A redirect could carry the backend's credential to another host.
 		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}

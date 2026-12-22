@@ -27,7 +27,7 @@ const (
 )
 
 // geminiCacheRetryWait pauses between opportunistic Gemini implicit-cache retry attempts.
-var geminiCacheRetryWait = time.Second
+const geminiCacheRetryWait = time.Second
 
 var checkWords = [64]string{
 	"oak", "elm", "ash", "fir", "pine", "birch", "maple", "cedar",
@@ -184,8 +184,8 @@ func (s *server) checkFormat(ctx context.Context, format, asked string, to route
 	}
 	var lastIn1, lastCacheRead int64
 	for i := range attempts {
-		if i > 0 && geminiCacheRetryWait > 0 {
-			t := time.NewTimer(geminiCacheRetryWait)
+		if i > 0 {
+			t := time.NewTimer(s.cacheRetryWait)
 			select {
 			case <-ctx.Done():
 				t.Stop()
