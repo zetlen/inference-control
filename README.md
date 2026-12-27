@@ -42,6 +42,19 @@ go run .
 
 `IC_LISTEN` is the address it listens on, `127.0.0.1:8080` by default.
 
+These variables make it report its panics and unexpected errors to an error tracker that speaks Sentry's protocol,
+such as GlitchTip. Without `IC_SENTRY_DSN`, or with a malformed one, it reports nothing.
+
+| Variable | What it is |
+|---|---|
+| `IC_SENTRY_DSN` | The address of the project, `https://PUBLIC_KEY@HOST/PROJECT_NUMBER`, with `http` or `https` |
+| `IC_SENTRY_ENVIRONMENT` | The environment that events name, such as `production` |
+| `IC_SENTRY_RELEASE` | The release that events name, by default the version of the program |
+
+An event has the message of the log record, the types of the errors, the stack, the id of the call, and the names of
+the backend and the host. It leaves out the text of an error unless the gateway wrote it, because the text can quote a request. The
+log has the full text. A failure that repeats is reported once in 10 minutes.
+
 `GET /healthz` requires no credentials and makes no calls to AI backends. It pings Postgres with a
 2-second timeout and answers HTTP 200 with `ok` when reachable, or HTTP 503 with `unavailable` when
 unreachable.

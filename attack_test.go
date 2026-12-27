@@ -220,7 +220,7 @@ func TestACallThatDiesWithTheGatewayKeepsCounting(t *testing.T) {
 		join = "&"
 	}
 	gateway := exec.Command(os.Args[0], "-test.run=^TestGatewayProcess$")
-	gateway.Env = append(os.Environ(), "IC_TEST_PROCESS=1", "IC_LISTEN="+addr, "IC_ADMIN_TOKEN="+testAdmin, "IC_CREDENTIAL_FAKE=backend-secret",
+	gateway.Env = append(os.Environ(), "IC_TEST_PROCESS=1", "IC_LISTEN="+addr, "IC_ADMIN_TOKEN="+testAdmin, "IC_CREDENTIAL_FAKE=backend-secret", "IC_SENTRY_DSN=",
 		"IC_DATABASE_URL="+os.Getenv("IC_TEST_DATABASE_URL")+join+"search_path="+schema)
 	if err := gateway.Start(); err != nil {
 		t.Fatal(err)

@@ -61,7 +61,7 @@ func migrate(ctx context.Context, db *pgxpool.Pool) error {
 		return err
 	}
 	if have > len(files) {
-		return fmt.Errorf("the database is at version %d, and this program knows none above %d: run the newer program that migrated it", have, len(files))
+		return ownError(fmt.Sprintf("the database is at version %d, and this program knows none above %d: run the newer program that migrated it", have, len(files)))
 	}
 	for i, file := range files[have:] {
 		statements, err := migrations.ReadFile(file)
@@ -398,7 +398,7 @@ func slowDown(after time.Duration, format string, a ...any) error {
 func (s *store) hold(ctx context.Context, c call, now time.Time) (int64, *usd, error) {
 	// A hold below zero would make room under a limit for other calls.
 	if c.Tokens < 0 || c.Cost < 0 {
-		return 0, nil, fmt.Errorf("a call cannot hold %d tokens and $%s", c.Tokens, c.Cost)
+		return 0, nil, ownError(fmt.Sprintf("a call cannot hold %d tokens and $%s", c.Tokens, c.Cost))
 	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
