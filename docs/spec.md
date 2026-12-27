@@ -188,8 +188,12 @@ or answer text. A check call has no key.
 Prometheus format. The API serves the records of calls (`/api/calls`, `/v1/calls`) and live caller
 budget inspection (`/v1/key`, counting in-flight holds). Model responses carry
 `X-Inference-Control-Call` and `X-Inference-Control-Remaining-USD` headers so callers can see limits
-approaching without waiting for a scrape. Observability is pull-based; alarms and push notifications
+approaching without waiting for a scrape. Observability is pull-based, except that the gateway can send
+its own panics and unexpected errors to an error tracker; alarms and push notifications
 belong to a monitoring system or the calling application.
+
+A report of an error holds no text of a request or an answer, no key, credential, header or address, and
+no text of an error that could quote one. Refusals and warnings are not reported. Reporting never delays or changes a call.
 
 ## What it does not do
 

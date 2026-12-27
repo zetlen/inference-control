@@ -53,6 +53,8 @@ const (
 	maxWrite = time.Minute
 	// healthTimeout bounds how long GET /healthz waits for Postgres to answer a ping.
 	healthTimeout = 2 * time.Second
+	// healthCheckFailed is logged each time that GET /healthz cannot reach Postgres.
+	healthCheckFailed = "health check failed"
 )
 
 type server struct {
@@ -109,7 +111,7 @@ func (s *server) serveHealth(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	if err := s.store.db.Ping(ctx); err != nil {
-		s.log.Error("health check failed", "error", err)
+		s.log.Error(healthCheckFailed, "error", err)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		io.WriteString(w, "unavailable\n")
 		return
@@ -241,11 +243,11 @@ func (s *server) authorize(h http.Header, b backend) error {
 	// Only variables meant for backends are sent to one, so that control of the backends is not a way to
 	// read the administrator's token, the database's password or anything else in the environment.
 	if !strings.HasPrefix(b.CredentialEnv, credentialPrefix) {
-		return fmt.Errorf("credential_env must start with %s", credentialPrefix)
+		return ownError("credential_env must start with " + credentialPrefix)
 	}
 	secret := s.env(b.CredentialEnv)
 	if secret == "" {
-		return fmt.Errorf("the variable %s is not set", b.CredentialEnv)
+		return ownError("the variable " + b.CredentialEnv + " is not set")
 	}
 	switch b.Auth {
 	case "x-api-key":

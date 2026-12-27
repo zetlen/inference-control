@@ -3,7 +3,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -37,17 +36,26 @@ func run(args []string, out io.Writer, log *slog.Logger) error {
 		_, err := fmt.Fprintln(out, version)
 		return err
 	}
+	errs := startReporting(os.Getenv, time.Now, log)
+	defer errs.crash()
+	err := serve(log, errs)
+	errs.stop(err)
+	return err
+}
+
+// serve answers calls until the process is told to stop and the calls that are running have finished.
+func serve(log *slog.Logger, errs *reporter) error {
 	// Go's HTTP client writes here what a backend sends after the end of an answer, which can be its text.
 	stdlog.SetOutput(io.Discard)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	token := os.Getenv("IC_ADMIN_TOKEN")
 	if len(token) < 32 {
-		return errors.New("IC_ADMIN_TOKEN must be at least 32 characters")
+		return ownError("IC_ADMIN_TOKEN must be at least 32 characters")
 	}
 	db := os.Getenv("IC_DATABASE_URL")
 	if db == "" {
-		return errors.New("IC_DATABASE_URL is not set")
+		return ownError("IC_DATABASE_URL is not set")
 	}
 	addr := os.Getenv("IC_LISTEN")
 	if addr == "" {
@@ -58,13 +66,14 @@ func run(args []string, out io.Writer, log *slog.Logger) error {
 		return err
 	}
 	defer st.db.Close()
-	s := newServer(st, token, os.Getenv, time.Now, log)
+	s := newServer(st, token, os.Getenv, time.Now, errs.logger(log))
 	watchDone := make(chan struct{})
 	go func() {
 		defer close(watchDone)
+		defer errs.crash()
 		s.watchBackends(ctx, checkPoll)
 	}()
-	web := &http.Server{Addr: addr, Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second, ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelError)}
+	web := newWebServer(addr, s.handler(), log, errs)
 	failed := make(chan error, 1)
 	go func() { failed <- web.ListenAndServe() }()
 	log.Info("listening", "address", addr, "version", version)
@@ -88,4 +97,10 @@ func run(args []string, out io.Writer, log *slog.Logger) error {
 	}
 	<-watchDone
 	return err
+}
+
+// newWebServer logs with log, which does not report: net/http logs a handler's panic with its value, and errs
+// has reported the panic already.
+func newWebServer(addr string, h http.Handler, log *slog.Logger, errs *reporter) *http.Server {
+	return &http.Server{Addr: addr, Handler: errs.handler(h), ReadHeaderTimeout: 10 * time.Second, ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelError)}
 }

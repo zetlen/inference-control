@@ -18,6 +18,7 @@ func TestTheGatewayKeepsTheLogOfTheHTTPClientOut(t *testing.T) {
 	stdlog.SetOutput(&out)
 	t.Setenv("IC_ADMIN_TOKEN", strings.Repeat("a", 32))
 	t.Setenv("IC_DATABASE_URL", "")
+	t.Setenv("IC_SENTRY_DSN", "")
 	if err := run(nil, io.Discard, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "IC_DATABASE_URL") {
 		t.Fatalf("got %v", err)
 	}
