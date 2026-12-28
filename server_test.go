@@ -2734,3 +2734,19 @@ func TestTheTextOfACheckIsNotACopyOfAUsedBuilder(t *testing.T) {
 		t.Errorf("got %q", text)
 	}
 }
+
+// What comes before the last slash of a model's name does not change which model it is, so it can be anything.
+func TestTheRecordKeepsOnlyAShortNameOfTheModelAsked(t *testing.T) {
+	x := start(t, answer)
+	k := x.key(roomy)
+	for what, maker := range map[string]string{"a long name": strings.Repeat("a", 10_000), "a zero byte, which the database refuses": `\u0000`} {
+		resp, b := x.do("POST", "/v1/messages", k, strings.Replace(opus, "claude-opus-5-5", maker+"/claude-opus-5-5", 1))
+		if resp.StatusCode != 200 {
+			t.Errorf("%s: got %d %s", what, resp.StatusCode, b)
+			continue
+		}
+		if asked := x.calls()[0].ModelAsked; asked == "" || len(asked) > 200 {
+			t.Errorf("%s: recorded a name of %d bytes", what, len(asked))
+		}
+	}
+}
