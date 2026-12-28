@@ -172,48 +172,109 @@ func TestACallLargerThanItsKeyAllowsIsRefused(t *testing.T) {
 	}
 }
 
+// sendUnended sends the start of a body and never its end. The size is the one that it announces, and zero announces
+// none. It returns the status and the Retry-After header.
+func (x *setup) sendUnended(path, key, start string, size int64) (int, string) {
+	x.t.Helper()
+	body, feed := io.Pipe()
+	go io.WriteString(feed, start)
+	// The time only ends a test that fails.
+	ctx, cancel := context.WithTimeout(x.t.Context(), 5*time.Second)
+	defer cancel()
+	// The client waits for the body before it gives up.
+	context.AfterFunc(ctx, func() { feed.CloseWithError(ctx.Err()) })
+	req, err := http.NewRequestWithContext(ctx, "POST", x.url+path, body)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	req.ContentLength = size
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		x.t.Errorf("%s: %v", path, err)
+		return 0, ""
+	}
+	resp.Body.Close()
+	return resp.StatusCode, resp.Header.Get("Retry-After")
+}
+
 func TestABodyThatIsTooLargeOrStallsIsNotWaitedFor(t *testing.T) {
 	x, _ := startWithGoogle(t, answer)
-	// send starts a body and never ends it. The size is the one that it announces, and zero announces none.
-	send := func(path, key, start string, size int64) int {
-		t.Helper()
-		body, feed := io.Pipe()
-		go io.WriteString(feed, start)
-		// The time only ends a test that fails.
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		// The client waits for the body before it gives up.
-		context.AfterFunc(ctx, func() { feed.CloseWithError(ctx.Err()) })
-		req, err := http.NewRequestWithContext(ctx, "POST", x.url+path, body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.ContentLength = size
-		req.Header.Set("Authorization", "Bearer "+key)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Errorf("%s: %v", path, err)
-			return 0
-		}
-		resp.Body.Close()
-		return resp.StatusCode
-	}
 	small, roomy := restrictedKey(x, "max-request-bytes 10"), x.key(roomy)
 	for _, path := range []string{pathMessages, pathGemini} {
-		if status := send(path, small, "{          ", 0); status != 403 {
+		if status, _ := x.sendUnended(path, small, "{          ", 0); status != 403 {
 			t.Errorf("%s: a body past the key's max-request-bytes got %d, want 403", path, status)
 		}
-		if status := send(path, small, "", 11); status != 403 {
+		if status, _ := x.sendUnended(path, small, "", 11); status != 403 {
 			t.Errorf("%s: a body that announces too many bytes and sends none got %d, want 403", path, status)
 		}
-		if status := send(path, roomy, "", maxBody+1); status != 400 {
+		if status, _ := x.sendUnended(path, roomy, "", maxBody+1); status != 400 {
 			t.Errorf("%s: a body that announces more than any key can send got %d, want 400", path, status)
 		}
 	}
 	x.s.bodyWait = time.Nanosecond
 	for _, path := range []string{pathMessages, pathGemini} {
-		if status := send(path, roomy, "{", 0); status != 400 {
+		if status, _ := x.sendUnended(path, roomy, "{", 0); status != 400 {
 			t.Errorf("%s: a body that stalls got %d, want 400", path, status)
+		}
+	}
+}
+
+func TestTheBodiesOfRunningCallsHaveABoundTogether(t *testing.T) {
+	arrived, answers := make(chan struct{}), make(chan struct{})
+	x, _ := startWithGoogle(t, func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		<-answers
+		answer(w, r)
+	})
+	keys := make([]string, 5)
+	for i := range keys {
+		keys[i] = x.key(fmt.Sprintf(`{"name":"key %d","limits":[{"period":"month","usd":100}]}`, i))
+	}
+	x.s.maxBodies = keysThatFillBodies * int64(len(opus)+10) // room for one of these calls for each of four keys
+	statuses := make(chan int, 4)
+	run := func(k string) {
+		go func() {
+			resp, _ := x.do("POST", pathMessages, k, opus)
+			statuses <- resp.StatusCode
+		}()
+		<-arrived
+	}
+	// These bodies never end, so an answer also shows that the gateway does not wait for the rest.
+	refused := func(k, start string, want int) {
+		t.Helper()
+		for _, path := range []string{pathMessages, pathGemini, pathCount} {
+			if status, retry := x.sendUnended(path, k, start, 0); status != want || retry == "" {
+				t.Errorf("%s: a call that does not fit got %d and Retry-After %q, want %d and a time", path, status, retry, want)
+			}
+		}
+	}
+	run(keys[0])
+	refused(keys[0], "{          ", 429)
+	// The first key has used its share, and the others still have theirs.
+	for _, k := range keys[1:4] {
+		run(k)
+	}
+	refused(keys[4], "{"+strings.Repeat(" ", 60), 503)
+	close(answers)
+	for range 4 {
+		if status := <-statuses; status != 200 {
+			t.Errorf("a call that fits got %d", status)
+		}
+	}
+	// The gateway forgets a body a moment after the caller has the answer.
+	go func() {
+		for range arrived {
+		}
+	}()
+	defer close(arrived)
+	for _, k := range []string{keys[0], keys[4]} {
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(time.Millisecond) {
+			if resp, b := x.do("POST", pathMessages, k, opus); resp.StatusCode == 200 {
+				break
+			} else if resp.StatusCode != 429 && resp.StatusCode != 503 || time.Now().After(deadline) {
+				t.Fatalf("a call after the others ended got %d %s", resp.StatusCode, b)
+			}
 		}
 	}
 }

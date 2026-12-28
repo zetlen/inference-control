@@ -160,7 +160,9 @@ The gateway holds each key to its limits:
 - **What reading a call costs** is bounded. A body is refused before it is parsed when it is larger than 64 MiB
   or the key's `max-request-bytes`, has more than 500,000 commas, arrays and objects, has arrays and objects more than 64 deep, or
   has so much text so deep that reading it at every level would take long. No more of it is read into memory than
-  those sizes allow, and it has 5 minutes to arrive.
+  those sizes allow, and it has 5 minutes to arrive. The bodies of all running calls can have 256 MiB together, and a
+  call that does not fit is refused until another ends. One key can have a quarter of that, because a body is read
+  before the other limits of its key are checked, and otherwise one key could shut out the rest at no cost.
 - **What reading an answer costs** is bounded too. The gateway keeps at most 64 MiB of an answer that it has not
   read the usage of: a line of a stream, or a whole answer that is not streamed. A longer one still reaches the
   caller, and the call counts the most it could have used.

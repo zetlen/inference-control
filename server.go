@@ -44,6 +44,12 @@ var formatPaths = map[string]string{
 
 const (
 	maxBody = 64 << 20
+	// maxBodies is the most bytes that the bodies of all running calls may have together. A body stays in memory
+	// until its call ends, so without this the callers could use up the memory of the server.
+	maxBodies = keysThatFillBodies * maxBody
+	// keysThatFillBodies is how many keys it takes to use all of maxBodies. Each can have an equal part of it, so that
+	// one key cannot shut out the others. A body is read before the other limits of its key are checked.
+	keysThatFillBodies = 4
 	// maxCall ends a call whose backend never finishes, and then the call counts the most it could use.
 	maxCall = 30 * time.Minute
 	// maxHeaderWait is how long a backend may take to send the headers of a streamed answer before the call
@@ -69,10 +75,13 @@ type server struct {
 	headerWait     time.Duration // maxHeaderWait, which tests shorten
 	bodyWait       time.Duration // maxBodyWait, which tests shorten
 	cacheRetryWait time.Duration // geminiCacheRetryWait, which tests shorten
+	maxBodies      int64         // maxBodies, which tests lower
 	log            *slog.Logger
 
 	running   sync.WaitGroup // the calls whose use is not recorded yet
 	mu        sync.Mutex
+	bodies    int64           // the bytes of all the bodies in memory
+	keyBodies map[int64]int64 // the same for each key that has any
 	lists     map[string]modelList
 	refusals  map[refusalKey]int64
 	cooldowns map[string]time.Time
@@ -80,7 +89,7 @@ type server struct {
 }
 
 func newServer(st *store, adminToken string, env func(string) string, now func() time.Time, log *slog.Logger) *server {
-	return &server{store: st, adminToken: adminToken, env: env, now: now, log: log, headerWait: maxHeaderWait, bodyWait: maxBodyWait, cacheRetryWait: geminiCacheRetryWait, lists: map[string]modelList{}, refusals: map[refusalKey]int64{},
+	return &server{store: st, adminToken: adminToken, env: env, now: now, log: log, headerWait: maxHeaderWait, bodyWait: maxBodyWait, cacheRetryWait: geminiCacheRetryWait, maxBodies: maxBodies, keyBodies: map[int64]int64{}, lists: map[string]modelList{}, refusals: map[refusalKey]int64{},
 		cooldowns: map[string]time.Time{}, affinity: map[[32]byte]affinityEntry{},
 		// A redirect could carry the backend's credential to another host.
 		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
@@ -305,8 +314,45 @@ func allowQuery(query string) error {
 	return nil
 }
 
-// readBody reads the body of a call, and no more of it than the key may send.
-func (s *server) readBody(w http.ResponseWriter, r *http.Request, k key) ([]byte, error) {
+// addBody counts n more bytes of bodies for the key, or fewer when n is negative, and refuses what does not fit.
+func (s *server) addBody(key, n int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.bodies += n
+	s.keyBodies[key] += n
+	if s.keyBodies[key] == 0 {
+		delete(s.keyBodies, key)
+	}
+	if most := s.maxBodies / keysThatFillBodies; s.keyBodies[key] > most {
+		return slowDown(retryInFlight, "The running calls of this key have more than %d bytes together. Try again when one has ended.", most)
+	}
+	if s.bodies > s.maxBodies {
+		return tooFast{refusal{http.StatusServiceUnavailable, "overloaded_error", "The gateway has too many large requests in memory. Try again when one has ended."}, retryInFlight}
+	}
+	return nil
+}
+
+// countedBody adds what is read to the bytes of bodies in memory. It counts what has arrived and not what the
+// caller announced, so that a caller cannot take up room without sending anything.
+type countedBody struct {
+	io.Reader
+	s    *server
+	key  int64
+	read int64
+}
+
+func (b *countedBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	b.read += int64(n)
+	if full := b.s.addBody(b.key, int64(n)); full != nil {
+		return n, full
+	}
+	return n, err
+}
+
+// readBody reads the body of a call, and no more of it than the key may send. The caller of readBody calls done
+// when the body is no longer needed, also after an error.
+func (s *server) readBody(w http.ResponseWriter, r *http.Request, k key) (body []byte, done func(), err error) {
 	limit := int64(maxBody)
 	tooLarge := bad("The body has more than %d bytes.", limit)
 	if most := k.Restrictions.MaxRequestBytes; most != nil && *most < limit {
@@ -315,23 +361,29 @@ func (s *server) readBody(w http.ResponseWriter, r *http.Request, k key) ([]byte
 	}
 	if r.ContentLength > limit {
 		w.Header().Set("Connection", "close") // so that net/http does not wait for the body
-		return nil, tooLarge
+		return nil, func() {}, tooLarge
 	}
 	conn := http.NewResponseController(w)
 	conn.SetReadDeadline(time.Now().Add(s.bodyWait))
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	counted := &countedBody{Reader: http.MaxBytesReader(w, r.Body, limit), s: s, key: k.ID}
+	done = func() { s.addBody(k.ID, -counted.read) }
+	body, err = io.ReadAll(counted)
 	// After an error the deadline stays, because net/http can read what is left of the body before it answers.
 	var tooMany *http.MaxBytesError
+	var full tooFast
 	switch {
+	case errors.As(err, &full):
+		w.Header().Set("Connection", "close") // so that net/http does not wait for the rest of the body
+		return nil, done, err
 	case errors.As(err, &tooMany):
-		return nil, tooLarge
+		return nil, done, tooLarge
 	case errors.Is(err, os.ErrDeadlineExceeded):
-		return nil, bad("The body did not arrive within %s.", s.bodyWait)
+		return nil, done, bad("The body did not arrive within %s.", s.bodyWait)
 	case err != nil:
-		return nil, bad("Cannot read the body: %v", err)
+		return nil, done, bad("Cannot read the body: %v", err)
 	}
 	conn.SetReadDeadline(time.Time{})
-	return body, readable(body)
+	return body, done, readable(body)
 }
 
 func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string) {
@@ -348,7 +400,8 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		s.refuse(w, k.Name, refusal{415, "invalid_request_error", "Send the body without " + e + " compression."})
 		return
 	}
-	body, err := s.readBody(w, r, k)
+	body, done, err := s.readBody(w, r, k)
+	defer done()
 	if err != nil {
 		s.refuse(w, k.Name, err)
 		return
@@ -979,7 +1032,8 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 		s.refuseGemini(w, k.Name, refusal{415, "invalid_request_error", "Send the body without " + e + " compression."})
 		return
 	}
-	body, err := s.readBody(w, r, k)
+	body, done, err := s.readBody(w, r, k)
+	defer done()
 	if err != nil {
 		s.refuseGemini(w, k.Name, err)
 		return

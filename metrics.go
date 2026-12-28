@@ -32,6 +32,8 @@ func refusalReason(kind string) string {
 		return "invalid_request"
 	case "not_found_error":
 		return "not_found"
+	case "overloaded_error":
+		return "overloaded"
 	default:
 		return "backend_error"
 	}
