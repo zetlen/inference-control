@@ -617,7 +617,7 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 	if canFallback && r.Context().Err() == nil && (retryable || resp.StatusCode == 400 || resp.StatusCode == 403) {
 		var rerr error
 		prefix, rerr = io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
-		if retryable || isOutOfCreditBody(prefix[:min(len(prefix), peekErrorBytes)]) {
+		if retryable || isOutOfCreditBody(prefix) {
 			read.Write(prefix)
 			o := result(rerr != nil)
 			o.retryable, o.retryAfter = true, resp.Header.Get("Retry-After")

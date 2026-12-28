@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -19,7 +18,6 @@ const (
 	maxRetryAfter      = 5 * time.Minute
 	affinityTTL        = time.Hour
 	maxAffinityEntries = 10_000
-	peekErrorBytes     = 4096    // how much of an error is searched for the words of a backend out of credit
 	maxErrorBody       = 1 << 20 // how much of an error is kept, to count its use and to pass it on
 )
 
@@ -264,20 +262,27 @@ func isRetryableStatus(status int) bool {
 	}
 }
 
+// isOutOfCreditBody reports whether an error says that the backend's account has no credit left. An error can
+// quote the request, so words in the middle of its message must not count: a caller could put the backend in a
+// cooldown for every key with them.
 func isOutOfCreditBody(body []byte) bool {
-	lower := bytes.ToLower(body)
-	for _, needle := range [][]byte{
-		[]byte("credit balance is too low"),
-		[]byte("insufficient_quota"),
-		[]byte("out of credits"),
-		[]byte("exceeded your current quota"),
-		[]byte("billing_hard_limit_reached"),
-	} {
-		if bytes.Contains(lower, needle) {
+	var e struct {
+		Error struct {
+			Type    json.RawMessage `json:"type"`
+			Code    json.RawMessage `json:"code"` // a number on some backends
+			Message string          `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &e) != nil {
+		return false
+	}
+	for _, kind := range []string{text(e.Error.Type), text(e.Error.Code)} {
+		if kind == "insufficient_quota" || kind == "billing_hard_limit_reached" {
 			return true
 		}
 	}
-	return false
+	// Anthropic gives this error the type of any other bad request.
+	return strings.HasPrefix(strings.ToLower(e.Error.Message), "your credit balance is too low")
 }
 
 func splitBackendPrefix(all []backend, ref string) (backendName, model string, ok bool) {

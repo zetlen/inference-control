@@ -277,6 +277,9 @@ func TestFallbackErrorClassificationAndBudgetRefusal(t *testing.T) {
 		{400, `{"error":{"message":"invalid parameter"}}`},
 		{404, `{"error":{"message":"not found"}}`},
 		{413, `{"error":{"message":"payload too large"}}`},
+		// An error can quote the request, and a caller must not be able to put the backend in a cooldown with it.
+		{400, `{"error":{"type":"invalid_request_error","message":"messages.0.role: unexpected value 'insufficient_quota'"}}`},
+		{400, `{"error":{"code":400,"message":"messages.0.role: unexpected value 'your credit balance is too low'"}}`},
 	} {
 		s.reset()
 		primaryStatus, primaryBody = tc.status, tc.body
@@ -287,19 +290,25 @@ func TestFallbackErrorClassificationAndBudgetRefusal(t *testing.T) {
 	}
 
 	// Out-of-credit 400 DOES trigger fallback.
-	s.reset()
-	primaryStatus, primaryBody = 400, `{"error":{"message":"Your credit balance is too low to access the Anthropic API."}}`
-	resp, body := x.do("POST", "/v1/messages", k, opus)
-	if resp.StatusCode != 200 || resp.Header.Get("X-Inference-Backend") != "openrouter" {
-		t.Fatalf("out-of-credit 400: got %d backend=%q body=%s", resp.StatusCode, resp.Header.Get("X-Inference-Backend"), body)
+	for _, primaryBody = range []string{
+		`{"error":{"message":"Your credit balance is too low to access the Anthropic API."}}`,
+		`{"error":{"code":"billing_hard_limit_reached","message":"Billing hard limit has been reached"}}`,
+		`{"error":{"type":"insufficient_quota","code":null}}`,
+	} {
+		p.reset()
+		primaryStatus = 400
+		resp, body := x.do("POST", "/v1/messages", k, opus)
+		if resp.StatusCode != 200 || resp.Header.Get("X-Inference-Backend") != "openrouter" || len(p.recorded()) != 1 {
+			t.Fatalf("%s: got %d backend=%q primaryCalls=%d body=%s", primaryBody, resp.StatusCode, resp.Header.Get("X-Inference-Backend"), len(p.recorded()), body)
+		}
+		x.pass(time.Minute) // the cooldown ends
 	}
 
 	// Primary 402 caller budget refusal does NOT trigger fallback.
 	p.reset()
 	s.reset()
-	x.pass(time.Minute)
 	tiny := x.key(`{"name":"tiny","limits":[{"period":"total","usd":0.000001}]}`)
-	resp, body = x.do("POST", "/v1/messages", tiny, opus)
+	resp, body := x.do("POST", "/v1/messages", tiny, opus)
 	if resp.StatusCode != 402 || len(p.recorded()) != 0 || len(s.recorded()) != 0 {
 		t.Fatalf("caller 402: got %d primary=%d secondary=%d body=%s", resp.StatusCode, len(p.recorded()), len(s.recorded()), body)
 	}
