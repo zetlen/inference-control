@@ -403,7 +403,8 @@ a call that executes more than 5 search queries can overshoot the hold until it 
 held as one image plus byte size rather than Google's 1,000-page maximum, so a multi-page
 PDF can overshoot the hold until it settles. `countTokens` is free and holds nothing, but it needs a valid key
 and an allowed model, counts as a call for limits on `calls` and for `max-in-flight`, and is recorded with no tokens and
-no cost. Calls whose cost is estimated (including all Anthropic and Gemini calls) are marked with
+no cost. A call that OpenRouter makes with your own key at a provider counts OpenRouter's fee and the provider's charge, or an
+estimate when OpenRouter does not report the charge. Calls whose cost is estimated (including all Anthropic and Gemini calls) are marked with
 `cost_estimated: true` and their `cost_source` in `GET /api/calls`.
 
 ## Test it against real backends

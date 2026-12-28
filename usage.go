@@ -139,6 +139,25 @@ type rawUsage struct {
 	// OpenRouter adds this to both OpenAI formats. It is read apart from the rest, so that a count in a
 	// form this program does not know leaves the tokens and the cost readable.
 	ToolDetails json.RawMessage `json:"server_tool_use_details"`
+
+	// OpenRouter says with these what the owner's own key at the provider was charged, which cost leaves out.
+	OwnKey      json.RawMessage `json:"is_byok"`
+	CostDetails json.RawMessage `json:"cost_details"`
+}
+
+// providerCharge is what the provider charged the owner's own key. Zero means that the backend does not say. A model
+// that is free also costs nothing when its price is applied to the tokens.
+func (u rawUsage) providerCharge() (usd, error) {
+	var d struct {
+		Charge json.Number `json:"upstream_inference_cost"`
+	}
+	if isNullRaw(u.CostDetails) {
+		return 0, nil
+	}
+	if err := json.Unmarshal(u.CostDetails, &d); err != nil || d.Charge == "" {
+		return 0, err
+	}
+	return parseUSD(d.Charge.String())
 }
 
 type rawIteration struct {
@@ -221,6 +240,12 @@ func (dst *rawUsage) merge(next rawUsage) {
 	}
 	if !isNullRaw(next.ToolDetails) {
 		dst.ToolDetails = next.ToolDetails
+	}
+	if !isNullRaw(next.OwnKey) {
+		dst.OwnKey = next.OwnKey
+	}
+	if !isNullRaw(next.CostDetails) {
+		dst.CostDetails = next.CostDetails
 	}
 }
 
@@ -399,6 +424,15 @@ func (r *reader) done() reported {
 			return *g
 		}
 		g.cost, g.hasCost = c, true
+		if string(bytes.TrimSpace(u.OwnKey)) == "true" {
+			charge, err := u.providerCharge()
+			if err != nil {
+				g.corruptUsage, g.hasUsage, g.hasCost = true, false, false
+				return *g
+			}
+			// Without the charge the cost is unknown, and is estimated from the tokens.
+			g.cost, g.hasCost = addUSD(c, charge), charge > 0
+		}
 	}
 	return *g
 }
