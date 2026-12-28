@@ -407,7 +407,7 @@ func (s *server) serveCandidates(w http.ResponseWriter, r *http.Request, k key, 
 		if q.hasFallbacks && to.backend.Estimate != nil {
 			dearest = maxDearest(dearest, to.backend.Estimate.dearest(most.promptTokens()))
 		}
-		c := call{KeyID: &kid, Format: format, ModelAsked: q.model, ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: most.total(), Cost: dearest.cost(most)}
+		c := call{KeyID: &kid, Format: format, ModelAsked: label(q.model), ModelSent: to.model, Backend: to.backend.Name, Program: program(r), Tokens: most.total(), Cost: dearest.cost(most)}
 		var remainingUSD *usd
 		var err error
 		if c.ID, remainingUSD, err = s.store.hold(r.Context(), c, s.now()); err != nil {
