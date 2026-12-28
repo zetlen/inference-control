@@ -869,3 +869,39 @@ func TestOnlyAStreamedCallHasABoundOnItsHeaders(t *testing.T) {
 		}
 	}
 }
+
+func TestAConversationIsKnownByItsFirstMessageWithoutTheCacheMarkers(t *testing.T) {
+	key := func(messages string) [32]byte {
+		t.Helper()
+		q, err := readRequest(formatAnthropic, []byte(`{"model":"m","max_tokens":1,"messages":`+messages+`}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		k, _, _ := conversationKey(1, formatAnthropic, q.model, q.fields)
+		return k
+	}
+	first := key(`[{"role":"user","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}]`)
+	for _, same := range []string{
+		`[{"role":"user","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]},{"role":"assistant","content":"hi"}]`,
+		`[{"role":"user","content":[{"type":"text","text":"one"},{"type":"text","text":"two","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]`,
+		`[{"role":"user","content":[{"cache_control":null,"type":"text","text":"one"},{"type":"text","text":"two"}],"cache_control":[1,{"a":2}]}]`,
+		`[ { "role" : "user", "content":[{"type":"text","text":"one"},{"type":"text", "text":"two"}] } ]`,
+	} {
+		if key(same) != first {
+			t.Errorf("another conversation: %s", same)
+		}
+	}
+	for _, other := range []string{
+		`[{"role":"user","content":[{"type":"text","text":"one"},{"type":"text","text":"cache_control"}]}]`,
+		`[{"role":"user","content":[{"type":"text","text":"one"}]}]`,
+		`[{"role":"user","content":[{"type":"text","text":"one"},"type","text","text","two"]}]`,
+		`[{"role":"user","content":[[{"type":"text","text":"one"},{"type":"text","text":"two"}]]}]`,
+	} {
+		if key(other) == first {
+			t.Errorf("the same conversation: %s", other)
+		}
+	}
+	if key(`[{"role":"user","content":["cache_control","a"]}]`) == key(`[{"role":"user","content":["cache_control","b"]}]`) {
+		t.Error("a text that is cache_control hides the text after it")
+	}
+}

@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"hash"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -109,33 +111,36 @@ func writeHashPart(h hash.Hash, b []byte) {
 	h.Write(b)
 }
 
-// withoutCacheMarkers drops every cache_control from a part of a conversation before it is hashed. A
-// caller moves its marker to the newest message on each turn, and the turns must still hash the same.
-func withoutCacheMarkers(part []byte) []byte {
-	var v any
-	if json.Unmarshal(part, &v) != nil {
-		return part
-	}
-	var strip func(any)
-	strip = func(v any) {
-		switch v := v.(type) {
-		case map[string]any:
-			delete(v, "cache_control")
-			for _, x := range v {
-				strip(x)
+// hashPart hashes a part of a conversation without its spaces and without every cache_control. A caller moves its
+// marker to the newest message on each turn, and the turns must still hash the same. It reads the part one token at
+// a time, because a part can be most of a body of 64 MiB.
+func hashPart(part []byte) [32]byte {
+	h := sha256.New()
+	dec := jsonIn(part)
+	for {
+		switch k := dec.PeekKind(); k {
+		case '{', '}', '[', ']':
+			dec.ReadToken()
+			h.Write([]byte{byte(k)})
+		case jsontext.KindInvalid:
+			if _, err := dec.ReadToken(); err != io.EOF {
+				return sha256.Sum256(part) // it is not JSON, such as a prompt_cache_key
 			}
-		case []any:
-			for _, x := range v {
-				strip(x)
+			return [32]byte(h.Sum(nil))
+		default:
+			v, err := dec.ReadValue()
+			if err != nil {
+				return sha256.Sum256(part)
 			}
+			in, read := dec.StackIndex(dec.StackDepth())
+			if isName := in == '{' && read%2 == 1; isName && string(v) == `"cache_control"` {
+				dec.SkipValue()
+				continue
+			}
+			h.Write(v)
+			h.Write([]byte{'\n'}) // JSON has no bare newline inside a value, so this ends one
 		}
 	}
-	strip(v)
-	b, err := json.Marshal(v)
-	if err != nil {
-		return part
-	}
-	return b
 }
 
 func isSystemOrDeveloper(raw json.RawMessage) bool {
@@ -247,7 +252,8 @@ func conversationKey(keyID int64, format, asked string, fields map[string]field)
 	writeHashPart(h, []byte(format))
 	writeHashPart(h, []byte(asked))
 	for _, p := range parts {
-		writeHashPart(h, withoutCacheMarkers(p))
+		part := hashPart(p)
+		h.Write(part[:])
 	}
 	h.Sum(sum[:0])
 	return sum, true, isContinuation

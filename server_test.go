@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -600,6 +601,42 @@ func answer(w http.ResponseWriter, r *http.Request) {
 }
 
 const roomy = `{"name":"roomy","limits":[{"period":"month","usd":100}]}`
+
+// This test is not parallel, so no other one allocates while it measures.
+func TestReadingALargeRequestTakesLittleMemory(t *testing.T) {
+	words := strings.Repeat("word ", 1<<20)
+	for _, c := range []struct{ format, body string }{
+		{formatAnthropic, `{"model":"m","max_tokens":1,"messages":[{"role":"user","content":"` + words + `"}]}`},
+		{formatAnthropic, `{"model":"m","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"` + words + `"}]}]}`},
+		{formatResponses, `{"model":"m","max_output_tokens":1,"input":[{"role":"user","content":[{"type":"input_text","text":"` + words + `"}]}]}`},
+		{formatChat, `{"model":"m","max_tokens":1,"messages":[{"role":"system","content":"` + words + `"},{"role":"user","content":"hi"}]}`},
+		{formatGemini, `{"generationConfig":{"maxOutputTokens":1},"contents":[{"parts":[{"text":"` + words + `"}]}]}`},
+	} {
+		body := []byte(c.body)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		q, err := readRequest(c.format, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, _ := conversationKey(1, c.format, q.model, q.fields); !ok {
+			t.Errorf("%s: the request has no conversation", c.format)
+		}
+		runtime.ReadMemStats(&after)
+		if used := after.TotalAlloc - before.TotalAlloc; used > uint64(len(body)/10) {
+			t.Errorf("%s: reading %d bytes took %d bytes of memory", c.format, len(body), used)
+		}
+	}
+}
+
+func TestABodyThatIsNotJSONIsRefusedWithoutQuotingIt(t *testing.T) {
+	for _, body := range []string{`{"model":"m","secret":{"a":tru}}`, `{"model":"m","secret":[1,2`, `{"model":"m" "secret":1}`, `{"model":"m","secret":[1}`, `{"model":"m","secret"`} {
+		_, err := readRequest(formatAnthropic, []byte(body))
+		if err == nil || !strings.Contains(err.Error(), "not valid JSON after byte") || strings.Contains(err.Error(), "secret") {
+			t.Errorf("%s: got %v", body, err)
+		}
+	}
+}
 
 func TestABodyWithAnotherModelIsNotCopiedAndCanBeSentAgain(t *testing.T) {
 	body := []byte(opus)
