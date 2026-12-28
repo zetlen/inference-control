@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -49,6 +50,8 @@ const (
 	// is abandoned. It is minutes long because a local server may read the whole prompt before it sends them.
 	// A plain answer sends its headers when it is complete, so only maxCall bounds it.
 	maxHeaderWait = 5 * time.Minute
+	// maxBodyWait is how long a caller may take to send the body, which is kept in memory until the call ends.
+	maxBodyWait = 5 * time.Minute
 	// maxWrite is how long a caller may take to accept a piece of the answer.
 	maxWrite = time.Minute
 	// healthTimeout bounds how long GET /healthz waits for Postgres to answer a ping.
@@ -64,6 +67,7 @@ type server struct {
 	now            func() time.Time
 	client         *http.Client
 	headerWait     time.Duration // maxHeaderWait, which tests shorten
+	bodyWait       time.Duration // maxBodyWait, which tests shorten
 	cacheRetryWait time.Duration // geminiCacheRetryWait, which tests shorten
 	log            *slog.Logger
 
@@ -76,7 +80,7 @@ type server struct {
 }
 
 func newServer(st *store, adminToken string, env func(string) string, now func() time.Time, log *slog.Logger) *server {
-	return &server{store: st, adminToken: adminToken, env: env, now: now, log: log, headerWait: maxHeaderWait, cacheRetryWait: geminiCacheRetryWait, lists: map[string]modelList{}, refusals: map[refusalKey]int64{},
+	return &server{store: st, adminToken: adminToken, env: env, now: now, log: log, headerWait: maxHeaderWait, bodyWait: maxBodyWait, cacheRetryWait: geminiCacheRetryWait, lists: map[string]modelList{}, refusals: map[refusalKey]int64{},
 		cooldowns: map[string]time.Time{}, affinity: map[[32]byte]affinityEntry{},
 		// A redirect could carry the backend's credential to another host.
 		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
@@ -293,6 +297,35 @@ func allowQuery(query string) error {
 	return nil
 }
 
+// readBody reads the body of a call, and no more of it than the key may send.
+func (s *server) readBody(w http.ResponseWriter, r *http.Request, k key) ([]byte, error) {
+	limit := int64(maxBody)
+	tooLarge := bad("The body has more than %d bytes.", limit)
+	if most := k.Restrictions.MaxRequestBytes; most != nil && *most < limit {
+		limit = *most
+		tooLarge = forbidden("This request has more bytes than this key's max-request-bytes of %d.", limit)
+	}
+	if r.ContentLength > limit {
+		w.Header().Set("Connection", "close") // so that net/http does not wait for the body
+		return nil, tooLarge
+	}
+	conn := http.NewResponseController(w)
+	conn.SetReadDeadline(time.Now().Add(s.bodyWait))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	// After an error the deadline stays, because net/http can read what is left of the body before it answers.
+	var tooMany *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooMany):
+		return nil, tooLarge
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return nil, bad("The body did not arrive within %s.", s.bodyWait)
+	case err != nil:
+		return nil, bad("Cannot read the body: %v", err)
+	}
+	conn.SetReadDeadline(time.Time{})
+	return body, readable(body)
+}
+
 func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string) {
 	k, err := s.caller(r)
 	if err != nil {
@@ -307,12 +340,8 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, format string
 		s.refuse(w, k.Name, refusal{415, "invalid_request_error", "Send the body without " + e + " compression."})
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	body, err := s.readBody(w, r, k)
 	if err != nil {
-		s.refuse(w, k.Name, refusal{400, "invalid_request_error", "Cannot read the body: " + err.Error()})
-		return
-	}
-	if err := k.Restrictions.allowBytes(body); err != nil {
 		s.refuse(w, k.Name, err)
 		return
 	}
@@ -949,12 +978,8 @@ func (s *server) serveGemini(w http.ResponseWriter, r *http.Request) {
 		s.refuseGemini(w, k.Name, refusal{415, "invalid_request_error", "Send the body without " + e + " compression."})
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	body, err := s.readBody(w, r, k)
 	if err != nil {
-		s.refuseGemini(w, k.Name, refusal{400, "invalid_request_error", "Cannot read the body: " + err.Error()})
-		return
-	}
-	if err := k.Restrictions.allowBytes(body); err != nil {
 		s.refuseGemini(w, k.Name, err)
 		return
 	}

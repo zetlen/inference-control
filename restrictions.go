@@ -22,15 +22,6 @@ func forbidden(format string, a ...any) error {
 	return refusal{403, "permission_error", fmt.Sprintf(format, a...)}
 }
 
-// allowBytes checks a body before anything parses it, because what parsing costs grows with its size and
-// its depth.
-func (r restrictions) allowBytes(body []byte) error {
-	if r.MaxRequestBytes != nil && int64(len(body)) > *r.MaxRequestBytes {
-		return forbidden("This request has %d bytes, and this key's max-request-bytes is %d.", len(body), *r.MaxRequestBytes)
-	}
-	return readable(body)
-}
-
 // allowOutput checks the longest answer that a call allows, with everything that adds another answer to it.
 func (r restrictions) allowOutput(format string, q request) error {
 	if r.MaxOutputTokens == nil || format == formatEmbeddings {

@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -166,6 +168,52 @@ func TestACallLargerThanItsKeyAllowsIsRefused(t *testing.T) {
 	} {
 		if resp, b := x.do("POST", c.path, c.key, c.body); resp.StatusCode != c.want {
 			t.Errorf("%s: got %d %s, want %d", c.what, resp.StatusCode, b, c.want)
+		}
+	}
+}
+
+func TestABodyThatIsTooLargeOrStallsIsNotWaitedFor(t *testing.T) {
+	x, _ := startWithGoogle(t, answer)
+	// send starts a body and never ends it. The size is the one that it announces, and zero announces none.
+	send := func(path, key, start string, size int64) int {
+		t.Helper()
+		body, feed := io.Pipe()
+		go io.WriteString(feed, start)
+		// The time only ends a test that fails.
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		// The client waits for the body before it gives up.
+		context.AfterFunc(ctx, func() { feed.CloseWithError(ctx.Err()) })
+		req, err := http.NewRequestWithContext(ctx, "POST", x.url+path, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.ContentLength = size
+		req.Header.Set("Authorization", "Bearer "+key)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Errorf("%s: %v", path, err)
+			return 0
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	small, roomy := restrictedKey(x, "max-request-bytes 10"), x.key(roomy)
+	for _, path := range []string{pathMessages, pathGemini} {
+		if status := send(path, small, "{          ", 0); status != 403 {
+			t.Errorf("%s: a body past the key's max-request-bytes got %d, want 403", path, status)
+		}
+		if status := send(path, small, "", 11); status != 403 {
+			t.Errorf("%s: a body that announces too many bytes and sends none got %d, want 403", path, status)
+		}
+		if status := send(path, roomy, "", maxBody+1); status != 400 {
+			t.Errorf("%s: a body that announces more than any key can send got %d, want 400", path, status)
+		}
+	}
+	x.s.bodyWait = time.Nanosecond
+	for _, path := range []string{pathMessages, pathGemini} {
+		if status := send(path, roomy, "{", 0); status != 400 {
+			t.Errorf("%s: a body that stalls got %d, want 400", path, status)
 		}
 	}
 }
