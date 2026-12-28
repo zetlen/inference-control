@@ -315,7 +315,7 @@ as calls end, so a scrape does not take longer as the records of calls pile up.
 | `inference_control_calls_total` | counter | `backend`, `format`, `key`, `status` | Settled calls from Postgres (`key=""` for backend check calls) |
 | `inference_control_tokens_total` | counter | `backend`, `format`, `key`, `kind` | Settled tokens by `kind` (`input`, `cache_read`, `cache_write`, `cache_write_1h`, `output`) |
 | `inference_control_cost_usd_total` | counter | `backend`, `format`, `key`, `estimated` | Settled cost in USD, split by whether the cost is estimated (`true` or `false`) |
-| `inference_control_refusals_total` | counter | `key`, `reason` | In-memory count of gateway refusals (`budget`, `rate_limit`, `auth`, `permission`, `invalid_request`, `not_found`, `backend_error`) |
+| `inference_control_refusals_total` | counter | `key`, `reason` | In-memory count of gateway refusals (`budget`, `rate_limit`, `auth`, `permission`, `invalid_request`, `not_found`, `overloaded`, `backend_error`) |
 | `inference_control_backend_check_ok` | gauge | `backend` | `1` when the latest backend check succeeded, `0` when it failed |
 | `inference_control_backend_check_timestamp_seconds` | gauge | `backend` | Unix timestamp in seconds of the latest backend check |
 
@@ -332,7 +332,8 @@ in `~/.gemini/antigravity-cli/settings.json`, `GOOGLE_GEMINI_BASE_URL=http://loc
 
 A body is refused with a 400 when it has more than 500,000 commas, arrays and objects, has arrays and objects more than 64 deep (the outer
 object included), or holds tens of megabytes of text more than 10 deep. So is one that takes more than 5 minutes to
-arrive.
+arrive. The bodies of all running calls can have 256 MiB together, and those of one key 64 MiB. A call that does not fit is
+refused with a `Retry-After` header, and a 429 when its key has no room or a 503 when the gateway has none.
 
 A model can be named as its maker does, `claude-opus-5-5`, or with its backend,
 `anthropic/claude-opus-5-5` or `openrouter/claude-opus-5-5`. `GET /v1/models` lists the ones the key may
