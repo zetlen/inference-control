@@ -205,7 +205,6 @@ type request struct {
 	inferenceGeo   string
 	geminiSearch   bool
 	wantsImageOut  bool
-	wantsAudioOut  bool
 	hasFallbacks   bool              // request asked for server-side fallback models
 	fallbacks      []requestFallback // each fallback, which is billed on top of the answer it replaces
 	compacts       bool              // Claude can sum up the conversation first, which is an answer of its own
