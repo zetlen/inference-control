@@ -271,6 +271,14 @@ var forwardedHeaders = []string{"Content-Type", "Accept", "User-Agent", "Anthrop
 // the answer.
 var geminiForwardedHeaders = []string{"Content-Type", "Accept", "User-Agent", "X-Goog-Api-Client"}
 
+// returnedHeaders are the only headers of a backend that reach a caller. Others could tell a caller about the owner's
+// account, such as its organization and its rate limits, or describe the backend's host as if it were this one
+// (Strict-Transport-Security, Alt-Svc).
+var returnedHeaders = []string{"Content-Type", "Content-Length", "Content-Encoding", "Cache-Control", "X-Accel-Buffering",
+	"Retry-After", "Retry-After-Ms", "X-Should-Retry",
+	"Request-Id", "X-Request-Id", "X-Generation-Id",
+	"Openai-Model", "X-Reasoning-Included"} // Codex reads which model answered and how to count the context
+
 func copyHeaders(dst, src http.Header, names []string) {
 	for _, h := range names {
 		if vs := src.Values(h); len(vs) > 0 {
@@ -515,8 +523,6 @@ func setCallHeaders(w http.ResponseWriter, callID int64, remainingUSD *usd) {
 	w.Header().Set("X-Inference-Control-Call", fmt.Sprint(callID))
 	if remainingUSD != nil {
 		w.Header().Set("X-Inference-Control-Remaining-USD", remainingUSD.String())
-	} else {
-		w.Header().Del("X-Inference-Control-Remaining-USD")
 	}
 }
 
@@ -594,12 +600,7 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 	defer resp.Body.Close()
 
 	writeHead := func() {
-		for n, v := range resp.Header {
-			w.Header()[n] = v
-		}
-		for _, h := range []string{"Connection", "Keep-Alive", "Transfer-Encoding", "Set-Cookie"} {
-			w.Header().Del(h)
-		}
+		copyHeaders(w.Header(), resp.Header, returnedHeaders)
 		setCallHeaders(w, c.ID, remainingUSD)
 		w.Header().Set("X-Inference-Backend", to.backend.Name)
 		w.Header().Set("X-Inference-Model", to.model)
