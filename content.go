@@ -637,11 +637,9 @@ func parseGeminiGenConfig(raw json.RawMessage, r *request) error {
 		}
 		for _, m := range mods {
 			switch strings.ToUpper(m) {
-			case "", "MODALITY_UNSPECIFIED", "TEXT":
+			case "", "MODALITY_UNSPECIFIED", "TEXT", "AUDIO":
 			case "IMAGE":
 				r.wantsImageOut = true
-			case "AUDIO":
-				r.wantsAudioOut = true
 			default:
 				return fmt.Errorf("responseModality %q is not supported because its cost cannot be bounded", m)
 			}
@@ -649,9 +647,6 @@ func parseGeminiGenConfig(raw json.RawMessage, r *request) error {
 	}
 	if f, ok := gc["imageConfig"]; ok && !isNullRaw(f.raw) {
 		r.wantsImageOut = true
-	}
-	if f, ok := gc["speechConfig"]; ok && !isNullRaw(f.raw) {
-		r.wantsAudioOut = true
 	}
 	if f, ok := gc["thinkingConfig"]; ok && !isNullRaw(f.raw) {
 		tc, err := geminiFields(f.raw)
