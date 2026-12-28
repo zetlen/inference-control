@@ -93,6 +93,9 @@ It replaces the credential, and passes on only the headers and query parameters 
 choose who pays or leave the usage out of the answer. It may replace the model name with the backend's name for the same model.
 It changes nothing else in the body.
 
+Of the headers of an answer, it passes on only the ones that it knows, because others could tell a caller about the
+owner's account.
+
 ## Checks on a backend
 
 The gateway runs these against the live backend, once for each format, before the backend can be used.

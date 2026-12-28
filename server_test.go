@@ -687,6 +687,42 @@ func TestOnlyKnownHeadersAndQueriesReachTheBackend(t *testing.T) {
 	}
 }
 
+func TestOnlyKnownHeadersOfABackendReachTheCaller(t *testing.T) {
+	kept := map[string]string{"Content-Type": "application/json", "Retry-After": "7", "Retry-After-Ms": "7000", "X-Should-Retry": "true",
+		"Request-Id": "req_1", "X-Request-Id": "req_2", "X-Generation-Id": "gen_1", "Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+		"OpenAI-Model": "gpt-6.1-terra", "X-Reasoning-Included": "true"}
+	dropped := map[string]string{"Anthropic-Organization-Id": "org_owner", "OpenAI-Organization": "org_owner", "OpenAI-Project": "proj_owner",
+		"Anthropic-RateLimit-Tokens-Remaining": "5", "X-RateLimit-Remaining-Requests": "5", "Set-Cookie": "c=1",
+		"Strict-Transport-Security": "max-age=1", "Alt-Svc": `h3=":443"`, "Location": "https://x", "X-Of-Tomorrow": "x"}
+	status := 200
+	x := start(t, func(w http.ResponseWriter, r *http.Request) {
+		for _, headers := range []map[string]string{kept, dropped} {
+			for name, v := range headers {
+				w.Header().Set(name, v)
+			}
+		}
+		w.WriteHeader(status)
+		io.WriteString(w, `{"model":"claude-opus-5.5","usage":{"input_tokens":1,"output_tokens":1}}`)
+	})
+	k := x.key(roomy)
+	for _, status = range []int{200, 429} {
+		resp, _ := x.do("POST", "/v1/messages", k, opus)
+		if resp.StatusCode != status {
+			t.Fatalf("got %d, want %d", resp.StatusCode, status)
+		}
+		for name, v := range kept {
+			if got := resp.Header.Get(name); got != v {
+				t.Errorf("%d: %s reached the caller as %q, want %q", status, name, got, v)
+			}
+		}
+		for name := range dropped {
+			if v := resp.Header.Get(name); v != "" {
+				t.Errorf("%d: %s reached the caller as %q", status, name, v)
+			}
+		}
+	}
+}
+
 // sendTogether sends n calls that all reach the key's row in the database before any gets past it, and
 // returns the status of each as it ends.
 func sendTogether(x *setup, k string, n int) <-chan int {

@@ -342,6 +342,8 @@ parameter (neither is forwarded upstream or logged).
 Of a caller's headers, only the ones in `forwardedHeaders` in `server.go` reach the backend, such as `anthropic-beta`,
 the name of the program and the id of the session. `OpenAI-Project` and `OpenAI-Organization` do not, because they
 could choose which project of your account pays. A query on `/v1` other than `beta` is refused with a 400.
+Of a backend's headers, only the ones in `returnedHeaders` reach the caller, such as `Retry-After` and the id of the
+request. The ones that name your organization or state your account's rate limits do not.
 
 Callers can inspect their own key and calls with the same key:
 
