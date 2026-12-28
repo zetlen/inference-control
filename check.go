@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"strings"
 	"time"
 )
@@ -444,9 +443,9 @@ func (s *server) sendCheck(ctx context.Context, format, asked string, body []byt
 	if q.model == "" {
 		q.model = asked
 	}
-	send := q.body
+	send := [][]byte{q.body}
 	if format != formatGemini && to.model != q.model {
-		send = q.modelAt.replace(send, to.model)
+		send = q.modelAt.replace(q.body, to.model)
 	}
 	cctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
@@ -454,7 +453,7 @@ func (s *server) sendCheck(ctx context.Context, format, asked string, body []byt
 	if format == formatGemini {
 		targetURL = to.backend.BaseURL + "/v1beta/models/" + to.model + ":streamGenerateContent?alt=sse"
 	}
-	req, err := http.NewRequestWithContext(cctx, "POST", targetURL, bytes.NewReader(send))
+	req, err := post(cctx, targetURL, send)
 	if err != nil {
 		return checkResult{}, fmt.Errorf("proper inference: call %d could not build request", n)
 	}

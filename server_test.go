@@ -601,13 +601,42 @@ func answer(w http.ResponseWriter, r *http.Request) {
 
 const roomy = `{"name":"roomy","limits":[{"period":"month","usd":100}]}`
 
+func TestABodyWithAnotherModelIsNotCopiedAndCanBeSentAgain(t *testing.T) {
+	body := []byte(opus)
+	q, err := readRequest(formatAnthropic, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := q.modelAt.replace(body, "other")
+	if &parts[0][0] != &body[0] || &parts[2][0] != &body[q.modelAt.end] {
+		t.Error("the parts are a copy of the body")
+	}
+	req, err := post(t.Context(), "http://localhost", parts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Replace(opus, "claude-opus-5-5", "other", 1)
+	io.CopyN(io.Discard, req.Body, 20) // a connection that ends early has read some of the body
+	again, err := req.GetBody()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(again); string(got) != want || err != nil {
+		t.Errorf("the second try sends %q, %v, want %q", got, err, want)
+	}
+	if rest, err := io.ReadAll(req.Body); string(rest) != want[20:] || err != nil {
+		t.Errorf("the first try goes on with %q, %v, want %q", rest, err, want[20:])
+	}
+}
+
 func TestARequestReachesTheBackendWithOnlyItsModelNameAndCredentialChanged(t *testing.T) {
 	var got []byte
 	var head http.Header
 	var uri string
+	var length int64
 	x := start(t, func(w http.ResponseWriter, r *http.Request) {
 		got, _ = io.ReadAll(r.Body)
-		head, uri = r.Header, r.RequestURI
+		head, uri, length = r.Header, r.RequestURI, r.ContentLength
 		answer(w, r)
 	})
 	k := x.key(roomy)
@@ -623,6 +652,9 @@ func TestARequestReachesTheBackendWithOnlyItsModelNameAndCredentialChanged(t *te
 	resp.Body.Close()
 	if want := before + `"anthropic/claude-opus-5.5"` + after; string(got) != want {
 		t.Errorf("the backend got\n%q\nwant\n%q", got, want)
+	}
+	if length != int64(len(got)) {
+		t.Errorf("the backend was told of %d bytes and got %d", length, len(got))
 	}
 	if uri != "/v1/messages?beta=true" || head.Get("Anthropic-Beta") != "some-beta" {
 		t.Errorf("the backend got %s with %v", uri, head)

@@ -2,10 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
+	"net"
+	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -157,10 +161,30 @@ func topFields(raw json.RawMessage) (map[string]field, error) {
 	})
 }
 
-// replace puts v in place of the field's value and leaves every other byte as it is.
-func (f field) replace(body []byte, v any) []byte {
+// replace puts v in place of the field's value and leaves every other byte as it is. It returns the new body in
+// parts that share the memory of the old one, because a body can have 64 MiB.
+func (f field) replace(body []byte, v any) [][]byte {
 	b, _ := json.Marshal(v)
-	return bytes.Join([][]byte{body[:f.start], b, body[f.end:]}, nil)
+	return [][]byte{body[:f.start], b, body[f.end:]}
+}
+
+// post makes a request whose body is the parts one after the other, and does not copy them.
+func post(ctx context.Context, url string, parts [][]byte) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", url, nil)
+	if err != nil {
+		return nil, err
+	}
+	// Without a length the body would be sent in chunks, and without GetBody net/http could not send it again after
+	// a connection that the backend had closed.
+	for _, p := range parts {
+		req.ContentLength += int64(len(p))
+	}
+	req.GetBody = func() (io.ReadCloser, error) {
+		unread := net.Buffers(slices.Clone(parts))
+		return io.NopCloser(&unread), nil
+	}
+	req.Body, err = req.GetBody()
+	return req, err
 }
 
 // count reads a whole number of at least zero, however JSON spells it. One above 10^12 counts as that, which

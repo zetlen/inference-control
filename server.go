@@ -609,9 +609,9 @@ func setCallHeaders(w http.ResponseWriter, callID int64, remainingUSD *usd) {
 }
 
 func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.Request, keyName string, q request, c call, to route, upstreamSuffix string, remainingUSD *usd, canFallback bool) outcome {
-	body := q.body
+	body := [][]byte{q.body}
 	if c.Format != formatGemini && to.model != q.model {
-		body = q.modelAt.replace(body, to.model)
+		body = q.modelAt.replace(q.body, to.model)
 	}
 	var targetURL string
 	if c.Format == formatGemini {
@@ -624,7 +624,7 @@ func (s *server) forwardAt(ctx context.Context, w http.ResponseWriter, r *http.R
 	}
 	ctx, abandon := context.WithCancel(ctx)
 	defer abandon()
-	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
+	req, err := post(ctx, targetURL, body)
 	if err == nil {
 		if c.Format == formatGemini {
 			copyHeaders(req.Header, r.Header, geminiForwardedHeaders)
