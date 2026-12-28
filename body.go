@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"io"
 	"math"
@@ -65,43 +66,44 @@ func readable(body []byte) error {
 	return nil
 }
 
-// length takes the length of a JSON value and keeps no copy of it.
-type length int
-
-func (n *length) UnmarshalJSON(b []byte) error {
-	*n = length(len(b))
-	return nil
+// jsonIn reads the JSON in data where it is, by the rules of json.Unmarshal. A json.Decoder would copy the data, which
+// can have 64 MiB, and again for each level that is read.
+func jsonIn(data []byte) *jsontext.Decoder {
+	return jsontext.NewDecoder(bytes.NewBuffer(data), json.DefaultOptionsV1())
 }
 
-// next reads a value with dec, which reads data, and returns the part of data that holds it. A copy at
-// every level would cost the size of the body times its depth. The capacity ends with the value, so an
-// append cannot write into the body.
-func next(dec *json.Decoder, data []byte) (field, error) {
-	var n length
-	if err := dec.Decode(&n); err != nil {
-		return field{}, err
+// notJSON leaves out the decoder's own error, which can quote the request.
+func notJSON(dec *jsontext.Decoder) error {
+	return fmt.Errorf("the body is not valid JSON after byte %d", dec.InputOffset())
+}
+
+// next reads a value with dec, which reads data, and returns the part of data that holds it. The capacity ends with
+// the value, so an append cannot write into the body.
+func next(dec *jsontext.Decoder, data []byte) (field, error) {
+	v, err := dec.ReadValue()
+	if err != nil {
+		return field{}, notJSON(dec)
 	}
 	end := int(dec.InputOffset())
-	start := end - int(n)
+	start := end - len(v)
 	return field{data[start:end:end], start, end}, nil
 }
 
 // items is the values of a JSON array, each a part of raw and not a copy.
 func items(raw json.RawMessage) ([]json.RawMessage, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	if t, err := dec.Token(); err != nil || t != json.Delim('[') {
+	dec := jsonIn(raw)
+	if t, err := dec.ReadToken(); err != nil || t.Kind() != '[' {
 		return nil, fmt.Errorf("not a JSON array")
 	}
 	var out []json.RawMessage
-	for dec.More() {
+	for dec.PeekKind() != ']' {
 		f, err := next(dec, raw)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, f.raw)
 	}
-	_, err := dec.Token()
-	return out, err
+	return out, nil
 }
 
 // watched are the fields this program acts on. Some JSON readers ignore case, so a backend could take
@@ -117,33 +119,32 @@ var watched = []string{"model", "models", "background", "n", "max_tokens", "max_
 // refused: this program and the backend could each read a different one, and a caller could ask for one
 // model and get another. known gives the name that the program uses for one in the object, or refuses it.
 func object(raw json.RawMessage, known func(string) (string, error)) (map[string]field, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+	dec := jsonIn(raw)
+	if t, err := dec.ReadToken(); err != nil || t.Kind() != '{' {
 		return nil, fmt.Errorf("the body is not a JSON object")
 	}
 	fields := map[string]field{}
-	for dec.More() {
-		t, err := dec.Token()
+	for dec.PeekKind() != '}' {
+		t, err := dec.ReadToken()
 		if err != nil {
-			return nil, fmt.Errorf("the body is not valid JSON: %w", err)
+			return nil, notJSON(dec)
 		}
-		name, err := known(t.(string))
+		asked := t.String()
+		name, err := known(asked)
 		if err != nil {
 			return nil, err
 		}
 		if _, twice := fields[name]; twice {
-			return nil, fmt.Errorf("the body has %q twice", t)
+			return nil, fmt.Errorf("the body has %q twice", asked)
 		}
 		f, err := next(dec, raw)
 		if err != nil {
-			return nil, fmt.Errorf("the body is not valid JSON: %w", err)
+			return nil, err
 		}
 		fields[name] = f
 	}
-	if _, err := dec.Token(); err != nil {
-		return nil, fmt.Errorf("the body is not valid JSON: %w", err)
-	}
-	if _, err := dec.Token(); err != io.EOF {
+	dec.ReadToken() // the end of the object, which PeekKind found
+	if _, err := dec.ReadToken(); err != io.EOF {
 		return nil, fmt.Errorf("the body has more than one JSON value")
 	}
 	return fields, nil
