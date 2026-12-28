@@ -331,7 +331,8 @@ in `~/.gemini/antigravity-cli/settings.json`, `GOOGLE_GEMINI_BASE_URL=http://loc
 `GEMINI_API_KEY` to a key, then run `agy --model helium`.
 
 A body is refused with a 400 when it has more than 500,000 commas, arrays and objects, has arrays and objects more than 64 deep (the outer
-object included), or holds tens of megabytes of text more than 10 deep.
+object included), or holds tens of megabytes of text more than 10 deep. So is one that takes more than 5 minutes to
+arrive.
 
 A model can be named as its maker does, `claude-opus-5-5`, or with its backend,
 `anthropic/claude-opus-5-5` or `openrouter/claude-opus-5-5`. `GET /v1/models` lists the ones the key may
