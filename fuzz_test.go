@@ -25,7 +25,7 @@ func FuzzReplacingTheModelChangesNothingElse(f *testing.F) {
 		if !ok {
 			return
 		}
-		out := m.replace(body, name)
+		out := bytes.Join(m.replace(body, name), nil)
 		if !bytes.HasPrefix(out, body[:m.start]) || !bytes.HasSuffix(out, body[m.end:]) {
 			t.Fatalf("bytes outside the model changed:\nbody %q\nout  %q", body, out)
 		}
