@@ -1294,6 +1294,19 @@ func TestTheCostComesFromTheBestSourceThereIs(t *testing.T) {
 	try("claude-opus-5-5", "0.006000000", costListed)
 	cost = `,"cost":0.0012345678`
 	try("claude-opus-5-5", "0.001234568", costReported)
+	cost = `,"cost":0.001,"is_byok":false,"cost_details":{"upstream_inference_cost":0.02}`
+	try("claude-opus-5-5", "0.001000000", costReported)
+	// The owner's own key at the provider pays the provider's charge, on top of OpenRouter's fee.
+	cost = `,"cost":0.001,"is_byok":true,"cost_details":{"upstream_inference_cost":0.02}`
+	try("claude-opus-5-5", "0.021000000", costReported)
+	for _, unknown := range []string{`,"cost_details":{"upstream_inference_cost":null}`, `,"cost_details":{"upstream_inference_cost":0}`, ``} {
+		cost = `,"cost":0,"is_byok":true` + unknown
+		try("claude-opus-5-5", "0.006000000", costListed)
+	}
+	for _, untrue := range []string{`{"upstream_inference_cost":-1}`, `{"upstream_inference_cost":"none"}`, `[]`} {
+		cost = `,"cost":0,"is_byok":true,"cost_details":` + untrue
+		try("claude-opus-5-5", "0.002352000", costHeld)
+	}
 }
 
 func TestAFreeModelNeedsALimitInTokens(t *testing.T) {

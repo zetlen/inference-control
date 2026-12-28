@@ -119,7 +119,8 @@ cannot end a live interview. A person decides whether to turn it off.
 
 The cost of a call comes from the first of these that exists:
 
-1. the cost the backend reports
+1. the cost the backend reports, with what the provider charged when OpenRouter used the owner's own key there. When
+   OpenRouter does not say what that was, the next source counts
 2. the price set for that model on that backend
 3. the price listed by that backend for the model
 4. the price listed by another backend (such as OpenRouter) for the same model
