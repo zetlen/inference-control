@@ -49,7 +49,7 @@ Reported events contain the log message, error types, stack trace, call ID, back
 
 Each schema migration runs once and is recorded in `schema_versions` inside a single transaction. Stop the old binary before starting a newer one so in-flight calls settle into `/metrics`. A binary refuses to start on a database migrated by a newer version.
 
-Rules do not block features (`web_search`, `images`, `audio`, `pdfs`). Stored rules naming them have no blocking effect, and `PUT /api/rules` rejects `block` lines. Delete `block` lines before uploading rules.
+Rules do not block features (`web_search`, `images`, `audio`, `pdfs`). Stored rules naming them have no blocking effect, and `PUT /api/rules` rejects `block` lines. Delete `block` lines before uploading rules. A key whose stored rules had only a `block` line is unrestricted until you assign it other rules.
 
 Fallback chains and key restrictions live in [rules](#rules) rather than the older `/api/fallbacks` table or per-key restriction column. When starting against a database from v0.3.0, v0.4.0, v0.4.1, or an untagged commit that still holds those rows, the binary refuses to start and prints the exact `SELECT` and `DROP` or `ALTER` statements to run:
 
@@ -112,7 +112,7 @@ curl localhost:8080/api/keys \
   }'
 ```
 
-This mints a key with a daily spend cap and rolling per-minute rate limits. `hour` counts the last 60 minutes and `minute` counts the last 60 seconds. `calls` counts each backend attempt, and `tokens` counts running calls at their maximum possible usage. Keys restricted to `models` cannot invoke tools that choose a model of their own, such as `openrouter:advisor`, `openrouter:fusion`, or `image_generation`. `allow_model_fallback` defaults to `true`; `allow_paid_fallback` defaults to `false`.
+This mints a key with a daily spend cap and rolling per-minute rate limits. `hour` counts the last 60 minutes and `minute` counts the last 60 seconds. `calls` counts each backend attempt, and `tokens` counts running calls at their maximum possible usage. Keys restricted to `models` cannot invoke tools that choose a model of their own, such as `openrouter:advisor`, `openrouter:fusion`, or `image_generation`. `allow_model_fallback` defaults to `true`. `allow_paid_fallback` defaults to `false`.
 
 ### Rules
 
@@ -153,14 +153,14 @@ curl -X PUT localhost:8080/api/keys/1/rules \
   -d '"interviews"'
 ```
 
-This assigns `interviews` to key `1`; send `null` to clear it. Edits to a rule set apply to every key referencing it, and referenced rule sets cannot be deleted.
+This assigns `interviews` to key `1`. Send `null` to clear it. Edits to a rule set apply to every key referencing it, and referenced rule sets cannot be deleted.
 
 #### Restrictions
 
 Restriction violations return HTTP 403 (`max-in-flight` returns HTTP 429). The gateway never mutates a request body to fit a restriction.
 
 - `max-request-bytes` bounds raw request body bytes.
-- `max-output-tokens` bounds the whole call across `n` or `candidateCount`, Claude web search turns, conversation compaction summaries, and `fallbacks`. Calls without a positive output cap, calls using OpenRouter-run tools, or calls with unbounded backend tools, unknown plugins, presets, `provider.options`, or non-Claude `fallbacks` are refused.
+- `max-output-tokens` bounds the whole call across `n` or `candidateCount`, Claude web search turns, conversation compaction summaries, and `fallbacks`. Calls without a positive output cap, calls using OpenRouter-run tools, or calls with unbounded backend tools, unknown plugins, presets, `provider.options`, or non-Claude `fallbacks` are refused. Codex sets no output maximum, so it cannot use a key with this restriction.
 - `max-in-flight` caps simultaneous running calls. If the process terminates mid-call, an unsettled row occupies a slot for 31 minutes and counts against a minute token limit for 1 hour.
 
 #### Fallback chains
@@ -171,7 +171,7 @@ Failed backends cool down for 30 seconds (honoring integer `Retry-After` up to 5
 
 ### Metrics
 
-`GET /metrics` serves Prometheus text exposition format (`text/plain; version=0.0.4; charset=utf-8`).
+`GET /metrics` serves Prometheus text exposition format.
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
@@ -201,7 +201,7 @@ See [openapi.json](openapi.json) for `/v1/*` and `/v1beta/*` endpoints, caller i
 
 ### Hold and settlement limits
 
-Before forwarding a generation call, the gateway holds the worst-case cost: 1 token per byte of request text, 5,000 tokens per image on Claude or Gemini (50,000 otherwise), the longest allowed output (128,000 tokens when unset and unlisted, or higher when `top_provider.max_completion_tokens` exceeds it), 1-hour cache write rates, any reachable prompt-size price tier, `candidateCount`, modality rates, `priority`/`fast` multipliers (2x), `fallbacks`, compaction summaries, and billed search fees. Embeddings hold only input body bytes and linked images; `countTokens` holds nothing but still counts toward `calls` and `max-in-flight`.
+Before forwarding a generation call, the gateway holds the worst-case cost: 1 token per byte of request text, 5,000 tokens per image on Claude or Gemini (50,000 otherwise), the longest allowed output (the model's listed limit such as `outputTokenLimit` on Gemini or `max_tokens` on Anthropic when unset, or 128,000 tokens when unlisted, raised when `top_provider.max_completion_tokens` exceeds it), 1-hour cache write rates, any reachable prompt-size price tier, `candidateCount`, modality rates, `priority`/`fast` multipliers (2x), `flex` at full price, `inference_geo: "us"` (1.1x), `fallbacks`, compaction summaries, and billed search fees. Backend account-level `service_tier` settings are not visible to the gateway, so leave them at the default. Embeddings hold only input body bytes and linked images. `countTokens` holds nothing but still counts toward `calls` and `max-in-flight`.
 
 Settled cost can exceed the pre-call hold in these cases:
 

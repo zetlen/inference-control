@@ -2,11 +2,11 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"reflect"
@@ -25,20 +25,26 @@ const openAPIPath = "openapi.json"
 type obj = map[string]any
 
 var (
-	usdType          = reflect.TypeFor[usd]()
-	timeType         = reflect.TypeFor[time.Time]()
-	snakeCasePattern = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
-	muxRoutePattern  = regexp.MustCompile(`(?:mux\.HandleFunc|route)\("([A-Z]+) ([^"]+)"`)
+	usdType             = reflect.TypeFor[usd]()
+	timeType            = reflect.TypeFor[time.Time]()
+	snakeCasePattern    = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+	muxRoutePattern     = regexp.MustCompile(`(?:mux\.HandleFunc|route)\("([A-Z]+) ([^"]+)"`)
+	geminiPathPattern   = regexp.MustCompile(`rawPath == "(/v1beta/[^"]+)"`)
+	geminiActionPattern = regexp.MustCompile(`action != "([a-zA-Z]+)"`)
 )
 
-// alwaysRefusedV1Fields are refused whenever non-null on /v1 inference endpoints.
-var alwaysRefusedV1Fields = []string{
-	"models",
+// nonNullRefusedV1Fields are refused whenever non-null on /v1 inference endpoints.
+var nonNullRefusedV1Fields = []string{
 	"previous_response_id",
 	"previous_message_id",
 	"conversation",
 	"prompt",
 	"thread",
+}
+
+// alwaysRefusedV1Fields are refused whenever present on /v1 inference endpoints, including null.
+var alwaysRefusedV1Fields = []string{
+	"models",
 }
 
 func jsonFieldInfo(f reflect.StructField) (name string, omitempty, skip bool) {
@@ -180,7 +186,22 @@ func refHeader(name string) obj {
 	return obj{"$ref": "#/components/headers/" + name}
 }
 
-func passthroughSchema(fieldSets []map[string]bool, refuseNonNull []string, description string, modelRequired bool, backgroundFalseOnly bool) obj {
+func geminiAllowedTopFields() map[string]bool {
+	out := make(map[string]bool, len(geminiTopFields)+len(geminiKeyMap))
+	for k, v := range geminiTopFields {
+		if v {
+			out[k] = true
+		}
+	}
+	for snake, camel := range geminiKeyMap {
+		if geminiTopFields[camel] {
+			out[snake] = true
+		}
+	}
+	return out
+}
+
+func passthroughSchema(fieldSets []map[string]bool, refuseNonNull []string, refuseAlways []string, description string, modelRequired bool, backgroundFalseOnly bool) obj {
 	names := map[string]bool{}
 	for _, set := range fieldSets {
 		for k := range set {
@@ -188,6 +209,9 @@ func passthroughSchema(fieldSets []map[string]bool, refuseNonNull []string, desc
 		}
 	}
 	for _, refused := range refuseNonNull {
+		delete(names, refused)
+	}
+	for _, refused := range refuseAlways {
 		delete(names, refused)
 	}
 	sorted := make([]string, 0, len(names))
@@ -222,6 +246,12 @@ func passthroughSchema(fieldSets []map[string]bool, refuseNonNull []string, desc
 		props[refused] = obj{
 			"type":        "null",
 			"description": "Refused with HTTP 400 when non-null.",
+		}
+	}
+	for _, refused := range refuseAlways {
+		props[refused] = obj{
+			"not":         obj{},
+			"description": "Refused with HTTP 400 whenever present, including null.",
 		}
 	}
 
@@ -322,9 +352,9 @@ func jsonResponse(schema obj, description string, headers obj) obj {
 	return r
 }
 
-func inferenceDescription(base string, forwarded []string) string {
+func inferenceDescription(base string, forwarded []string, tailRule string) string {
 	return fmt.Sprintf(
-		"%s Forwarded request headers: %s. Returned backend headers: %s. Body caps: %d bytes (%d MiB) per request, %d MiB per key in flight, %d MiB total in flight, nesting depth %d, and %d commas, arrays, and objects. Unknown non-null top-level fields return HTTP 400; null values pass through.",
+		"%s Forwarded request headers: %s. Returned backend headers: %s. Body caps: %d bytes (%d MiB) per request, %d MiB per key in flight, %d MiB total in flight, nesting depth %d, and %d commas, arrays, and objects. %s",
 		base,
 		strings.Join(forwarded, ", "),
 		strings.Join(returnedHeaders, ", "),
@@ -334,6 +364,7 @@ func inferenceDescription(base string, forwarded []string) string {
 		maxBodies>>20,
 		maxDepth,
 		maxParts,
+		tailRule,
 	)
 }
 
@@ -507,13 +538,15 @@ func buildOpenAPI() ([]byte, error) {
 		},
 		"AnthropicMessagesRequest": passthroughSchema(
 			[]map[string]bool{fieldsEverywhere, knownFields[formatAnthropic], anthropicTopFields},
+			nonNullRefusedV1Fields,
 			alwaysRefusedV1Fields,
 			"Anthropic Messages request passed through as raw bytes with only model rewritten. Backends that do not report costs additionally restrict non-null top-level fields to anthropicTopFields (refusing container, mcp_servers, and fieldsEverywhere-only fields unless null).",
 			true,
-			true,
+			false,
 		),
 		"OpenAIResponsesRequest": passthroughSchema(
 			[]map[string]bool{fieldsEverywhere, knownFields[formatResponses]},
+			nonNullRefusedV1Fields,
 			alwaysRefusedV1Fields,
 			"OpenAI Responses request passed through as raw bytes with only model rewritten.",
 			true,
@@ -521,30 +554,34 @@ func buildOpenAPI() ([]byte, error) {
 		),
 		"OpenAIChatRequest": passthroughSchema(
 			[]map[string]bool{fieldsEverywhere, knownFields[formatChat]},
+			nonNullRefusedV1Fields,
 			alwaysRefusedV1Fields,
 			"OpenAI Chat Completions request passed through as raw bytes with only model rewritten.",
 			true,
-			true,
+			false,
 		),
 		"OpenAIEmbeddingsRequest": passthroughSchema(
 			[]map[string]bool{fieldsEverywhere, knownFields[formatEmbeddings]},
+			nonNullRefusedV1Fields,
 			alwaysRefusedV1Fields,
 			"OpenAI Embeddings request passed through as raw bytes with only model rewritten.",
 			true,
-			true,
+			false,
 		),
 		"GeminiGenerateRequest": passthroughSchema(
-			[]map[string]bool{geminiTopFields},
-			[]string{"cachedContent"},
-			"Google Gemini generateContent or streamGenerateContent request passed through as raw bytes. Non-null cachedContent and unknown non-null top-level fields return HTTP 400.",
+			[]map[string]bool{geminiAllowedTopFields()},
+			[]string{"cachedContent", "cached_content"},
+			nil,
+			"Google Gemini generateContent or streamGenerateContent request passed through as raw bytes. Accepts camelCase fields and their snake_case aliases from geminiKeyMap. Non-null cachedContent, non-null cached_content, and unknown non-null top-level fields return HTTP 400.",
 			false,
 			false,
 		),
 		"GeminiCountTokensRequest": obj{
 			"type":        "object",
-			"description": "Google Gemini countTokens request passed through as raw bytes. Non-null cachedContent returns HTTP 400.",
+			"description": "Google Gemini countTokens request passed through as raw bytes. Non-null cachedContent and cached_content return HTTP 400.",
 			"properties": obj{
-				"cachedContent": obj{"type": "null", "description": "Refused with HTTP 400 when non-null."},
+				"cachedContent":  obj{"type": "null", "description": "Refused with HTTP 400 when non-null."},
+				"cached_content": obj{"type": "null", "description": "Refused with HTTP 400 when non-null."},
 			},
 			"additionalProperties": true,
 		},
@@ -576,7 +613,7 @@ func buildOpenAPI() ([]byte, error) {
 			"operationId": opID,
 			"tags":        []string{"inference"},
 			"summary":     summary,
-			"description": inferenceDescription("Pass-through inference call. Request body bytes are forwarded unchanged except for replacing model.", forwardedHeaders),
+			"description": inferenceDescription("Pass-through inference call. Request body bytes are forwarded unchanged except for replacing model.", forwardedHeaders, "Unknown non-null top-level fields return HTTP 400; null values pass through."),
 			"security":    v1CallerSecurity,
 			"parameters": []obj{
 				{
@@ -609,7 +646,7 @@ func buildOpenAPI() ([]byte, error) {
 		},
 	}
 
-	geminiInferenceOp := func(opID, summary, reqSchema string, allowAltSSE bool) obj {
+	geminiInferenceOp := func(opID, summary, reqSchema string, allowAltSSE bool, tailRule string) obj {
 		params := []obj{geminiModelParam}
 		if allowAltSSE {
 			params = append(params, obj{
@@ -630,7 +667,7 @@ func buildOpenAPI() ([]byte, error) {
 			"operationId": opID,
 			"tags":        []string{"inference"},
 			"summary":     summary,
-			"description": inferenceDescription("Pass-through Google Gemini call. Percent-encoded path characters and unsupported query parameters return HTTP 400.", geminiForwardedHeaders),
+			"description": inferenceDescription("Pass-through Google Gemini call. Percent-encoded path characters and unsupported query parameters return HTTP 400.", geminiForwardedHeaders, tailRule),
 			"security":    geminiCallerSecurity,
 			"parameters":  params,
 			"requestBody": obj{
@@ -998,9 +1035,9 @@ func buildOpenAPI() ([]byte, error) {
 		"/v1/responses":                                obj{"post": v1InferenceOp("create_response", "Send an OpenAI Responses request", "OpenAIResponsesRequest", true)},
 		"/v1/chat/completions":                         obj{"post": v1InferenceOp("create_chat_completion", "Send an OpenAI Chat Completions request", "OpenAIChatRequest", true)},
 		"/v1/embeddings":                               obj{"post": v1InferenceOp("create_embedding", "Send an OpenAI Embeddings request", "OpenAIEmbeddingsRequest", false)},
-		"/v1beta/models/{model}:generateContent":       obj{"post": geminiInferenceOp("gemini_generate_content", "Send a Gemini generateContent request", "GeminiGenerateRequest", false)},
-		"/v1beta/models/{model}:streamGenerateContent": obj{"post": geminiInferenceOp("gemini_stream_generate_content", "Send a Gemini streamGenerateContent request", "GeminiGenerateRequest", true)},
-		"/v1beta/models/{model}:countTokens":           obj{"post": geminiInferenceOp("gemini_count_tokens", "Send a Gemini countTokens request", "GeminiCountTokensRequest", false)},
+		"/v1beta/models/{model}:generateContent":       obj{"post": geminiInferenceOp("gemini_generate_content", "Send a Gemini generateContent request", "GeminiGenerateRequest", false, "Unknown non-null top-level fields return HTTP 400; null values pass through.")},
+		"/v1beta/models/{model}:streamGenerateContent": obj{"post": geminiInferenceOp("gemini_stream_generate_content", "Send a Gemini streamGenerateContent request", "GeminiGenerateRequest", true, "Unknown non-null top-level fields return HTTP 400; null values pass through.")},
+		"/v1beta/models/{model}:countTokens":           obj{"post": geminiInferenceOp("gemini_count_tokens", "Send a Gemini countTokens request", "GeminiCountTokensRequest", false, "Non-null cachedContent or cached_content returns HTTP 400; other top-level fields pass through.")},
 	}
 
 	doc := obj{
@@ -1097,22 +1134,29 @@ func buildOpenAPI() ([]byte, error) {
 func collectSourceRoutes(t *testing.T) map[string]bool {
 	t.Helper()
 	routes := map[string]bool{}
+	var serverSrc string
 	for _, file := range []string{"server.go", "admin.go"} {
 		b, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatalf("read %s: %v", file, err)
 		}
-		for _, m := range muxRoutePattern.FindAllStringSubmatch(string(b), -1) {
+		text := string(b)
+		if file == "server.go" {
+			serverSrc = text
+		}
+		for _, m := range muxRoutePattern.FindAllStringSubmatch(text, -1) {
 			routes[m[1]+" "+m[2]] = true
 		}
 	}
 	for p := range callPaths {
 		routes["POST "+p] = true
 	}
-	routes["GET /v1beta/models"] = true
-	routes["POST /v1beta/models/{model}:generateContent"] = true
-	routes["POST /v1beta/models/{model}:streamGenerateContent"] = true
-	routes["POST /v1beta/models/{model}:countTokens"] = true
+	for _, m := range geminiPathPattern.FindAllStringSubmatch(serverSrc, -1) {
+		routes["GET "+m[1]] = true
+	}
+	for _, m := range geminiActionPattern.FindAllStringSubmatch(serverSrc, -1) {
+		routes["POST /v1beta/models/{model}:"+m[1]] = true
+	}
 	return routes
 }
 
@@ -1233,18 +1277,67 @@ func TestOpenAPISpec(t *testing.T) {
 			}
 		}
 	}
-	assertFieldsListed("AnthropicMessagesRequest", []map[string]bool{fieldsEverywhere, knownFields[formatAnthropic], anthropicTopFields}, alwaysRefusedV1Fields)
-	assertFieldsListed("OpenAIResponsesRequest", []map[string]bool{fieldsEverywhere, knownFields[formatResponses]}, alwaysRefusedV1Fields)
-	assertFieldsListed("OpenAIChatRequest", []map[string]bool{fieldsEverywhere, knownFields[formatChat]}, alwaysRefusedV1Fields)
-	assertFieldsListed("OpenAIEmbeddingsRequest", []map[string]bool{fieldsEverywhere, knownFields[formatEmbeddings]}, alwaysRefusedV1Fields)
+	allRefusedV1 := append(slices.Clone(nonNullRefusedV1Fields), alwaysRefusedV1Fields...)
+	assertFieldsListed("AnthropicMessagesRequest", []map[string]bool{fieldsEverywhere, knownFields[formatAnthropic], anthropicTopFields}, allRefusedV1)
+	assertFieldsListed("OpenAIResponsesRequest", []map[string]bool{fieldsEverywhere, knownFields[formatResponses]}, allRefusedV1)
+	assertFieldsListed("OpenAIChatRequest", []map[string]bool{fieldsEverywhere, knownFields[formatChat]}, allRefusedV1)
+	assertFieldsListed("OpenAIEmbeddingsRequest", []map[string]bool{fieldsEverywhere, knownFields[formatEmbeddings]}, allRefusedV1)
 	assertFieldsListed("GeminiGenerateRequest", []map[string]bool{geminiTopFields}, []string{"cachedContent"})
 
-	specText := string(got)
-	for _, list := range [][]string{forwardedHeaders, geminiForwardedHeaders, returnedHeaders} {
-		for _, h := range list {
-			if !strings.Contains(specText, h) {
-				t.Errorf("%s missing header %q", openAPIPath, h)
+	for _, name := range []string{"AnthropicMessagesRequest", "OpenAIChatRequest", "OpenAIEmbeddingsRequest"} {
+		props := schemas[name].(obj)["properties"].(obj)
+		if _, ok := props["background"]; ok {
+			t.Errorf("%s must not advertise \"background\" as allowed", name)
+		}
+	}
+	if _, ok := schemas["OpenAIResponsesRequest"].(obj)["properties"].(obj)["background"]; !ok {
+		t.Errorf("OpenAIResponsesRequest must declare \"background\"")
+	}
+	for _, name := range []string{"AnthropicMessagesRequest", "OpenAIResponsesRequest", "OpenAIChatRequest", "OpenAIEmbeddingsRequest"} {
+		m, _ := schemas[name].(obj)["properties"].(obj)["models"].(obj)
+		if _, ok := m["not"]; !ok {
+			t.Errorf("%s.properties.models must forbid presence with \"not\", got %#v", name, m)
+		}
+	}
+	ctOp := paths["/v1beta/models/{model}:countTokens"].(obj)["post"].(obj)
+	if desc, _ := ctOp["description"].(string); strings.Contains(desc, "Unknown non-null top-level fields return HTTP 400") {
+		t.Errorf(":countTokens description must not claim unknown non-null top-level fields return HTTP 400")
+	}
+	geminiGenProps := schemas["GeminiGenerateRequest"].(obj)["properties"].(obj)
+	for snake, camel := range geminiKeyMap {
+		if geminiTopFields[camel] {
+			if _, ok := geminiGenProps[snake]; !ok {
+				t.Errorf("GeminiGenerateRequest missing snake_case alias %q for %q", snake, camel)
 			}
+		}
+	}
+	for _, name := range []string{"GeminiGenerateRequest", "GeminiCountTokensRequest"} {
+		cc, ok := schemas[name].(obj)["properties"].(obj)["cached_content"].(obj)
+		if !ok || cc["type"] != "null" {
+			t.Errorf("%s.properties.cached_content must have type \"null\", got %#v", name, cc)
+		}
+	}
+
+	v1MsgDesc, _ := paths["/v1/messages"].(obj)["post"].(obj)["description"].(string)
+	for _, h := range forwardedHeaders {
+		if !strings.Contains(v1MsgDesc, h) {
+			t.Errorf("POST /v1/messages description missing forwarded header %q", h)
+		}
+	}
+	for _, h := range returnedHeaders {
+		if !strings.Contains(v1MsgDesc, h) {
+			t.Errorf("POST /v1/messages description missing returned header %q", h)
+		}
+	}
+	gemGenDesc, _ := paths["/v1beta/models/{model}:generateContent"].(obj)["post"].(obj)["description"].(string)
+	for _, h := range geminiForwardedHeaders {
+		if !strings.Contains(gemGenDesc, h) {
+			t.Errorf("POST /v1beta/models/{model}:generateContent description missing forwarded header %q", h)
+		}
+	}
+	for _, h := range returnedHeaders {
+		if !strings.Contains(gemGenDesc, h) {
+			t.Errorf("POST /v1beta/models/{model}:generateContent description missing returned header %q", h)
 		}
 	}
 }
@@ -1259,15 +1352,8 @@ func validateSchema(t *testing.T, doc obj, schema obj, val any, path string) {
 		validateSchema(t, doc, target, val, path)
 		return
 	}
-	if anyOf, ok := schema["anyOf"].([]any); ok {
-		for _, opt := range anyOf {
-			sub := &testing.T{}
-			validateSchema(sub, doc, opt.(obj), val, path)
-			if !sub.Failed() {
-				return
-			}
-		}
-		t.Errorf("%s: value %#v matched none of anyOf options", path, val)
+	if notSchema, ok := schema["not"].(obj); ok && len(notSchema) == 0 {
+		t.Errorf("%s: property is forbidden", path)
 		return
 	}
 	if c, hasConst := schema["const"]; hasConst {
@@ -1299,6 +1385,11 @@ func validateSchema(t *testing.T, doc obj, schema obj, val any, path string) {
 	case string:
 		if minLen, ok := numberAsInt(schema["minLength"]); ok && int64(len(x)) < minLen {
 			t.Errorf("%s: string %q shorter than minLength %d", path, x, minLen)
+		}
+		if pat, ok := schema["pattern"].(string); ok {
+			if !regexp.MustCompile(pat).MatchString(x) {
+				t.Errorf("%s: string %q does not match pattern %q", path, x, pat)
+			}
 		}
 	case []any:
 		if itemSchema, ok := schema["items"].(obj); ok {
@@ -1445,8 +1536,15 @@ func assertMatchesOpenAPI(t *testing.T, doc obj, method, pathTemplate string, re
 			if ref, ok := hdr["$ref"].(string); ok {
 				hdr = resolveRef(doc, ref)
 			}
-			if req, _ := hdr["required"].(bool); req && resp.Header.Get(name) == "" {
+			val := resp.Header.Get(name)
+			if req, _ := hdr["required"].(bool); req && val == "" {
 				t.Errorf("%s %s %d: missing required response header %q", method, pathTemplate, resp.StatusCode, name)
+				continue
+			}
+			if val != "" {
+				if hs, ok := hdr["schema"].(obj); ok {
+					validateSchema(t, doc, hs, val, fmt.Sprintf("%s %s %d header %s", method, pathTemplate, resp.StatusCode, name))
+				}
 			}
 		}
 	}
@@ -1455,21 +1553,43 @@ func assertMatchesOpenAPI(t *testing.T, doc obj, method, pathTemplate string, re
 		return
 	}
 	ct := resp.Header.Get("Content-Type")
-	var matchedMedia string
+	gotType, gotParams, err := mime.ParseMediaType(ct)
+	if err != nil {
+		t.Fatalf("%s %s %d: invalid Content-Type %q: %v", method, pathTemplate, resp.StatusCode, ct, err)
+	}
+	var matchedBase string
 	var mediaSpec obj
 	for mt, rawMS := range content {
-		if strings.HasPrefix(ct, mt) {
-			matchedMedia = mt
+		wantType, wantParams, err := mime.ParseMediaType(mt)
+		if err != nil {
+			t.Fatalf("%s %s %d: invalid spec media type %q: %v", method, pathTemplate, resp.StatusCode, mt, err)
+		}
+		if gotType != wantType {
+			continue
+		}
+		paramsOK := true
+		for k, v := range wantParams {
+			if gotParams[k] != v {
+				paramsOK = false
+				break
+			}
+		}
+		if paramsOK {
+			matchedBase = wantType
 			mediaSpec = rawMS.(obj)
 			break
 		}
 	}
-	if matchedMedia == "" {
+	if matchedBase == "" {
 		t.Fatalf("%s %s %d: Content-Type %q does not match any documented media type in %v", method, pathTemplate, resp.StatusCode, ct, content)
 	}
-	if matchedMedia == "application/json" {
+	switch matchedBase {
+	case "application/json":
 		schema := mediaSpec["schema"].(obj)
 		validateSchema(t, doc, schema, decodeJSONValue(t, []byte(rawBody)), fmt.Sprintf("%s %s %d", method, pathTemplate, resp.StatusCode))
+	case "text/plain":
+		schema := mediaSpec["schema"].(obj)
+		validateSchema(t, doc, schema, rawBody, fmt.Sprintf("%s %s %d", method, pathTemplate, resp.StatusCode))
 	}
 }
 
@@ -1483,17 +1603,36 @@ func TestOpenAPILiveResponses(t *testing.T) {
 
 	x := start(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","model":"openai/gpt-6.1-terra","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
+		switch r.URL.Path {
+		case "/v1/messages":
+			io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","model":"anthropic/claude-opus-5.5","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}`)
+		case "/v1/responses":
+			io.WriteString(w, `{"id":"resp_1","object":"response","status":"completed","model":"openai/gpt-6.1-terra","output":[],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}`)
+		default:
+			io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","model":"openai/gpt-6.1-terra","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
+		}
 	})
 
 	emb := newFakeEmbeddingsBackend(t, nil)
 	embBody := `{"base_url":"` + emb.server.URL + `","credential_env":"IC_CREDENTIAL_OPENROUTER","formats":["embeddings"],"check_models":{"embeddings":"text-embedding-3-small"},"estimate":{"input":0.02,"output":0}}`
 	validateSchema(t, doc, schemas["PutBackendRequest"].(obj), decodeJSONValue(t, []byte(embBody)), "PUT /api/backends/emb req")
 
-	google := newFakeGoogle(t, nil)
+	google := newFakeGoogle(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":countTokens"):
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"totalTokens":4}`)
+		case strings.HasSuffix(r.URL.Path, ":streamGenerateContent") && r.URL.Query().Get("alt") == "sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15},\"modelVersion\":\"gemini-helium\"}\n\n")
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15,"serviceTier":"standard"},"modelVersion":"gemini-helium"}`)
+		}
+	})
 	googleBody := `{"base_url":"` + google.server.URL + `","credential_env":"IC_CREDENTIAL_GOOGLE","auth":"x-goog-api-key","formats":["gemini"],"check_models":{"gemini":"gemini-helium"},"estimate":{"input":4,"cache_read":0.4,"cache_write":4,"output":20}}`
 
-	call := func(method, target, pathTemplate, token, body string) (*http.Response, string) {
+	call := func(method, target, pathTemplate, token, body string, wantStatus int) (*http.Response, string) {
 		t.Helper()
 		req, _ := http.NewRequest(method, x.url+target, strings.NewReader(body))
 		if token != "" {
@@ -1505,48 +1644,51 @@ func TestOpenAPILiveResponses(t *testing.T) {
 		}
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != wantStatus {
+			t.Fatalf("%s %s: status = %d, want %d (body: %s)", method, target, resp.StatusCode, wantStatus, string(b))
+		}
 		assertMatchesOpenAPI(t, doc, method, pathTemplate, resp, string(b))
 		return resp, string(b)
 	}
 
-	call("GET", "/healthz", "/healthz", "", "")
-	call("GET", "/metrics", "/metrics", "wrong-token", "")
-	call("GET", "/metrics", "/metrics", testAdmin, "")
+	call("GET", "/healthz", "/healthz", "", "", 200)
+	call("GET", "/metrics", "/metrics", "wrong-token", "", 401)
+	call("GET", "/metrics", "/metrics", testAdmin, "", 200)
 
-	call("PUT", "/api/backends/emb", "/api/backends/{name}", testAdmin, embBody)
-	call("PUT", "/api/backends/google", "/api/backends/{name}", testAdmin, googleBody)
-	call("GET", "/api/backends", "/api/backends", testAdmin, "")
-	call("DELETE", "/api/backends/missing", "/api/backends/{name}", testAdmin, "")
+	call("PUT", "/api/backends/emb", "/api/backends/{name}", testAdmin, embBody, 200)
+	call("PUT", "/api/backends/google", "/api/backends/{name}", testAdmin, googleBody, 200)
+	call("GET", "/api/backends", "/api/backends", testAdmin, "", 200)
+	call("DELETE", "/api/backends/missing", "/api/backends/{name}", testAdmin, "", 404)
 
-	_, usdKeyRaw := call("POST", "/api/keys", "/api/keys", testAdmin, `{"name":"usd-key","limits":[{"period":"day","usd":5}]}`)
+	_, usdKeyRaw := call("POST", "/api/keys", "/api/keys", testAdmin, `{"name":"usd-key","limits":[{"period":"day","usd":5}]}`, 201)
 	var usdKey createdKey
 	if err := json.Unmarshal([]byte(usdKeyRaw), &usdKey); err != nil {
 		t.Fatalf("unmarshal usd key: %v", err)
 	}
-	_, tokKeyRaw := call("POST", "/api/keys", "/api/keys", testAdmin, `{"name":"tok-key","limits":[{"period":"day","tokens":100000}]}`)
+	_, tokKeyRaw := call("POST", "/api/keys", "/api/keys", testAdmin, `{"name":"tok-key","limits":[{"period":"day","tokens":100000}]}`, 201)
 	var tokKey createdKey
 	if err := json.Unmarshal([]byte(tokKeyRaw), &tokKey); err != nil {
 		t.Fatalf("unmarshal tok key: %v", err)
 	}
-	call("POST", "/api/keys", "/api/keys", testAdmin, `{"name":"bad","limits":[{"period":"day","usd":1}],"unknown":true}`)
-	call("GET", "/api/keys", "/api/keys", testAdmin, "")
-	call("PUT", fmt.Sprintf("/api/keys/%d/limits", usdKey.ID), "/api/keys/{id}/limits", testAdmin, `[{"period":"day","usd":10}]`)
-	call("PUT", "/api/keys/999999/limits", "/api/keys/{id}/limits", testAdmin, `[{"period":"day","usd":10}]`)
+	call("POST", "/api/keys", "/api/keys", testAdmin, `{"name":"bad","limits":[{"period":"day","usd":1}],"unknown":true}`, 400)
+	call("GET", "/api/keys", "/api/keys", testAdmin, "", 200)
+	call("PUT", fmt.Sprintf("/api/keys/%d/limits", usdKey.ID), "/api/keys/{id}/limits", testAdmin, `[{"period":"day","usd":10}]`, 200)
+	call("PUT", "/api/keys/999999/limits", "/api/keys/{id}/limits", testAdmin, `[{"period":"day","usd":10}]`, 404)
 
-	call("GET", "/api/rules", "/api/rules", testAdmin, "")
-	call("PUT", "/api/rules", "/api/rules", testAdmin, `not-valid`)
-	call("PUT", "/api/rules", "/api/rules", testAdmin, "rules small {\n  max-request-bytes 100000\n}\n")
-	call("PUT", fmt.Sprintf("/api/keys/%d/rules", usdKey.ID), "/api/keys/{id}/rules", testAdmin, `"small"`)
-	call("DELETE", "/api/rules", "/api/rules", testAdmin, "")
-	call("PUT", fmt.Sprintf("/api/keys/%d/rules", usdKey.ID), "/api/keys/{id}/rules", testAdmin, `null`)
-	call("DELETE", "/api/rules", "/api/rules", testAdmin, "")
+	call("GET", "/api/rules", "/api/rules", testAdmin, "", 200)
+	call("PUT", "/api/rules", "/api/rules", testAdmin, `not-valid`, 400)
+	call("PUT", "/api/rules", "/api/rules", testAdmin, "rules small {\n  max-request-bytes 100000\n}\n", 200)
+	call("PUT", fmt.Sprintf("/api/keys/%d/rules", usdKey.ID), "/api/keys/{id}/rules", testAdmin, `"small"`, 200)
+	call("DELETE", "/api/rules", "/api/rules", testAdmin, "", 400)
+	call("PUT", fmt.Sprintf("/api/keys/%d/rules", usdKey.ID), "/api/keys/{id}/rules", testAdmin, `null`, 200)
+	call("DELETE", "/api/rules", "/api/rules", testAdmin, "", 200)
 
-	call("GET", "/v1/models", "/v1/models", usdKey.Secret, "")
-	call("GET", "/v1/key", "/v1/key", usdKey.Secret, "")
-	call("GET", "/v1/key", "/v1/key", tokKey.Secret, "")
-	call("GET", "/v1beta/models?key="+usdKey.Secret, "/v1beta/models", "", "")
-	call("GET", "/v1beta/models?key=bad-key", "/v1beta/models", "", "")
-	call("GET", "/v1beta/models?unknown=1", "/v1beta/models", usdKey.Secret, "")
+	call("GET", "/v1/models", "/v1/models", usdKey.Secret, "", 200)
+	call("GET", "/v1/key", "/v1/key", usdKey.Secret, "", 200)
+	call("GET", "/v1/key", "/v1/key", tokKey.Secret, "", 200)
+	call("GET", "/v1beta/models?key="+usdKey.Secret, "/v1beta/models", "", "", 200)
+	call("GET", "/v1beta/models?key=bad-key", "/v1beta/models", "", "", 401)
+	call("GET", "/v1beta/models?unknown=1", "/v1beta/models", usdKey.Secret, "", 400)
 	req405, _ := http.NewRequest("POST", x.url+"/v1beta/models", strings.NewReader(`{}`))
 	req405.Header.Set("Authorization", "Bearer "+usdKey.Secret)
 	resp405, err := http.DefaultClient.Do(req405)
@@ -1560,22 +1702,40 @@ func TestOpenAPILiveResponses(t *testing.T) {
 	}
 	validateSchema(t, doc, schemas["GeminiError"].(obj), decodeJSONValue(t, b405), "POST /v1beta/models 405")
 
-	chatResp, _ := call("POST", "/v1/chat/completions", "/v1/chat/completions", usdKey.Secret, `{"model":"gpt-6.1-terra","messages":[{"role":"user","content":"hi"}]}`)
+	call("POST", "/v1/messages", "/v1/messages", usdKey.Secret, `{"model":"claude-opus-5-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, 200)
+	call("POST", "/v1/messages", "/v1/messages", usdKey.Secret, `{"model":"claude-opus-5-5","background":false,"max_tokens":64}`, 400)
+	call("POST", "/v1/messages", "/v1/messages", usdKey.Secret, `{"model":"claude-opus-5-5","models":null,"max_tokens":64}`, 400)
+
+	chatResp, _ := call("POST", "/v1/chat/completions", "/v1/chat/completions", usdKey.Secret, `{"model":"gpt-6.1-terra","messages":[{"role":"user","content":"hi"}]}`, 200)
 	if chatResp.Header.Get("X-Inference-Control-Remaining-USD") == "" {
 		t.Errorf("expected X-Inference-Control-Remaining-USD on USD-limited chat response")
 	}
-	call("POST", "/v1/chat/completions", "/v1/chat/completions", usdKey.Secret, `{"model":"gpt-6.1-terra","messages":[{"role":"user","content":"hi"}],"unknown_extra":null}`)
-	call("POST", "/v1/chat/completions", "/v1/chat/completions", usdKey.Secret, `{"model":"gpt-6.1-terra","unknown_extra":1}`)
-	call("POST", "/v1/chat/completions", "/v1/chat/completions", usdKey.Secret, `{"model":"gpt-6.1-terra","models":["a"]}`)
-	call("POST", "/v1/responses", "/v1/responses", usdKey.Secret, `{"model":"gpt-6.1-terra","background":true}`)
-	call("POST", "/v1/embeddings", "/v1/embeddings", usdKey.Secret, `{"model":"text-embedding-3-small","input":"hello"}`)
-	call("POST", "/v1beta/models/gemini-helium:generateContent", "/v1beta/models/{model}:generateContent", usdKey.Secret, `{"contents":[{"parts":[{"text":"hi"}]}]}`)
-	call("POST", "/v1beta/models/gemini-helium:generateContent", "/v1beta/models/{model}:generateContent", usdKey.Secret, `{"cachedContent":"corpora/1","contents":[{"parts":[{"text":"hi"}]}]}`)
-	call("POST", "/v1beta/models/gemini-helium:countTokens", "/v1beta/models/{model}:countTokens", usdKey.Secret, `{"contents":[{"parts":[{"text":"hi"}]}]}`)
+	call("POST", "/v1/chat/completions", "/v1/chat/completions", usdKey.Secret, `{"model":"gpt-6.1-terra","messages":[{"role":"user","content":"hi"}],"unknown_extra":null}`, 200)
+	call("POST", "/v1/chat/completions", "/v1/chat/completions", usdKey.Secret, `{"model":"gpt-6.1-terra","unknown_extra":1}`, 400)
+	call("POST", "/v1/chat/completions", "/v1/chat/completions", usdKey.Secret, `{"model":"gpt-6.1-terra","models":["a"]}`, 400)
+	call("POST", "/v1/chat/completions", "/v1/chat/completions", usdKey.Secret, `{"model":"gpt-6.1-terra","models":null}`, 400)
+	call("POST", "/v1/chat/completions", "/v1/chat/completions", usdKey.Secret, `{"model":"gpt-6.1-terra","background":false}`, 400)
+
+	call("POST", "/v1/responses", "/v1/responses", usdKey.Secret, `{"model":"gpt-6.1-terra","background":false,"input":"hi"}`, 200)
+	call("POST", "/v1/responses", "/v1/responses", usdKey.Secret, `{"model":"gpt-6.1-terra","background":true}`, 400)
+
+	call("POST", "/v1/embeddings", "/v1/embeddings", usdKey.Secret, `{"model":"text-embedding-3-small","input":"hello"}`, 200)
+	call("POST", "/v1/embeddings", "/v1/embeddings", usdKey.Secret, `{"model":"text-embedding-3-small","background":false,"input":"hello"}`, 400)
+	call("DELETE", "/api/backends/emb", "/api/backends/{name}", testAdmin, "", 200)
+
+	call("POST", "/v1beta/models/gemini-helium:generateContent", "/v1beta/models/{model}:generateContent", usdKey.Secret, `{"contents":[{"parts":[{"text":"hi"}]}]}`, 200)
+	call("POST", "/v1beta/models/gemini-helium:generateContent", "/v1beta/models/{model}:generateContent", usdKey.Secret, `{"system_instruction":{"parts":[{"text":"be brief"}]},"contents":[{"parts":[{"text":"hi"}]}]}`, 200)
+	call("POST", "/v1beta/models/gemini-helium:generateContent", "/v1beta/models/{model}:generateContent", usdKey.Secret, `{"cachedContent":"corpora/1","contents":[{"parts":[{"text":"hi"}]}]}`, 400)
+	call("POST", "/v1beta/models/gemini-helium:generateContent", "/v1beta/models/{model}:generateContent", usdKey.Secret, `{"cached_content":"corpora/1","contents":[{"parts":[{"text":"hi"}]}]}`, 400)
+	call("POST", "/v1beta/models/gemini-helium:streamGenerateContent", "/v1beta/models/{model}:streamGenerateContent", usdKey.Secret, `{"contents":[{"parts":[{"text":"hi"}]}]}`, 200)
+	call("POST", "/v1beta/models/gemini-helium:streamGenerateContent?alt=sse", "/v1beta/models/{model}:streamGenerateContent", usdKey.Secret, `{"contents":[{"parts":[{"text":"hi"}]}]}`, 200)
+	call("POST", "/v1beta/models/gemini-helium:countTokens", "/v1beta/models/{model}:countTokens", usdKey.Secret, `{"contents":[{"parts":[{"text":"hi"}]}]}`, 200)
+	call("POST", "/v1beta/models/gemini-helium:countTokens", "/v1beta/models/{model}:countTokens", usdKey.Secret, `{"extraField":123,"contents":[{"parts":[{"text":"hi"}]}]}`, 200)
+	call("POST", "/v1beta/models/gemini-helium:countTokens", "/v1beta/models/{model}:countTokens", usdKey.Secret, `{"cached_content":"corpora/1","contents":[{"parts":[{"text":"hi"}]}]}`, 400)
 
 	x.s.running.Wait()
-	call("GET", "/api/calls", "/api/calls", testAdmin, "")
-	_, callerCallsRaw := call("GET", "/v1/calls", "/v1/calls", usdKey.Secret, "")
+	call("GET", "/api/calls", "/api/calls", testAdmin, "", 200)
+	_, callerCallsRaw := call("GET", "/v1/calls", "/v1/calls", usdKey.Secret, "", 200)
 	var callerCalls struct {
 		Calls []callRecordForTest `json:"calls"`
 	}
@@ -1585,14 +1745,9 @@ func TestOpenAPILiveResponses(t *testing.T) {
 	if len(callerCalls.Calls) == 0 {
 		t.Fatalf("expected at least one caller call record")
 	}
-	call("GET", fmt.Sprintf("/v1/calls/%d", callerCalls.Calls[0].ID), "/v1/calls/{id}", usdKey.Secret, "")
-	call("GET", "/v1/calls/999999", "/v1/calls/{id}", usdKey.Secret, "")
-	call("DELETE", fmt.Sprintf("/api/keys/%d", tokKey.ID), "/api/keys/{id}", testAdmin, "")
-
-	// Ensure there are no lingering records after waiting for shutdown.
-	if _, err := x.s.store.calls(context.Background(), 0, 0, 100); err != nil {
-		t.Fatalf("store.calls: %v", err)
-	}
+	call("GET", fmt.Sprintf("/v1/calls/%d", callerCalls.Calls[0].ID), "/v1/calls/{id}", usdKey.Secret, "", 200)
+	call("GET", "/v1/calls/999999", "/v1/calls/{id}", usdKey.Secret, "", 404)
+	call("DELETE", fmt.Sprintf("/api/keys/%d", tokKey.ID), "/api/keys/{id}", testAdmin, "", 200)
 }
 
 type callRecordForTest struct {

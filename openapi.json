@@ -47,13 +47,6 @@
         },
         "description": "Anthropic Messages request passed through as raw bytes with only model rewritten. Backends that do not report costs additionally restrict non-null top-level fields to anthropicTopFields (refusing container, mcp_servers, and fieldsEverywhere-only fields unless null).",
         "properties": {
-          "background": {
-            "description": "Background calls are refused when true because their usage cannot be counted.",
-            "enum": [
-              false,
-              null
-            ]
-          },
           "cache_control": {
             "description": "Passed through unchanged to the selected backend."
           },
@@ -97,8 +90,8 @@
             "type": "string"
           },
           "models": {
-            "description": "Refused with HTTP 400 when non-null.",
-            "type": "null"
+            "description": "Refused with HTTP 400 whenever present, including null.",
+            "not": {}
           },
           "n": {
             "description": "Passed through unchanged to the selected backend."
@@ -563,9 +556,13 @@
       },
       "GeminiCountTokensRequest": {
         "additionalProperties": true,
-        "description": "Google Gemini countTokens request passed through as raw bytes. Non-null cachedContent returns HTTP 400.",
+        "description": "Google Gemini countTokens request passed through as raw bytes. Non-null cachedContent and cached_content return HTTP 400.",
         "properties": {
           "cachedContent": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "cached_content": {
             "description": "Refused with HTTP 400 when non-null.",
             "type": "null"
           }
@@ -605,12 +602,19 @@
         "additionalProperties": {
           "type": "null"
         },
-        "description": "Google Gemini generateContent or streamGenerateContent request passed through as raw bytes. Non-null cachedContent and unknown non-null top-level fields return HTTP 400.",
+        "description": "Google Gemini generateContent or streamGenerateContent request passed through as raw bytes. Accepts camelCase fields and their snake_case aliases from geminiKeyMap. Non-null cachedContent, non-null cached_content, and unknown non-null top-level fields return HTTP 400.",
         "properties": {
           "cacheControl": {
             "description": "Passed through unchanged to the selected backend."
           },
+          "cache_control": {
+            "description": "Passed through unchanged to the selected backend."
+          },
           "cachedContent": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "cached_content": {
             "description": "Refused with HTTP 400 when non-null.",
             "type": "null"
           },
@@ -618,6 +622,9 @@
             "description": "Passed through unchanged to the selected backend."
           },
           "generationConfig": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "generation_config": {
             "description": "Passed through unchanged to the selected backend."
           },
           "labels": {
@@ -633,7 +640,13 @@
           "safetySettings": {
             "description": "Passed through unchanged to the selected backend."
           },
+          "safety_settings": {
+            "description": "Passed through unchanged to the selected backend."
+          },
           "serviceTier": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "service_tier": {
             "description": "Passed through unchanged to the selected backend."
           },
           "store": {
@@ -642,7 +655,13 @@
           "systemInstruction": {
             "description": "Passed through unchanged to the selected backend."
           },
+          "system_instruction": {
+            "description": "Passed through unchanged to the selected backend."
+          },
           "toolConfig": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "tool_config": {
             "description": "Passed through unchanged to the selected backend."
           },
           "tools": {
@@ -960,13 +979,6 @@
           "audio": {
             "description": "Passed through unchanged to the selected backend."
           },
-          "background": {
-            "description": "Background calls are refused when true because their usage cannot be counted.",
-            "enum": [
-              false,
-              null
-            ]
-          },
           "cache_control": {
             "description": "Passed through unchanged to the selected backend."
           },
@@ -1025,8 +1037,8 @@
             "type": "string"
           },
           "models": {
-            "description": "Refused with HTTP 400 when non-null.",
-            "type": "null"
+            "description": "Refused with HTTP 400 whenever present, including null.",
+            "not": {}
           },
           "n": {
             "description": "Passed through unchanged to the selected backend."
@@ -1164,13 +1176,6 @@
         },
         "description": "OpenAI Embeddings request passed through as raw bytes with only model rewritten.",
         "properties": {
-          "background": {
-            "description": "Background calls are refused when true because their usage cannot be counted.",
-            "enum": [
-              false,
-              null
-            ]
-          },
           "conversation": {
             "description": "Refused with HTTP 400 when non-null.",
             "type": "null"
@@ -1202,8 +1207,8 @@
             "type": "string"
           },
           "models": {
-            "description": "Refused with HTTP 400 when non-null.",
-            "type": "null"
+            "description": "Refused with HTTP 400 whenever present, including null.",
+            "not": {}
           },
           "n": {
             "description": "Passed through unchanged to the selected backend."
@@ -1325,8 +1330,8 @@
             "type": "string"
           },
           "models": {
-            "description": "Refused with HTTP 400 when non-null.",
-            "type": "null"
+            "description": "Refused with HTTP 400 whenever present, including null.",
+            "not": {}
           },
           "n": {
             "description": "Passed through unchanged to the selected backend."
@@ -3734,7 +3739,7 @@
     },
     "/v1beta/models/{model}:countTokens": {
       "post": {
-        "description": "Pass-through Google Gemini call. Percent-encoded path characters and unsupported query parameters return HTTP 400. Forwarded request headers: Content-Type, Accept, User-Agent, X-Goog-Api-Client. Returned backend headers: Content-Type, Content-Length, Content-Encoding, Cache-Control, X-Accel-Buffering, Retry-After, Retry-After-Ms, X-Should-Retry, Request-Id, X-Request-Id, X-Generation-Id, Openai-Model, X-Reasoning-Included. Body caps: 67108864 bytes (64 MiB) per request, 64 MiB per key in flight, 256 MiB total in flight, nesting depth 64, and 500000 commas, arrays, and objects. Unknown non-null top-level fields return HTTP 400; null values pass through.",
+        "description": "Pass-through Google Gemini call. Percent-encoded path characters and unsupported query parameters return HTTP 400. Forwarded request headers: Content-Type, Accept, User-Agent, X-Goog-Api-Client. Returned backend headers: Content-Type, Content-Length, Content-Encoding, Cache-Control, X-Accel-Buffering, Retry-After, Retry-After-Ms, X-Should-Retry, Request-Id, X-Request-Id, X-Generation-Id, Openai-Model, X-Reasoning-Included. Body caps: 67108864 bytes (64 MiB) per request, 64 MiB per key in flight, 256 MiB total in flight, nesting depth 64, and 500000 commas, arrays, and objects. Non-null cachedContent or cached_content returns HTTP 400; other top-level fields pass through.",
         "operationId": "gemini_count_tokens",
         "parameters": [
           {
