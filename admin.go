@@ -162,17 +162,24 @@ func checkLimits(limits []limit) error {
 	return nil
 }
 
+type createKeyRequest struct {
+	Name               string     `json:"name"`
+	Limits             []limit    `json:"limits"`
+	Backends           []string   `json:"backends"`
+	Models             []string   `json:"models"`
+	ExpiresAt          *time.Time `json:"expires_at"`
+	AllowModelFallback *bool      `json:"allow_model_fallback"`
+	AllowPaidFallback  bool       `json:"allow_paid_fallback"`
+	Rules              *string    `json:"rules"`
+}
+
+type createdKey struct {
+	key
+	Secret string `json:"secret"`
+}
+
 func (s *server) postKey(r *http.Request) (int, any, error) {
-	var in struct {
-		Name               string     `json:"name"`
-		Limits             []limit    `json:"limits"`
-		Backends           []string   `json:"backends"`
-		Models             []string   `json:"models"`
-		ExpiresAt          *time.Time `json:"expires_at"`
-		AllowModelFallback *bool      `json:"allow_model_fallback"`
-		AllowPaidFallback  bool       `json:"allow_paid_fallback"`
-		Rules              *string    `json:"rules"`
-	}
+	var in createKeyRequest
 	if err := readJSON(r, &in); err != nil {
 		return 0, nil, err
 	}
@@ -214,10 +221,7 @@ func (s *server) postKey(r *http.Request) (int, any, error) {
 		AllowPaidFallback:  in.AllowPaidFallback,
 		Rules:              in.Rules,
 	})
-	return 201, struct {
-		key
-		Secret string `json:"secret"`
-	}{k, secret}, noSuchRules(err, in.Rules)
+	return 201, createdKey{k, secret}, noSuchRules(err, in.Rules)
 }
 
 var backendName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)

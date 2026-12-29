@@ -800,6 +800,21 @@ func (s *server) finish(ctx context.Context, c call, to route, o outcome) call {
 	return c
 }
 
+type listedModel struct {
+	ID      string   `json:"id"`
+	Object  string   `json:"object"`
+	Type    string   `json:"type"`
+	Name    string   `json:"name"`
+	Backend string   `json:"backend"`
+	Formats []string `json:"formats"`
+}
+
+type modelListResponse struct {
+	Object  string        `json:"object"`
+	Data    []listedModel `json:"data"`
+	HasMore bool          `json:"has_more"`
+}
+
 // serveModels lists the models the key may use, in the shape of OpenAI's and Anthropic's lists.
 func (s *server) serveModels(w http.ResponseWriter, r *http.Request) {
 	k, err := s.caller(r)
@@ -812,15 +827,7 @@ func (s *server) serveModels(w http.ResponseWriter, r *http.Request) {
 		s.refuse(w, k.Name, err)
 		return
 	}
-	type model struct {
-		ID      string   `json:"id"`
-		Object  string   `json:"object"`
-		Type    string   `json:"type"`
-		Name    string   `json:"name"`
-		Backend string   `json:"backend"`
-		Formats []string `json:"formats"`
-	}
-	data := []model{}
+	data := []listedModel{}
 	for _, b := range backends {
 		if len(k.Backends) > 0 && !contains(k.Backends, b.Name) {
 			continue
@@ -831,11 +838,11 @@ func (s *server) serveModels(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, m := range models {
 			if k.allows(m.ID) {
-				data = append(data, model{b.Name + "/" + m.ID, "model", "model", commonName(m.ID), b.Name, b.Formats})
+				data = append(data, listedModel{b.Name + "/" + m.ID, "model", "model", commonName(m.ID), b.Name, b.Formats})
 			}
 		}
 	}
-	writeJSON(w, 200, map[string]any{"object": "list", "data": data, "has_more": false})
+	writeJSON(w, 200, modelListResponse{Object: "list", Data: data, HasMore: false})
 }
 
 func parseCallsPagination(r *http.Request) (before int64, limit int) {
