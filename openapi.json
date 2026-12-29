@@ -1,0 +1,4359 @@
+{
+  "components": {
+    "headers": {
+      "Retry-After": {
+        "description": "Whole seconds to wait before retrying.",
+        "required": false,
+        "schema": {
+          "pattern": "^[0-9]+$",
+          "type": "string"
+        }
+      },
+      "X-Inference-Backend": {
+        "description": "Name of the backend that produced this response.",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "X-Inference-Control-Call": {
+        "description": "ID of the call record created for this attempt.",
+        "required": true,
+        "schema": {
+          "pattern": "^[0-9]+$",
+          "type": "string"
+        }
+      },
+      "X-Inference-Control-Remaining-USD": {
+        "description": "Minimum remaining USD across the key's USD limits after taking this call's hold, formatted to 9 decimal places. Present only when the key has a USD limit.",
+        "required": false,
+        "schema": {
+          "pattern": "^[0-9]+\\.[0-9]{9}$",
+          "type": "string"
+        }
+      },
+      "X-Inference-Model": {
+        "description": "Model ID sent to the backend that produced this response.",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "schemas": {
+      "AnthropicMessagesRequest": {
+        "additionalProperties": {
+          "type": "null"
+        },
+        "description": "Anthropic Messages request passed through as raw bytes with only model rewritten. Backends that do not report costs additionally restrict non-null top-level fields to anthropicTopFields (refusing container, mcp_servers, and fieldsEverywhere-only fields unless null).",
+        "properties": {
+          "cache_control": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "container": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "context_management": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "conversation": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "diagnostics": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "fallbacks": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "inference_geo": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "max_tokens": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "max_tool_calls": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "mcp_servers": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "messages": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "metadata": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "model": {
+            "description": "Model name or backend/model. Only this field's value may be rewritten to the backend's listed model ID.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "models": {
+            "description": "Refused with HTTP 400 whenever present, including null.",
+            "not": {}
+          },
+          "n": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "n_predict": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "output_config": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "plugins": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "preset": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "previous_message_id": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "previous_response_id": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "prompt": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "provider": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "route": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "safeguards": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "service_tier": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "session_id": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "speed": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "stop_sequences": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "stream": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "system": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "temperature": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "thinking": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "thread": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "tool_choice": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "tools": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "top_k": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "top_p": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "trace": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "user": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "web_search_options": {
+            "description": "Passed through unchanged to the selected backend."
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "type": "object"
+      },
+      "Backend": {
+        "additionalProperties": false,
+        "properties": {
+          "auth": {
+            "enum": [
+              "bearer",
+              "x-api-key",
+              "x-goog-api-key",
+              "none"
+            ],
+            "type": "string"
+          },
+          "base_url": {
+            "type": "string"
+          },
+          "check_error": {
+            "type": "string"
+          },
+          "check_models": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "checked_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "credential_env": {
+            "type": "string"
+          },
+          "estimate": {
+            "$ref": "#/components/schemas/Price"
+          },
+          "formats": {
+            "items": {
+              "enum": [
+                "anthropic",
+                "responses",
+                "chat",
+                "embeddings",
+                "gemini"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "position": {
+            "type": "integer"
+          },
+          "prices": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Price"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "auth",
+          "base_url",
+          "check_models",
+          "checked_at",
+          "credential_env",
+          "estimate",
+          "formats",
+          "name",
+          "position",
+          "prices"
+        ],
+        "type": "object"
+      },
+      "BackendsResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "backends": {
+            "items": {
+              "$ref": "#/components/schemas/Backend"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "backends"
+        ],
+        "type": "object"
+      },
+      "Call": {
+        "additionalProperties": false,
+        "properties": {
+          "backend": {
+            "type": "string"
+          },
+          "cache_read_tokens": {
+            "type": "integer"
+          },
+          "cache_write_1h_tokens": {
+            "type": "integer"
+          },
+          "cache_write_tokens": {
+            "type": "integer"
+          },
+          "cost_estimated": {
+            "type": "boolean"
+          },
+          "cost_source": {
+            "enum": [
+              "reported",
+              "set",
+              "listed",
+              "other_backend",
+              "backend",
+              "held",
+              "none"
+            ],
+            "type": "string"
+          },
+          "cost_usd": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "ended_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "format": {
+            "enum": [
+              "anthropic",
+              "responses",
+              "chat",
+              "embeddings",
+              "gemini"
+            ],
+            "type": "string"
+          },
+          "id": {
+            "type": "integer"
+          },
+          "inference_geo": {
+            "type": "string"
+          },
+          "input_tokens": {
+            "type": "integer"
+          },
+          "key_id": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "model_answered": {
+            "type": "string"
+          },
+          "model_asked": {
+            "type": "string"
+          },
+          "model_sent": {
+            "type": "string"
+          },
+          "output_tokens": {
+            "type": "integer"
+          },
+          "program": {
+            "type": "string"
+          },
+          "speed": {
+            "type": "string"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "tokens": {
+            "type": "integer"
+          },
+          "web_searches": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "backend",
+          "cache_read_tokens",
+          "cache_write_1h_tokens",
+          "cache_write_tokens",
+          "cost_estimated",
+          "cost_source",
+          "cost_usd",
+          "ended_at",
+          "format",
+          "id",
+          "input_tokens",
+          "key_id",
+          "model_answered",
+          "model_asked",
+          "model_sent",
+          "output_tokens",
+          "program",
+          "started_at",
+          "status",
+          "tokens",
+          "web_searches"
+        ],
+        "type": "object"
+      },
+      "CallsResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "calls": {
+            "items": {
+              "$ref": "#/components/schemas/Call"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "calls"
+        ],
+        "type": "object"
+      },
+      "CreateKeyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_model_fallback": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "allow_paid_fallback": {
+            "type": "boolean"
+          },
+          "backends": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limits": {
+            "items": {
+              "$ref": "#/components/schemas/Limit"
+            },
+            "type": "array"
+          },
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "rules": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "limits",
+          "name"
+        ],
+        "type": "object"
+      },
+      "CreatedKey": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_model_fallback": {
+            "type": "boolean"
+          },
+          "allow_paid_fallback": {
+            "type": "boolean"
+          },
+          "backends": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "integer"
+          },
+          "limits": {
+            "items": {
+              "$ref": "#/components/schemas/Limit"
+            },
+            "type": "array"
+          },
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "revoked_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rules": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secret": {
+            "description": "Caller key secret (ic-...). Returned only when the key is created.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "allow_model_fallback",
+          "allow_paid_fallback",
+          "backends",
+          "created_at",
+          "expires_at",
+          "id",
+          "limits",
+          "models",
+          "name",
+          "revoked_at",
+          "rules",
+          "secret"
+        ],
+        "type": "object"
+      },
+      "GeminiCountTokensRequest": {
+        "additionalProperties": true,
+        "description": "Google Gemini countTokens request passed through as raw bytes. Non-null cachedContent and cached_content return HTTP 400.",
+        "properties": {
+          "cachedContent": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "cached_content": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          }
+        },
+        "type": "object"
+      },
+      "GeminiError": {
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "type": "integer"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "status"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "GeminiGenerateRequest": {
+        "additionalProperties": {
+          "type": "null"
+        },
+        "description": "Google Gemini generateContent or streamGenerateContent request passed through as raw bytes. Accepts camelCase fields and their snake_case aliases from geminiKeyMap. Non-null cachedContent, non-null cached_content, and unknown non-null top-level fields return HTTP 400.",
+        "properties": {
+          "cacheControl": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "cache_control": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "cachedContent": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "cached_content": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "contents": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "generationConfig": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "generation_config": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "labels": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "model": {
+            "description": "Optional Gemini model name; when present, it must match the model path parameter.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "safetySettings": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "safety_settings": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "serviceTier": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "service_tier": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "store": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "systemInstruction": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "system_instruction": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "toolConfig": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "tool_config": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "tools": {
+            "description": "Passed through unchanged to the selected backend."
+          }
+        },
+        "type": "object"
+      },
+      "GeminiModelList": {
+        "additionalProperties": false,
+        "properties": {
+          "models": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "models"
+        ],
+        "type": "object"
+      },
+      "Key": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_model_fallback": {
+            "type": "boolean"
+          },
+          "allow_paid_fallback": {
+            "type": "boolean"
+          },
+          "backends": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "integer"
+          },
+          "limits": {
+            "items": {
+              "$ref": "#/components/schemas/Limit"
+            },
+            "type": "array"
+          },
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "revoked_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rules": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "allow_model_fallback",
+          "allow_paid_fallback",
+          "backends",
+          "created_at",
+          "expires_at",
+          "id",
+          "limits",
+          "models",
+          "name",
+          "revoked_at",
+          "rules"
+        ],
+        "type": "object"
+      },
+      "KeyLimitStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "calls": {
+            "type": "integer"
+          },
+          "period": {
+            "enum": [
+              "minute",
+              "hour",
+              "day",
+              "month",
+              "total"
+            ],
+            "type": "string"
+          },
+          "remaining_calls": {
+            "type": "integer"
+          },
+          "remaining_tokens": {
+            "type": "integer"
+          },
+          "remaining_usd": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "resets_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "spent_calls": {
+            "type": "integer"
+          },
+          "spent_tokens": {
+            "type": "integer"
+          },
+          "spent_usd": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "tokens": {
+            "type": "integer"
+          },
+          "usd": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "KeyStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "limits": {
+            "items": {
+              "$ref": "#/components/schemas/KeyLimitStatus"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "remaining_usd": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "limits",
+          "name",
+          "remaining_usd"
+        ],
+        "type": "object"
+      },
+      "KeysResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "keys": {
+            "items": {
+              "$ref": "#/components/schemas/Key"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "keys"
+        ],
+        "type": "object"
+      },
+      "Limit": {
+        "additionalProperties": false,
+        "properties": {
+          "calls": {
+            "type": "integer"
+          },
+          "period": {
+            "enum": [
+              "minute",
+              "hour",
+              "day",
+              "month",
+              "total"
+            ],
+            "type": "string"
+          },
+          "tokens": {
+            "type": "integer"
+          },
+          "usd": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "ListedModel": {
+        "additionalProperties": false,
+        "properties": {
+          "backend": {
+            "type": "string"
+          },
+          "formats": {
+            "items": {
+              "enum": [
+                "anthropic",
+                "responses",
+                "chat",
+                "embeddings",
+                "gemini"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "object": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "backend",
+          "formats",
+          "id",
+          "name",
+          "object",
+          "type"
+        ],
+        "type": "object"
+      },
+      "ModelListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/ListedModel"
+            },
+            "type": "array"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "object": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "data",
+          "has_more",
+          "object"
+        ],
+        "type": "object"
+      },
+      "OkResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "OpenAIChatRequest": {
+        "additionalProperties": {
+          "type": "null"
+        },
+        "description": "OpenAI Chat Completions request passed through as raw bytes with only model rewritten.",
+        "properties": {
+          "audio": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "cache_control": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "conversation": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "fallbacks": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "frequency_penalty": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "function_call": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "functions": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "image_config": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "include_reasoning": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "logit_bias": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "logprobs": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "max_completion_tokens": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "max_tokens": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "max_tool_calls": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "messages": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "metadata": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "min_p": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "modalities": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "model": {
+            "description": "Model name or backend/model. Only this field's value may be rewritten to the backend's listed model ID.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "models": {
+            "description": "Refused with HTTP 400 whenever present, including null.",
+            "not": {}
+          },
+          "n": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "n_predict": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "parallel_tool_calls": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "plugins": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "prediction": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "presence_penalty": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "preset": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "previous_message_id": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "previous_response_id": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "prompt": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "prompt_cache_key": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "prompt_cache_options": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "prompt_cache_retention": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "provider": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "reasoning": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "reasoning_effort": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "repetition_penalty": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "response_format": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "route": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "safety_identifier": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "seed": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "service_tier": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "session_id": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "stop": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "store": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "stream": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "stream_options": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "temperature": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "thread": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "tool_choice": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "tools": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "top_a": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "top_k": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "top_logprobs": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "top_p": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "trace": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "usage": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "user": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "verbosity": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "web_search_options": {
+            "description": "Passed through unchanged to the selected backend."
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "type": "object"
+      },
+      "OpenAIEmbeddingsRequest": {
+        "additionalProperties": {
+          "type": "null"
+        },
+        "description": "OpenAI Embeddings request passed through as raw bytes with only model rewritten.",
+        "properties": {
+          "conversation": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "dimensions": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "encoding_format": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "fallbacks": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "input": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "input_type": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "max_tool_calls": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "metadata": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "model": {
+            "description": "Model name or backend/model. Only this field's value may be rewritten to the backend's listed model ID.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "models": {
+            "description": "Refused with HTTP 400 whenever present, including null.",
+            "not": {}
+          },
+          "n": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "n_predict": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "plugins": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "preset": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "previous_message_id": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "previous_response_id": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "prompt": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "provider": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "route": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "service_tier": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "session_id": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "stream": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "thread": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "trace": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "user": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "web_search_options": {
+            "description": "Passed through unchanged to the selected backend."
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "type": "object"
+      },
+      "OpenAIResponsesRequest": {
+        "additionalProperties": {
+          "type": "null"
+        },
+        "description": "OpenAI Responses request passed through as raw bytes with only model rewritten.",
+        "properties": {
+          "access_programs": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "background": {
+            "description": "Background calls are refused when true because their usage cannot be counted.",
+            "enum": [
+              false,
+              null
+            ]
+          },
+          "cache_control": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "client_metadata": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "conversation": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "fallbacks": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "frequency_penalty": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "image_config": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "include": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "input": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "instructions": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "max_output_tokens": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "max_tool_calls": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "metadata": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "modalities": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "model": {
+            "description": "Model name or backend/model. Only this field's value may be rewritten to the backend's listed model ID.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "models": {
+            "description": "Refused with HTTP 400 whenever present, including null.",
+            "not": {}
+          },
+          "n": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "n_predict": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "parallel_tool_calls": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "plugins": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "presence_penalty": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "preset": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "previous_message_id": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "previous_response_id": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "prompt": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "prompt_cache_key": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "prompt_cache_options": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "prompt_cache_retention": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "provider": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "reasoning": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "request_country": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "route": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "safety_identifier": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "service_tier": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "session_id": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "stop": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "store": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "stream": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "stream_options": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "temperature": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "text": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "thread": {
+            "description": "Refused with HTTP 400 when non-null.",
+            "type": "null"
+          },
+          "tool_choice": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "tools": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "top_k": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "top_logprobs": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "top_p": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "trace": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "truncation": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "user": {
+            "description": "Passed through unchanged to the selected backend."
+          },
+          "web_search_options": {
+            "description": "Passed through unchanged to the selected backend."
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "type": "object"
+      },
+      "Price": {
+        "additionalProperties": false,
+        "properties": {
+          "audio_cache_read": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "audio_input": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "audio_output": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "cache_read": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "cache_write": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "cache_write_1h": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "image_input": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "image_output": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "input": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "output": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "overrides": {
+            "items": {
+              "$ref": "#/components/schemas/PriceOverride"
+            },
+            "type": "array"
+          },
+          "web_search": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "cache_read",
+          "cache_write",
+          "input",
+          "output"
+        ],
+        "type": "object"
+      },
+      "PriceInput": {
+        "additionalProperties": false,
+        "properties": {
+          "audio_cache_read": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "audio_input": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "audio_output": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "cache_read": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "cache_write": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "cache_write_1h": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "image_input": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "image_output": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "input": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "output": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "overrides": {
+            "items": {
+              "$ref": "#/components/schemas/PriceOverride"
+            },
+            "type": "array"
+          },
+          "web_search": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "PriceOverride": {
+        "additionalProperties": false,
+        "properties": {
+          "audio_cache_read": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "audio_input": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "cache_read": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "cache_write": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "cache_write_1h": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "input": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          },
+          "min_prompt_tokens": {
+            "type": "integer"
+          },
+          "output": {
+            "description": "Amount in USD with nanodollar precision, serialized with 9 decimal places in responses.",
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "PutBackendRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "auth": {
+            "enum": [
+              "bearer",
+              "x-api-key",
+              "x-goog-api-key",
+              "none"
+            ],
+            "type": "string"
+          },
+          "base_url": {
+            "type": "string"
+          },
+          "check_models": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "credential_env": {
+            "description": "Environment variable name holding the backend credential. Must start with IC_CREDENTIAL_.",
+            "type": "string"
+          },
+          "estimate": {
+            "$ref": "#/components/schemas/PriceInput"
+          },
+          "formats": {
+            "items": {
+              "enum": [
+                "anthropic",
+                "responses",
+                "chat",
+                "embeddings",
+                "gemini"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "position": {
+            "description": "Ordering priority when multiple backends serve a model; lower values are tried first.",
+            "type": "integer"
+          },
+          "prices": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PriceInput"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "base_url",
+          "check_models",
+          "credential_env",
+          "estimate",
+          "formats"
+        ],
+        "type": "object"
+      },
+      "RefusalError": {
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "additionalProperties": false,
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "message"
+            ],
+            "type": "object"
+          },
+          "type": {
+            "const": "error",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "error"
+        ],
+        "type": "object"
+      },
+      "Restrictions": {
+        "additionalProperties": false,
+        "properties": {
+          "max-in-flight": {
+            "type": "integer"
+          },
+          "max-output-tokens": {
+            "type": "integer"
+          },
+          "max-request-bytes": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "Rules": {
+        "additionalProperties": false,
+        "properties": {
+          "fallbacks": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "rules": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Restrictions"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "fallbacks",
+          "rules"
+        ],
+        "type": "object"
+      },
+      "SetKeyRulesRequest": {
+        "description": "Name of a rule set defined in KDL rules, or null to clear the key's rule set.",
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "securitySchemes": {
+      "adminBearer": {
+        "description": "Administrator token from IC_ADMIN_TOKEN sent in Authorization: Bearer.",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "callerApiKey": {
+        "description": "Caller key (ic-...) sent in X-Api-Key. Takes precedence over X-Goog-Api-Key.",
+        "in": "header",
+        "name": "x-api-key",
+        "type": "apiKey"
+      },
+      "callerBearer": {
+        "description": "Caller key (ic-...) sent in Authorization: Bearer. Takes precedence over X-Api-Key and X-Goog-Api-Key.",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "callerGoogHeaderKey": {
+        "description": "Caller key (ic-...) sent in X-Goog-Api-Key.",
+        "in": "header",
+        "name": "x-goog-api-key",
+        "type": "apiKey"
+      },
+      "callerGoogQueryKey": {
+        "description": "Caller key (ic-...) sent in the key query parameter on /v1beta endpoints only. Sending multiple key parameters returns HTTP 400.",
+        "in": "query",
+        "name": "key",
+        "type": "apiKey"
+      }
+    }
+  },
+  "info": {
+    "description": "HTTP API for administering backends, keys, and KDL rules, inspecting caller budgets and call records, and forwarding native Anthropic, OpenAI, and Google Gemini inference requests without body re-encoding.",
+    "license": {
+      "identifier": "GPL-3.0-or-later",
+      "name": "GPL-3.0-or-later"
+    },
+    "summary": "Self-hosted AI inference gateway with per-key spend, token, and rate controls.",
+    "title": "inference-control",
+    "version": "dev"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/backends": {
+      "get": {
+        "description": "Returns all configured backends ordered by position and name.",
+        "operationId": "list_backends",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackendsResponse"
+                }
+              }
+            },
+            "description": "Configured backends."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "adminBearer": []
+          }
+        ],
+        "summary": "List backends",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/backends/{name}": {
+      "delete": {
+        "operationId": "delete_backend",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            },
+            "description": "Backend deleted."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Requested resource or model does not exist."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "adminBearer": []
+          }
+        ],
+        "summary": "Delete a backend",
+        "tags": [
+          "admin"
+        ]
+      },
+      "put": {
+        "description": "Runs live checks for every format before saving. Refuses and saves nothing when discovery or any check fails.",
+        "operationId": "put_backend",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]*$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutBackendRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Backend"
+                }
+              }
+            },
+            "description": "Saved backend after checks passed."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Invalid request, malformed JSON, unknown non-null field, or body parsing limit exceeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "adminBearer": []
+          }
+        ],
+        "summary": "Create or replace a backend",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/calls": {
+      "get": {
+        "description": "Returns recorded calls newest first, including backend check calls (key_id: null).",
+        "operationId": "list_calls",
+        "parameters": [
+          {
+            "description": "Filter calls to a single key ID. Omit or set to 0 for all keys.",
+            "in": "query",
+            "name": "key_id",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Return calls with an id lower than this value.",
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Maximum number of calls to return (1 to 1000). Values outside that range default to 100.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallsResponse"
+                }
+              }
+            },
+            "description": "Recorded calls."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "adminBearer": []
+          }
+        ],
+        "summary": "List call records",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/keys": {
+      "get": {
+        "description": "Returns all caller keys, including revoked and expired keys, without their secrets.",
+        "operationId": "list_keys",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeysResponse"
+                }
+              }
+            },
+            "description": "Caller keys."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "adminBearer": []
+          }
+        ],
+        "summary": "List caller keys",
+        "tags": [
+          "admin"
+        ]
+      },
+      "post": {
+        "description": "Creates a caller key and returns its secret once. At least one usd or tokens limit for hour, day, month, or total is required.",
+        "operationId": "create_key",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateKeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedKey"
+                }
+              }
+            },
+            "description": "Created key with one-time secret."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Invalid request, malformed JSON, unknown non-null field, or body parsing limit exceeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "adminBearer": []
+          }
+        ],
+        "summary": "Create a caller key",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/keys/{id}": {
+      "delete": {
+        "description": "Marks a key revoked and clears its rule set reference. The key record remains so historical calls still reference it.",
+        "operationId": "revoke_key",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            },
+            "description": "Key revoked."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Requested resource or model does not exist."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "adminBearer": []
+          }
+        ],
+        "summary": "Revoke a caller key",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/keys/{id}/limits": {
+      "put": {
+        "operationId": "set_key_limits",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "items": {
+                  "$ref": "#/components/schemas/Limit"
+                },
+                "type": "array"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            },
+            "description": "Limits replaced."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Invalid request, malformed JSON, unknown non-null field, or body parsing limit exceeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Requested resource or model does not exist."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "adminBearer": []
+          }
+        ],
+        "summary": "Replace a key's limits",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/keys/{id}/rules": {
+      "put": {
+        "operationId": "set_key_rules",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetKeyRulesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            },
+            "description": "Rule set updated."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Invalid request, malformed JSON, unknown non-null field, or body parsing limit exceeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Requested resource or model does not exist."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "adminBearer": []
+          }
+        ],
+        "summary": "Assign or clear a key's rule set",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/rules": {
+      "delete": {
+        "description": "Clears the KDL rules document. Refused with HTTP 400 when any key references a rule set.",
+        "operationId": "delete_rules",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            },
+            "description": "Rules cleared."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Invalid request, malformed JSON, unknown non-null field, or body parsing limit exceeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "adminBearer": []
+          }
+        ],
+        "summary": "Delete all rules",
+        "tags": [
+          "admin"
+        ]
+      },
+      "get": {
+        "description": "Returns the stored KDL rules text verbatim, preserving comments and formatting.",
+        "operationId": "get_rules",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Raw KDL rules document."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "adminBearer": []
+          }
+        ],
+        "summary": "Get KDL rules document",
+        "tags": [
+          "admin"
+        ]
+      },
+      "put": {
+        "description": "Parses and stores the raw KDL document (up to 1 MiB). Refuses removal of any rule set still referenced by a key.",
+        "operationId": "put_rules",
+        "requestBody": {
+          "content": {
+            "text/plain": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Rules"
+                }
+              }
+            },
+            "description": "Parsed rules."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Invalid request, malformed JSON, unknown non-null field, or body parsing limit exceeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "adminBearer": []
+          }
+        ],
+        "summary": "Replace KDL rules document",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/healthz": {
+      "get": {
+        "description": "Pings Postgres with a 2-second timeout. Requires no credentials and makes no backend calls.",
+        "operationId": "get_health",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "const": "ok\n",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Postgres is reachable."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "const": "unavailable\n",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Postgres is unreachable."
+          }
+        },
+        "security": [],
+        "summary": "Check database connectivity",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
+    "/metrics": {
+      "get": {
+        "description": "Serves counters and gauges in Prometheus text exposition format.",
+        "operationId": "get_metrics",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain; version=0.0.4; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Prometheus exposition text."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "adminBearer": []
+          }
+        ],
+        "summary": "Get Prometheus metrics",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
+    "/v1/calls": {
+      "get": {
+        "description": "Returns recorded calls belonging to the authenticated caller key, newest first.",
+        "operationId": "list_caller_calls",
+        "parameters": [
+          {
+            "description": "Return calls with an id lower than this value.",
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Maximum number of calls to return (1 to 1000). Values outside that range default to 100.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallsResponse"
+                }
+              }
+            },
+            "description": "Caller key calls."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "callerBearer": []
+          },
+          {
+            "callerApiKey": []
+          },
+          {
+            "callerGoogHeaderKey": []
+          }
+        ],
+        "summary": "List the caller key's calls",
+        "tags": [
+          "caller"
+        ]
+      }
+    },
+    "/v1/calls/{id}": {
+      "get": {
+        "description": "Returns HTTP 404 until the call has settled or when it belongs to another key.",
+        "operationId": "get_caller_call",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Call"
+                }
+              }
+            },
+            "description": "Settled call record."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Requested resource or model does not exist."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "callerBearer": []
+          },
+          {
+            "callerApiKey": []
+          },
+          {
+            "callerGoogHeaderKey": []
+          }
+        ],
+        "summary": "Get one settled call belonging to the caller key",
+        "tags": [
+          "caller"
+        ]
+      }
+    },
+    "/v1/chat/completions": {
+      "post": {
+        "description": "Pass-through inference call. Request body bytes are forwarded unchanged except for replacing model. Forwarded request headers: Content-Type, Accept, User-Agent, Anthropic-Version, Anthropic-Beta, X-Codex-Beta-Features, Session-Id, X-Session-Id, Http-Referer, X-Title, X-Openrouter-Title. Returned backend headers: Content-Type, Content-Length, Content-Encoding, Cache-Control, X-Accel-Buffering, Retry-After, Retry-After-Ms, X-Should-Retry, Request-Id, X-Request-Id, X-Generation-Id, Openai-Model, X-Reasoning-Included. Body caps: 67108864 bytes (64 MiB) per request, 64 MiB per key in flight, 256 MiB total in flight, nesting depth 64, and 500000 commas, arrays, and objects. Unknown non-null top-level fields return HTTP 400; null values pass through.",
+        "operationId": "create_chat_completion",
+        "parameters": [
+          {
+            "description": "Optional beta parameter forwarded for Anthropic clients. Any other query parameter returns HTTP 400.",
+            "in": "query",
+            "name": "beta",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenAIChatRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Upstream backend response passed through unchanged with gateway headers added.",
+            "headers": {
+              "X-Inference-Backend": {
+                "$ref": "#/components/headers/X-Inference-Backend"
+              },
+              "X-Inference-Control-Call": {
+                "$ref": "#/components/headers/X-Inference-Control-Call"
+              },
+              "X-Inference-Control-Remaining-USD": {
+                "$ref": "#/components/headers/X-Inference-Control-Remaining-USD"
+              },
+              "X-Inference-Model": {
+                "$ref": "#/components/headers/X-Inference-Model"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Invalid request, malformed JSON, unknown non-null field, or body parsing limit exceeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Key spending or token budget limit exceeded, or request exceeds the whole limit."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Key restriction or model/backend permission denied."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Requested resource or model does not exist."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Compressed request body (Content-Encoding) is not accepted."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Rate limit, max-in-flight cap, or per-key in-flight body memory cap exceeded.",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "No eligible backend answered successfully."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Gateway in-flight body memory cap exceeded or database unavailable.",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "callerBearer": []
+          },
+          {
+            "callerApiKey": []
+          },
+          {
+            "callerGoogHeaderKey": []
+          }
+        ],
+        "summary": "Send an OpenAI Chat Completions request",
+        "tags": [
+          "inference"
+        ]
+      }
+    },
+    "/v1/embeddings": {
+      "post": {
+        "description": "Pass-through inference call. Request body bytes are forwarded unchanged except for replacing model. Forwarded request headers: Content-Type, Accept, User-Agent, Anthropic-Version, Anthropic-Beta, X-Codex-Beta-Features, Session-Id, X-Session-Id, Http-Referer, X-Title, X-Openrouter-Title. Returned backend headers: Content-Type, Content-Length, Content-Encoding, Cache-Control, X-Accel-Buffering, Retry-After, Retry-After-Ms, X-Should-Retry, Request-Id, X-Request-Id, X-Generation-Id, Openai-Model, X-Reasoning-Included. Body caps: 67108864 bytes (64 MiB) per request, 64 MiB per key in flight, 256 MiB total in flight, nesting depth 64, and 500000 commas, arrays, and objects. Unknown non-null top-level fields return HTTP 400; null values pass through.",
+        "operationId": "create_embedding",
+        "parameters": [
+          {
+            "description": "Optional beta parameter forwarded for Anthropic clients. Any other query parameter returns HTTP 400.",
+            "in": "query",
+            "name": "beta",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenAIEmbeddingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Upstream backend response passed through unchanged with gateway headers added.",
+            "headers": {
+              "X-Inference-Backend": {
+                "$ref": "#/components/headers/X-Inference-Backend"
+              },
+              "X-Inference-Control-Call": {
+                "$ref": "#/components/headers/X-Inference-Control-Call"
+              },
+              "X-Inference-Control-Remaining-USD": {
+                "$ref": "#/components/headers/X-Inference-Control-Remaining-USD"
+              },
+              "X-Inference-Model": {
+                "$ref": "#/components/headers/X-Inference-Model"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Invalid request, malformed JSON, unknown non-null field, or body parsing limit exceeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Key spending or token budget limit exceeded, or request exceeds the whole limit."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Key restriction or model/backend permission denied."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Requested resource or model does not exist."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Compressed request body (Content-Encoding) is not accepted."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Rate limit, max-in-flight cap, or per-key in-flight body memory cap exceeded.",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "No eligible backend answered successfully."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Gateway in-flight body memory cap exceeded or database unavailable.",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "callerBearer": []
+          },
+          {
+            "callerApiKey": []
+          },
+          {
+            "callerGoogHeaderKey": []
+          }
+        ],
+        "summary": "Send an OpenAI Embeddings request",
+        "tags": [
+          "inference"
+        ]
+      }
+    },
+    "/v1/key": {
+      "get": {
+        "description": "Returns the caller key's limits, spent amounts including in-flight holds, remaining room, and minimum remaining_usd.",
+        "operationId": "get_caller_key",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyStatus"
+                }
+              }
+            },
+            "description": "Caller key budget status."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "callerBearer": []
+          },
+          {
+            "callerApiKey": []
+          },
+          {
+            "callerGoogHeaderKey": []
+          }
+        ],
+        "summary": "Get caller key budget status",
+        "tags": [
+          "caller"
+        ]
+      }
+    },
+    "/v1/messages": {
+      "post": {
+        "description": "Pass-through inference call. Request body bytes are forwarded unchanged except for replacing model. Forwarded request headers: Content-Type, Accept, User-Agent, Anthropic-Version, Anthropic-Beta, X-Codex-Beta-Features, Session-Id, X-Session-Id, Http-Referer, X-Title, X-Openrouter-Title. Returned backend headers: Content-Type, Content-Length, Content-Encoding, Cache-Control, X-Accel-Buffering, Retry-After, Retry-After-Ms, X-Should-Retry, Request-Id, X-Request-Id, X-Generation-Id, Openai-Model, X-Reasoning-Included. Body caps: 67108864 bytes (64 MiB) per request, 64 MiB per key in flight, 256 MiB total in flight, nesting depth 64, and 500000 commas, arrays, and objects. Unknown non-null top-level fields return HTTP 400; null values pass through.",
+        "operationId": "create_message",
+        "parameters": [
+          {
+            "description": "Optional beta parameter forwarded for Anthropic clients. Any other query parameter returns HTTP 400.",
+            "in": "query",
+            "name": "beta",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnthropicMessagesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Upstream backend response passed through unchanged with gateway headers added.",
+            "headers": {
+              "X-Inference-Backend": {
+                "$ref": "#/components/headers/X-Inference-Backend"
+              },
+              "X-Inference-Control-Call": {
+                "$ref": "#/components/headers/X-Inference-Control-Call"
+              },
+              "X-Inference-Control-Remaining-USD": {
+                "$ref": "#/components/headers/X-Inference-Control-Remaining-USD"
+              },
+              "X-Inference-Model": {
+                "$ref": "#/components/headers/X-Inference-Model"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Invalid request, malformed JSON, unknown non-null field, or body parsing limit exceeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Key spending or token budget limit exceeded, or request exceeds the whole limit."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Key restriction or model/backend permission denied."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Requested resource or model does not exist."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Compressed request body (Content-Encoding) is not accepted."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Rate limit, max-in-flight cap, or per-key in-flight body memory cap exceeded.",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "No eligible backend answered successfully."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Gateway in-flight body memory cap exceeded or database unavailable.",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "callerBearer": []
+          },
+          {
+            "callerApiKey": []
+          },
+          {
+            "callerGoogHeaderKey": []
+          }
+        ],
+        "summary": "Send an Anthropic Messages request",
+        "tags": [
+          "inference"
+        ]
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "operationId": "list_models",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelListResponse"
+                }
+              }
+            },
+            "description": "Models available to this key."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "callerBearer": []
+          },
+          {
+            "callerApiKey": []
+          },
+          {
+            "callerGoogHeaderKey": []
+          }
+        ],
+        "summary": "List models allowed for the caller key",
+        "tags": [
+          "caller"
+        ]
+      }
+    },
+    "/v1/responses": {
+      "post": {
+        "description": "Pass-through inference call. Request body bytes are forwarded unchanged except for replacing model. Forwarded request headers: Content-Type, Accept, User-Agent, Anthropic-Version, Anthropic-Beta, X-Codex-Beta-Features, Session-Id, X-Session-Id, Http-Referer, X-Title, X-Openrouter-Title. Returned backend headers: Content-Type, Content-Length, Content-Encoding, Cache-Control, X-Accel-Buffering, Retry-After, Retry-After-Ms, X-Should-Retry, Request-Id, X-Request-Id, X-Generation-Id, Openai-Model, X-Reasoning-Included. Body caps: 67108864 bytes (64 MiB) per request, 64 MiB per key in flight, 256 MiB total in flight, nesting depth 64, and 500000 commas, arrays, and objects. Unknown non-null top-level fields return HTTP 400; null values pass through.",
+        "operationId": "create_response",
+        "parameters": [
+          {
+            "description": "Optional beta parameter forwarded for Anthropic clients. Any other query parameter returns HTTP 400.",
+            "in": "query",
+            "name": "beta",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenAIResponsesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Upstream backend response passed through unchanged with gateway headers added.",
+            "headers": {
+              "X-Inference-Backend": {
+                "$ref": "#/components/headers/X-Inference-Backend"
+              },
+              "X-Inference-Control-Call": {
+                "$ref": "#/components/headers/X-Inference-Control-Call"
+              },
+              "X-Inference-Control-Remaining-USD": {
+                "$ref": "#/components/headers/X-Inference-Control-Remaining-USD"
+              },
+              "X-Inference-Model": {
+                "$ref": "#/components/headers/X-Inference-Model"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Invalid request, malformed JSON, unknown non-null field, or body parsing limit exceeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Key spending or token budget limit exceeded, or request exceeds the whole limit."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Key restriction or model/backend permission denied."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Requested resource or model does not exist."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Compressed request body (Content-Encoding) is not accepted."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Rate limit, max-in-flight cap, or per-key in-flight body memory cap exceeded.",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "No eligible backend answered successfully."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Gateway in-flight body memory cap exceeded or database unavailable.",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "callerBearer": []
+          },
+          {
+            "callerApiKey": []
+          },
+          {
+            "callerGoogHeaderKey": []
+          }
+        ],
+        "summary": "Send an OpenAI Responses request",
+        "tags": [
+          "inference"
+        ]
+      }
+    },
+    "/v1beta/models": {
+      "get": {
+        "operationId": "list_gemini_models",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "pageSize",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "pageToken",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiModelList"
+                }
+              }
+            },
+            "description": "Gemini models available to this key."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Invalid request, invalid path encoding, unsupported query parameter, unknown non-null field, cachedContent set, or body limit exceeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired caller key."
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "HTTP method not allowed on this Gemini endpoint."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "callerBearer": []
+          },
+          {
+            "callerApiKey": []
+          },
+          {
+            "callerGoogHeaderKey": []
+          },
+          {
+            "callerGoogQueryKey": []
+          }
+        ],
+        "summary": "List Gemini models allowed for the caller key",
+        "tags": [
+          "caller"
+        ]
+      }
+    },
+    "/v1beta/models/{model}:countTokens": {
+      "post": {
+        "description": "Pass-through Google Gemini call. Percent-encoded path characters and unsupported query parameters return HTTP 400. Forwarded request headers: Content-Type, Accept, User-Agent, X-Goog-Api-Client. Returned backend headers: Content-Type, Content-Length, Content-Encoding, Cache-Control, X-Accel-Buffering, Retry-After, Retry-After-Ms, X-Should-Retry, Request-Id, X-Request-Id, X-Generation-Id, Openai-Model, X-Reasoning-Included. Body caps: 67108864 bytes (64 MiB) per request, 64 MiB per key in flight, 256 MiB total in flight, nesting depth 64, and 500000 commas, arrays, and objects. Non-null cachedContent or cached_content returns HTTP 400; other top-level fields pass through.",
+        "operationId": "gemini_count_tokens",
+        "parameters": [
+          {
+            "description": "Gemini model ID without a models/ prefix.",
+            "in": "path",
+            "name": "model",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "pattern": "^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GeminiCountTokensRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Upstream Gemini response passed through unchanged with gateway headers added.",
+            "headers": {
+              "X-Inference-Backend": {
+                "$ref": "#/components/headers/X-Inference-Backend"
+              },
+              "X-Inference-Control-Call": {
+                "$ref": "#/components/headers/X-Inference-Control-Call"
+              },
+              "X-Inference-Control-Remaining-USD": {
+                "$ref": "#/components/headers/X-Inference-Control-Remaining-USD"
+              },
+              "X-Inference-Model": {
+                "$ref": "#/components/headers/X-Inference-Model"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Invalid request, invalid path encoding, unsupported query parameter, unknown non-null field, cachedContent set, or body limit exceeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired caller key."
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Key spending or token budget limit exceeded."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Key restriction or model/backend permission denied."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Unsupported Gemini endpoint or model not found."
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "HTTP method not allowed on this Gemini endpoint."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Compressed request body (Content-Encoding) is not accepted."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Rate limit, max-in-flight cap, or per-key in-flight body memory cap exceeded.",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "No eligible Gemini backend answered successfully."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Gateway in-flight body memory cap exceeded.",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "callerBearer": []
+          },
+          {
+            "callerApiKey": []
+          },
+          {
+            "callerGoogHeaderKey": []
+          },
+          {
+            "callerGoogQueryKey": []
+          }
+        ],
+        "summary": "Send a Gemini countTokens request",
+        "tags": [
+          "inference"
+        ]
+      }
+    },
+    "/v1beta/models/{model}:generateContent": {
+      "post": {
+        "description": "Pass-through Google Gemini call. Percent-encoded path characters and unsupported query parameters return HTTP 400. Forwarded request headers: Content-Type, Accept, User-Agent, X-Goog-Api-Client. Returned backend headers: Content-Type, Content-Length, Content-Encoding, Cache-Control, X-Accel-Buffering, Retry-After, Retry-After-Ms, X-Should-Retry, Request-Id, X-Request-Id, X-Generation-Id, Openai-Model, X-Reasoning-Included. Body caps: 67108864 bytes (64 MiB) per request, 64 MiB per key in flight, 256 MiB total in flight, nesting depth 64, and 500000 commas, arrays, and objects. Unknown non-null top-level fields return HTTP 400; null values pass through.",
+        "operationId": "gemini_generate_content",
+        "parameters": [
+          {
+            "description": "Gemini model ID without a models/ prefix.",
+            "in": "path",
+            "name": "model",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "pattern": "^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GeminiGenerateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Upstream Gemini response passed through unchanged with gateway headers added.",
+            "headers": {
+              "X-Inference-Backend": {
+                "$ref": "#/components/headers/X-Inference-Backend"
+              },
+              "X-Inference-Control-Call": {
+                "$ref": "#/components/headers/X-Inference-Control-Call"
+              },
+              "X-Inference-Control-Remaining-USD": {
+                "$ref": "#/components/headers/X-Inference-Control-Remaining-USD"
+              },
+              "X-Inference-Model": {
+                "$ref": "#/components/headers/X-Inference-Model"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Invalid request, invalid path encoding, unsupported query parameter, unknown non-null field, cachedContent set, or body limit exceeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired caller key."
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Key spending or token budget limit exceeded."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Key restriction or model/backend permission denied."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Unsupported Gemini endpoint or model not found."
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "HTTP method not allowed on this Gemini endpoint."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Compressed request body (Content-Encoding) is not accepted."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Rate limit, max-in-flight cap, or per-key in-flight body memory cap exceeded.",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "No eligible Gemini backend answered successfully."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Gateway in-flight body memory cap exceeded.",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "callerBearer": []
+          },
+          {
+            "callerApiKey": []
+          },
+          {
+            "callerGoogHeaderKey": []
+          },
+          {
+            "callerGoogQueryKey": []
+          }
+        ],
+        "summary": "Send a Gemini generateContent request",
+        "tags": [
+          "inference"
+        ]
+      }
+    },
+    "/v1beta/models/{model}:streamGenerateContent": {
+      "post": {
+        "description": "Pass-through Google Gemini call. Percent-encoded path characters and unsupported query parameters return HTTP 400. Forwarded request headers: Content-Type, Accept, User-Agent, X-Goog-Api-Client. Returned backend headers: Content-Type, Content-Length, Content-Encoding, Cache-Control, X-Accel-Buffering, Retry-After, Retry-After-Ms, X-Should-Retry, Request-Id, X-Request-Id, X-Generation-Id, Openai-Model, X-Reasoning-Included. Body caps: 67108864 bytes (64 MiB) per request, 64 MiB per key in flight, 256 MiB total in flight, nesting depth 64, and 500000 commas, arrays, and objects. Unknown non-null top-level fields return HTTP 400; null values pass through.",
+        "operationId": "gemini_stream_generate_content",
+        "parameters": [
+          {
+            "description": "Gemini model ID without a models/ prefix.",
+            "in": "path",
+            "name": "model",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "pattern": "^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Set to sse to request server-sent events.",
+            "in": "query",
+            "name": "alt",
+            "required": false,
+            "schema": {
+              "const": "sse",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GeminiGenerateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Upstream Gemini response passed through unchanged with gateway headers added.",
+            "headers": {
+              "X-Inference-Backend": {
+                "$ref": "#/components/headers/X-Inference-Backend"
+              },
+              "X-Inference-Control-Call": {
+                "$ref": "#/components/headers/X-Inference-Control-Call"
+              },
+              "X-Inference-Control-Remaining-USD": {
+                "$ref": "#/components/headers/X-Inference-Control-Remaining-USD"
+              },
+              "X-Inference-Model": {
+                "$ref": "#/components/headers/X-Inference-Model"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Invalid request, invalid path encoding, unsupported query parameter, unknown non-null field, cachedContent set, or body limit exceeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired caller key."
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Key spending or token budget limit exceeded."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Key restriction or model/backend permission denied."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Unsupported Gemini endpoint or model not found."
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "HTTP method not allowed on this Gemini endpoint."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Compressed request body (Content-Encoding) is not accepted."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Rate limit, max-in-flight cap, or per-key in-flight body memory cap exceeded.",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "No eligible Gemini backend answered successfully."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeminiError"
+                }
+              }
+            },
+            "description": "Gateway in-flight body memory cap exceeded.",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "callerBearer": []
+          },
+          {
+            "callerApiKey": []
+          },
+          {
+            "callerGoogHeaderKey": []
+          },
+          {
+            "callerGoogQueryKey": []
+          }
+        ],
+        "summary": "Send a Gemini streamGenerateContent request",
+        "tags": [
+          "inference"
+        ]
+      }
+    }
+  },
+  "servers": [
+    {
+      "description": "Default local IC_LISTEN address.",
+      "url": "http://127.0.0.1:8080"
+    }
+  ],
+  "tags": [
+    {
+      "description": "Gateway administration endpoints authenticated with IC_ADMIN_TOKEN.",
+      "name": "admin"
+    },
+    {
+      "description": "Caller self-inspection and model discovery endpoints authenticated with a caller key.",
+      "name": "caller"
+    },
+    {
+      "description": "Health and Prometheus metrics endpoints.",
+      "name": "ops"
+    },
+    {
+      "description": "Raw-byte pass-through model inference endpoints. Use official Anthropic, OpenAI, or Google SDKs rather than generated client stubs for these operations.",
+      "name": "inference"
+    }
+  ]
+}
