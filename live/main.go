@@ -1,12 +1,11 @@
 // Live sends a few small calls through a running gateway to real backends, and checks that what each one cost
 // was held for it. A fake backend cannot show how a real one reads a request or reports its use. It spends
-// money, so without -spend it only lists the calls.
+// money, so without --spend it only lists the calls.
 package main
 
 import (
 	"bytes"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +13,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/spf13/pflag"
 )
 
 const (
@@ -199,7 +200,8 @@ func (g gateway) try(p probe, secret string) (line, problem, unchecked string) {
 }
 
 func run(args []string, out io.Writer) error {
-	flags := flag.NewFlagSet("live", flag.ContinueOnError)
+	// pflag reads a long option only with two dashes, so that it cannot be mistaken for a cluster of short ones.
+	flags := pflag.NewFlagSet("live", pflag.ContinueOnError)
 	flags.SetOutput(out)
 	address := flags.String("url", "http://127.0.0.1:8080", "the address of the gateway")
 	spend := flags.Float64("spend", 0, "the most dollars to spend; without it, the calls are listed and none is made")
@@ -276,7 +278,7 @@ func run(args []string, out io.Writer) error {
 		}
 	}
 	if *spend <= 0 {
-		fmt.Fprintln(out, "No call was made. Pass -spend with the most dollars to spend to make them.")
+		fmt.Fprintln(out, "No call was made. Pass --spend with the most dollars to spend to make them.")
 		return nil
 	}
 	fmt.Fprintf(out, "%d passed, %d failed, %d not checked. The gateway counted $%.6f. Compare it with what each backend bills.\n", passed, failed, unchecked, total)
