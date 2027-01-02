@@ -2391,11 +2391,15 @@ func TestVersionFlag(t *testing.T) {
 	version = "v1.2.3-test"
 
 	var out bytes.Buffer
-	if err := run([]string{"-version"}, &out, slog.New(slog.NewJSONHandler(io.Discard, nil))); err != nil {
-		t.Fatalf("run -version: %v", err)
+	if err := run([]string{"--version"}, &out, slog.New(slog.NewJSONHandler(io.Discard, nil))); err != nil {
+		t.Fatalf("run --version: %v", err)
 	}
 	if out.String() != "v1.2.3-test\n" {
-		t.Errorf("-version output: got %q, want %q", out.String(), "v1.2.3-test\n")
+		t.Errorf("--version output: got %q, want %q", out.String(), "v1.2.3-test\n")
+	}
+	out.Reset()
+	if err := run([]string{"-version"}, &out, slog.New(slog.NewJSONHandler(io.Discard, nil))); err == nil || out.Len() != 0 {
+		t.Errorf("run -version with one dash: got error %v and output %q, want it refused", err, out.String())
 	}
 }
 

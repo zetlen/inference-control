@@ -43,7 +43,7 @@ The variables below enable error reporting for panics and unexpected errors to a
 
 Reported events contain the log message, error types, stack trace, call ID, backend name, and host name. Error text not written by the gateway is omitted so request text cannot leak. Repeated failures report at most once every 10 minutes.
 
-`GET /healthz` checks Postgres reachability with a 2-second timeout without requiring credentials or calling AI backends. Run `inference-control -version` to print the embedded version string and exit 0 without setting `IC_ADMIN_TOKEN` or `IC_DATABASE_URL`. The version defaults to `dev` and is set at build time with `-ldflags "-X main.version=..."`.
+`GET /healthz` checks Postgres reachability with a 2-second timeout without requiring credentials or calling AI backends. Run `inference-control --version` to print the embedded version string and exit 0 without setting `IC_ADMIN_TOKEN` or `IC_DATABASE_URL`. The version defaults to `dev` and is set at build time with `-ldflags "-X main.version=..."`.
 
 ### Upgrade
 
