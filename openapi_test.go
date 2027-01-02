@@ -831,6 +831,38 @@ func buildOpenAPI() ([]byte, error) {
 				),
 			},
 		},
+		"/api/keys/{id}/usage": obj{
+			"get": obj{
+				"operationId": "get_key_usage",
+				"tags":        []string{"admin"},
+				"summary":     "Get a key's budget status",
+				"description": "Returns what GET /v1/key returns to the key's caller: its limits, spent amounts including in-flight holds, remaining room, and minimum remaining_usd.",
+				"security":    adminSecurity,
+				"parameters": []obj{
+					{"name": "id", "in": "path", "required": true, "schema": obj{"type": "integer", "format": "int64"}},
+				},
+				"responses": mergeResponses(
+					obj{"200": jsonResponse(refSchema("KeyStatus"), "Key budget status.", nil)},
+					v1ErrorResponses(401, 404, 500),
+				),
+			},
+		},
+		"/api/keys/{id}/reset": obj{
+			"post": obj{
+				"operationId": "reset_key",
+				"tags":        []string{"admin"},
+				"summary":     "Reset a key's limits",
+				"description": "Sets the key's reset_at to now. Calls that began before it, including calls still running, stop counting against every limit of the key. Their records remain. Returns the key's budget status after the reset.",
+				"security":    adminSecurity,
+				"parameters": []obj{
+					{"name": "id", "in": "path", "required": true, "schema": obj{"type": "integer", "format": "int64"}},
+				},
+				"responses": mergeResponses(
+					obj{"200": jsonResponse(refSchema("KeyStatus"), "Key budget status after the reset.", nil)},
+					v1ErrorResponses(401, 404, 500),
+				),
+			},
+		},
 		"/api/keys/{id}": obj{
 			"delete": obj{
 				"operationId": "revoke_key",
@@ -1674,6 +1706,10 @@ func TestOpenAPILiveResponses(t *testing.T) {
 	call("GET", "/api/keys", "/api/keys", testAdmin, "", 200)
 	call("PUT", fmt.Sprintf("/api/keys/%d/limits", usdKey.ID), "/api/keys/{id}/limits", testAdmin, `[{"period":"day","usd":10}]`, 200)
 	call("PUT", "/api/keys/999999/limits", "/api/keys/{id}/limits", testAdmin, `[{"period":"day","usd":10}]`, 404)
+	call("GET", fmt.Sprintf("/api/keys/%d/usage", usdKey.ID), "/api/keys/{id}/usage", testAdmin, "", 200)
+	call("GET", "/api/keys/999999/usage", "/api/keys/{id}/usage", testAdmin, "", 404)
+	call("POST", fmt.Sprintf("/api/keys/%d/reset", usdKey.ID), "/api/keys/{id}/reset", testAdmin, "", 200)
+	call("POST", "/api/keys/999999/reset", "/api/keys/{id}/reset", testAdmin, "", 404)
 
 	call("GET", "/api/rules", "/api/rules", testAdmin, "", 200)
 	call("PUT", "/api/rules", "/api/rules", testAdmin, `not-valid`, 400)

@@ -114,6 +114,22 @@ curl localhost:8080/api/keys \
 
 This mints a key with a daily spend cap and rolling per-minute rate limits. `hour` counts the last 60 minutes and `minute` counts the last 60 seconds. `calls` counts each backend attempt, and `tokens` counts running calls at their maximum possible usage. Keys restricted to `models` cannot invoke tools that choose a model of their own, such as `openrouter:advisor`, `openrouter:fusion`, or `image_generation`. `allow_model_fallback` defaults to `true`. `allow_paid_fallback` defaults to `false`.
 
+### The `inco` command line
+
+`inco` lists keys, shows what a key has spent, and resets a key's limits, through the same admin API.
+
+```sh
+go install github.com/zetlen/inference-control/cmd/inco@latest
+export INCO_URL=https://gateway.example.com INCO_TOKEN=$IC_ADMIN_TOKEN
+inco keys
+inco usage interviews
+inco reset interviews
+```
+
+These commands install `inco`, point it at a server with the administrator token, and run each command once. `INCO_URL` defaults to `http://127.0.0.1:8080`. A key is named by its id or its name.
+
+`inco reset` calls `POST /api/keys/{id}/reset`. Calls that began before the reset, including calls still running, stop counting against every limit of the key. Their records stay in `/api/calls` and `/metrics`.
+
 ### Rules
 
 Fallback chains and named restriction sets live in one [KDL](https://github.com/kdl-org/kdl) document:

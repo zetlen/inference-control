@@ -155,6 +155,8 @@ The gateway holds each key to its limits:
 - **When a limit is reached**, the next call is refused with a message that names the limit and the time
   it resets, or for an hour, the time room starts to come back.
 - **An expired or revoked key** is refused from that moment.
+- **An administrator can reset a key's limits**, such as after a runaway program used them up. The calls
+  made before the reset stop counting against the key, and their records stay.
 - **A field that the gateway does not know** at the top of a request is refused in every format, because it could
   make the call cost more than is held for it.
 - **What reading a call costs** is bounded. A body is refused before it is parsed when it is larger than 64 MiB
