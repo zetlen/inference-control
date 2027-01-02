@@ -1,4 +1,4 @@
-.PHONY: check test image
+.PHONY: check test image inco
 
 IMAGE ?= inference-control:dev
 VERSION ?= dev
@@ -22,3 +22,13 @@ test: check
 # Builds the container image locally for the host platform.
 image:
 	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE) .
+
+# Builds inco for each platform that CI runners download it for, into dist/ with a checksum file. The
+# release workflow attaches these files to the GitHub release.
+INCO_PLATFORMS = linux/amd64 linux/arm64 darwin/arm64
+inco:
+	rm -rf dist && mkdir dist
+	for p in $(INCO_PLATFORMS); do \
+		CGO_ENABLED=0 GOOS=$${p%/*} GOARCH=$${p#*/} go build -trimpath -ldflags="-s -w -X github.com/zetlen/inference-control/internal/inco.Version=$(VERSION)" -o dist/inco-$${p%/*}-$${p#*/} ./cmd/inco || exit 1; \
+	done
+	cd dist && shasum -a 256 inco-* > SHA256SUMS

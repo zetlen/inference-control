@@ -116,17 +116,24 @@ This mints a key with a daily spend cap and rolling per-minute rate limits. `hou
 
 ### The `inco` command line
 
-`inco` lists keys, shows what a key has spent, and resets a key's limits, through the same admin API.
+`inco` lists keys, shows what a key has spent, and resets a key's limits, through the same admin API. Each release has an `inco` binary for `linux-amd64`, `linux-arm64` and `darwin-arm64`, and a `SHA256SUMS` file.
 
 ```sh
-go install github.com/zetlen/inference-control/cmd/inco@latest
+curl -fsSLO https://github.com/zetlen/inference-control/releases/latest/download/inco-linux-amd64
+curl -fsSL https://github.com/zetlen/inference-control/releases/latest/download/SHA256SUMS | sha256sum -c --ignore-missing
+install -m 755 inco-linux-amd64 /usr/local/bin/inco
+```
+
+These commands download the newest release of `inco` for one platform, check the download against the release's checksums, and install it. To pin a release, replace `latest/download` with `download/` and its tag, such as `download/v1.2.3`. `go install github.com/zetlen/inference-control/cmd/inco@latest` builds it from source. `inco --version` prints the release a binary was built from.
+
+```sh
 export INCO_URL=https://gateway.example.com INCO_TOKEN=$IC_ADMIN_TOKEN
 inco keys
 inco usage interviews
 inco reset interviews
 ```
 
-These commands install `inco`, point it at a server with the administrator token, and run each command once. `INCO_URL` defaults to `http://127.0.0.1:8080`. A key is named by its id or its name.
+These commands point `inco` at a server with the administrator token, and run each command once. `INCO_URL` defaults to `http://127.0.0.1:8080`. A key is named by its id or its name.
 
 `inco reset` calls `POST /api/keys/{id}/reset`. Calls that began before the reset, including calls still running, stop counting against every limit of the key. Their records stay in `/api/calls` and `/metrics`.
 
