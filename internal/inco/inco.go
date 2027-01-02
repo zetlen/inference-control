@@ -21,7 +21,7 @@ Commands:
   usage KEY    Show what a key has spent against each of its limits.
   reset KEY    Stop the calls made so far from counting against a key's limits.
 
-KEY is a key's id or its name. inco -version prints the version.
+KEY is a key's id or its name. inco --version prints the version.
 
 Environment:
   INCO_URL     The server's address. Default: http://127.0.0.1:8080
@@ -38,11 +38,11 @@ func Run(args []string, getenv func(string) string, now time.Time, stdout, stder
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
-	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+	if args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprint(stdout, usage)
 		return 0
 	}
-	if args[0] == "-version" || args[0] == "--version" {
+	if args[0] == "--version" {
 		fmt.Fprintln(stdout, Version)
 		return 0
 	}

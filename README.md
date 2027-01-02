@@ -124,7 +124,7 @@ curl -fsSL https://github.com/zetlen/inference-control/releases/latest/download/
 install -m 755 inco-linux-amd64 /usr/local/bin/inco
 ```
 
-These commands download the newest release of `inco` for one platform, check the download against the release's checksums, and install it. To pin a release, replace `latest/download` with `download/` and its tag, such as `download/v1.2.3`. `go install github.com/zetlen/inference-control/cmd/inco@latest` builds it from source. `inco -version` prints the release a binary was built from.
+These commands download the newest release of `inco` for one platform, check the download against the release's checksums, and install it. To pin a release, replace `latest/download` with `download/` and its tag, such as `download/v1.2.3`. `go install github.com/zetlen/inference-control/cmd/inco@latest` builds it from source. `inco --version` prints the release a binary was built from.
 
 ```sh
 export INCO_URL=https://gateway.example.com INCO_TOKEN=$IC_ADMIN_TOKEN
