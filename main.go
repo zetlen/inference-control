@@ -3,7 +3,6 @@ package main
 
 import (
 	"context"
-	"flag"
 	"fmt"
 	"io"
 	stdlog "log"
@@ -26,15 +25,13 @@ func main() {
 }
 
 func run(args []string, out io.Writer, log *slog.Logger) error {
-	flags := flag.NewFlagSet("inference-control", flag.ContinueOnError)
-	flags.SetOutput(os.Stderr)
-	showVersion := flags.Bool("version", false, "print version and exit")
-	if err := flags.Parse(args); err != nil {
-		return err
-	}
-	if *showVersion {
+	// A long option has two dashes, so that it cannot be mistaken for a cluster of short ones.
+	switch {
+	case len(args) == 1 && args[0] == "--version":
 		_, err := fmt.Fprintln(out, version)
 		return err
+	case len(args) > 0:
+		return fmt.Errorf("inference-control takes no arguments but --version, and was given %q", args)
 	}
 	errs := startReporting(os.Getenv, time.Now, log)
 	defer errs.crash()
