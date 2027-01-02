@@ -520,6 +520,13 @@
           "name": {
             "type": "string"
           },
+          "reset_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "revoked_at": {
             "format": "date-time",
             "type": [
@@ -548,6 +555,7 @@
           "limits",
           "models",
           "name",
+          "reset_at",
           "revoked_at",
           "rules",
           "secret"
@@ -735,6 +743,13 @@
           "name": {
             "type": "string"
           },
+          "reset_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "revoked_at": {
             "format": "date-time",
             "type": [
@@ -759,6 +774,7 @@
           "limits",
           "models",
           "name",
+          "reset_at",
           "revoked_at",
           "rules"
         ],
@@ -2325,6 +2341,74 @@
         ]
       }
     },
+    "/api/keys/{id}/reset": {
+      "post": {
+        "description": "Sets the key's reset_at to now. Calls that began before it, including calls still running, stop counting against every limit of the key. Their records remain. Returns the key's budget status after the reset.",
+        "operationId": "reset_key",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyStatus"
+                }
+              }
+            },
+            "description": "Key budget status after the reset."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Requested resource or model does not exist."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "adminBearer": []
+          }
+        ],
+        "summary": "Reset a key's limits",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
     "/api/keys/{id}/rules": {
       "put": {
         "operationId": "set_key_rules",
@@ -2407,6 +2491,74 @@
           }
         ],
         "summary": "Assign or clear a key's rule set",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/keys/{id}/usage": {
+      "get": {
+        "description": "Returns what GET /v1/key returns to the key's caller: its limits, spent amounts including in-flight holds, remaining room, and minimum remaining_usd.",
+        "operationId": "get_key_usage",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyStatus"
+                }
+              }
+            },
+            "description": "Key budget status."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Missing, unknown, revoked, or expired credentials."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Requested resource or model does not exist."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalError"
+                }
+              }
+            },
+            "description": "Unexpected gateway failure."
+          }
+        },
+        "security": [
+          {
+            "adminBearer": []
+          }
+        ],
+        "summary": "Get a key's budget status",
         "tags": [
           "admin"
         ]

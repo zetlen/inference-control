@@ -346,7 +346,8 @@ func TestMetricsCountCallsSettledBeforeTheUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := x.scrapeMetrics()
-	if _, err := x.s.store.db.Exec(ctx, "DROP TABLE call_totals; DELETE FROM schema_versions WHERE version = 3"); err != nil {
+	// The database of a program at version 2.
+	if _, err := x.s.store.db.Exec(ctx, "DROP TABLE call_totals; ALTER TABLE keys DROP COLUMN reset_at; DELETE FROM schema_versions WHERE version >= 3"); err != nil {
 		t.Fatal(err)
 	}
 	if err := migrate(ctx, x.s.store.db); err != nil {

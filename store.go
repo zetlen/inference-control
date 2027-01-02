@@ -127,7 +127,8 @@ type amounts struct {
 
 // used is what counts against the limit now. A period that moves with the clock also counts the use of a
 // call that began before it and ran into it, because the call may have spent its cost within the period.
-func (l limit) used(ctx context.Context, tx pgx.Tx, keyID int64, now time.Time) (a amounts, err error) {
+// A call that began before the key's reset does not count.
+func (l limit) used(ctx context.Context, tx pgx.Tx, k key, now time.Time) (a amounts, err error) {
 	from, _ := l.window(now)
 	began := from
 	if l.moving() > 0 {
@@ -135,10 +136,13 @@ func (l limit) used(ctx context.Context, tx pgx.Tx, keyID int64, now time.Time) 
 		// leaves room for the time it takes to record an end.
 		began = from.Add(-2 * maxCall)
 	}
+	if k.ResetAt != nil && k.ResetAt.After(began) {
+		began = *k.ResetAt
+	}
 	var ended, started *time.Time
 	err = tx.QueryRow(ctx, `SELECT coalesce(sum(tokens), 0)::bigint, coalesce(sum(cost_nano), 0)::bigint, count(*) FILTER (WHERE started_at >= $3),
 		min(ended_at) FILTER (WHERE tokens > 0 OR cost_nano > 0), min(started_at) FILTER (WHERE started_at >= $3)
-		FROM calls WHERE key_id = $1 AND started_at >= $2 AND (ended_at IS NULL OR ended_at >= $3)`, keyID, began, from).Scan(&a.tokens, &a.cost, &a.calls, &ended, &started)
+		FROM calls WHERE key_id = $1 AND started_at >= $2 AND (ended_at IS NULL OR ended_at >= $3)`, k.ID, began, from).Scan(&a.tokens, &a.cost, &a.calls, &ended, &started)
 	if l.moving() > 0 {
 		a.useFrees, a.callFrees = later(ended, l.moving()), later(started, l.moving())
 	}
@@ -162,6 +166,7 @@ type key struct {
 	CreatedAt          time.Time    `json:"created_at"`
 	ExpiresAt          *time.Time   `json:"expires_at"`
 	RevokedAt          *time.Time   `json:"revoked_at"`
+	ResetAt            *time.Time   `json:"reset_at"` // calls that began before it do not count against the limits
 	AllowModelFallback bool         `json:"allow_model_fallback"`
 	AllowPaidFallback  bool         `json:"allow_paid_fallback"`
 	Rules              *string      `json:"rules"` // the named set that Restrictions come from
@@ -178,10 +183,10 @@ func (k key) limitsTokens() bool {
 	return false
 }
 
-const keyColumns = "id, name, limits, backends, models, created_at, expires_at, revoked_at, allow_model_fallback, allow_paid_fallback, rules, coalesce((SELECT restrictions FROM rule_sets s WHERE s.name = rules), '{}')"
+const keyColumns = "id, name, limits, backends, models, created_at, expires_at, revoked_at, reset_at, allow_model_fallback, allow_paid_fallback, rules, coalesce((SELECT restrictions FROM rule_sets s WHERE s.name = rules), '{}')"
 
 func scanKey(row pgx.CollectableRow) (k key, err error) {
-	err = row.Scan(&k.ID, &k.Name, &k.Limits, &k.Backends, &k.Models, &k.CreatedAt, &k.ExpiresAt, &k.RevokedAt, &k.AllowModelFallback, &k.AllowPaidFallback, &k.Rules, &k.Restrictions)
+	err = row.Scan(&k.ID, &k.Name, &k.Limits, &k.Backends, &k.Models, &k.CreatedAt, &k.ExpiresAt, &k.RevokedAt, &k.ResetAt, &k.AllowModelFallback, &k.AllowPaidFallback, &k.Rules, &k.Restrictions)
 	return
 }
 
@@ -202,6 +207,18 @@ func (s *store) mint(ctx context.Context, k key) (key, string, error) {
 func (s *store) keys(ctx context.Context) ([]key, error) {
 	rows, _ := s.db.Query(ctx, "SELECT "+keyColumns+" FROM keys ORDER BY id")
 	return pgx.CollectRows(rows, scanKey)
+}
+
+func (s *store) keyByID(ctx context.Context, id int64) (key, error) {
+	rows, _ := s.db.Query(ctx, "SELECT "+keyColumns+" FROM keys WHERE id = $1", id)
+	return pgx.CollectExactlyOneRow(rows, scanKey)
+}
+
+// reset makes the calls that began before now stop counting against the key's limits. It locks the key as
+// a hold does, so a call held at the same moment counts either before the reset or after it.
+func (s *store) reset(ctx context.Context, id int64, now time.Time) (bool, error) {
+	t, err := s.db.Exec(ctx, "UPDATE keys SET reset_at = $2 WHERE id = $1", id, now)
+	return t.RowsAffected() == 1, err
 }
 
 func (s *store) keyBySecret(ctx context.Context, secret string) (key, error) {
@@ -426,7 +443,7 @@ func (s *store) hold(ctx context.Context, c call, now time.Time) (int64, *usd, e
 	var remainingUSD *usd
 	for _, l := range k.Limits {
 		// ponytail: adds up the key's calls each time; keep running totals if a key makes millions in a period.
-		used, err := l.used(ctx, tx, k.ID, now)
+		used, err := l.used(ctx, tx, k, now)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -598,7 +615,7 @@ func (s *store) keyStatus(ctx context.Context, k key, now time.Time) (keyStatus,
 	}
 	for _, l := range k.Limits {
 		_, to := l.window(now)
-		used, err := l.used(ctx, tx, k.ID, now)
+		used, err := l.used(ctx, tx, k, now)
 		if err != nil {
 			return keyStatus{}, err
 		}

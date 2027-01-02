@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"strings"
@@ -101,8 +102,9 @@ func TestStartsAtOnceMigrateOnce(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if n := read(t, db, "SELECT count(*)::text FROM schema_versions"); n != "3" {
-		t.Errorf("%s versions are recorded, want 3", n)
+	files, _ := fs.Glob(migrations, "migrations/*.sql")
+	if n, want := read(t, db, "SELECT count(*)::text FROM schema_versions"), fmt.Sprint(len(files)); n != want {
+		t.Errorf("%s versions are recorded, want %s", n, want)
 	}
 }
 

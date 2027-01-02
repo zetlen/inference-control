@@ -94,6 +94,15 @@ func (s *server) adminRoutes(mux *http.ServeMux) {
 		ok, err := s.store.setKeyRules(r.Context(), id, name)
 		return found(ok, noSuchRules(err, name))
 	})
+	route("GET /api/keys/{id}/usage", s.keyUsage)
+	route("POST /api/keys/{id}/reset", func(r *http.Request) (int, any, error) {
+		id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+		ok, err := s.store.reset(r.Context(), id, s.now())
+		if err != nil || !ok {
+			return found(ok, err)
+		}
+		return s.keyUsage(r)
+	})
 	// A revoked key stays, because its calls name it.
 	route("DELETE /api/keys/{id}", func(r *http.Request) (int, any, error) {
 		id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -113,6 +122,20 @@ func (s *server) adminRoutes(mux *http.ServeMux) {
 	route("DELETE /api/rules", func(r *http.Request) (int, any, error) {
 		return found(true, s.store.setRules(r.Context(), "", rules{Fallbacks: map[string][]string{}}))
 	})
+}
+
+// keyUsage is what GET /v1/key tells the key's caller, for the administrator.
+func (s *server) keyUsage(r *http.Request) (int, any, error) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	k, err := s.store.keyByID(r.Context(), id)
+	if notFound(err) {
+		return 0, nil, missing
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+	status, err := s.store.keyStatus(r.Context(), k, s.now())
+	return 200, status, err
 }
 
 // kdlText is an answer that is sent as it is, and not as JSON.
