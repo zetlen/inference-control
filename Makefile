@@ -29,6 +29,6 @@ INCO_PLATFORMS = linux/amd64 linux/arm64 darwin/arm64
 inco:
 	rm -rf dist && mkdir dist
 	for p in $(INCO_PLATFORMS); do \
-		CGO_ENABLED=0 GOOS=$${p%/*} GOARCH=$${p#*/} go build -trimpath -ldflags="-s -w" -o dist/inco-$${p%/*}-$${p#*/} ./cmd/inco || exit 1; \
+		CGO_ENABLED=0 GOOS=$${p%/*} GOARCH=$${p#*/} go build -trimpath -ldflags="-s -w -X github.com/zetlen/inference-control/internal/inco.Version=$(VERSION)" -o dist/inco-$${p%/*}-$${p#*/} ./cmd/inco || exit 1; \
 	done
 	cd dist && shasum -a 256 inco-* > SHA256SUMS

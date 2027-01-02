@@ -107,7 +107,9 @@ jobs:
           else
             gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
           fi
-      - run: make inco
+      - env:
+          TAG: ${{ needs.check.outputs.tag }}
+        run: make inco VERSION="$TAG"
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.check.outputs.tag }}
