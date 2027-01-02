@@ -237,14 +237,14 @@ Settled cost can exceed the pre-call hold in these cases:
 
 `make test` uses fake backends. The live suite sends small calls for each format on each backend (excluding embeddings) using `check_models`, verifying hold bounds, usage parsing (including caller hang-ups), and output limits.
 
-It spends money on real backends. Without `-spend`, it prints the planned calls without sending them:
+It spends money on real backends. Without `--spend`, it prints the planned calls without sending them:
 
 ```sh
 IC_ADMIN_TOKEN=... go run ./live
-IC_ADMIN_TOKEN=... go run ./live -spend 1.00
+IC_ADMIN_TOKEN=... go run ./live --spend 1.00
 ```
 
-`-spend` caps a temporary per-backend key that expires after 1 hour and is revoked at the end. `-url` overrides `http://127.0.0.1:8080`, and `-backend` runs one backend only.
+`--spend` caps a temporary per-backend key that expires after 1 hour and is revoked at the end. `--url` overrides `http://127.0.0.1:8080`, and `--backend` runs one backend only.
 
 Run one call with Codex using:
 

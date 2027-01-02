@@ -6,6 +6,7 @@ require (
 	github.com/calico32/kdl-go v0.16.0
 	github.com/getsentry/sentry-go v0.50.1
 	github.com/jackc/pgx/v5 v5.13.0
+	github.com/spf13/pflag v1.1.0
 )
 
 require (

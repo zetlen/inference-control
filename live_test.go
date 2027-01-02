@@ -99,7 +99,7 @@ func TestTheLiveSuiteTellsAnHonestBackendFromAFalseOne(t *testing.T) {
 		fg.server.URL), 200)
 	made.Store(0)
 	live := func(args ...string) (string, error) {
-		cmd := exec.Command("go", append([]string{"run", "./live", "-url", x.url}, args...)...)
+		cmd := exec.Command("go", append([]string{"run", "./live", "--url", x.url}, args...)...)
 		cmd.Env = append(cmd.Environ(), "IC_ADMIN_TOKEN="+testAdmin)
 		out, err := cmd.CombinedOutput()
 		x.s.running.Wait()
@@ -107,16 +107,19 @@ func TestTheLiveSuiteTellsAnHonestBackendFromAFalseOne(t *testing.T) {
 	}
 
 	if out, err := live(); err != nil || made.Load() != 0 || !strings.Contains(out, "google, gemini, gemini-helium: web search") {
-		t.Errorf("without -spend: %v after %d calls\n%s", err, made.Load(), out)
+		t.Errorf("without --spend: %v after %d calls\n%s", err, made.Load(), out)
 	}
-	if out, err := live("-spend", "20"); err != nil || made.Load() != 22 || !strings.Contains(out, "22 passed, 0 failed, 0 not checked") {
+	if out, err := live("-spend", "20"); err == nil || made.Load() != 0 {
+		t.Errorf("-spend with one dash: %v after %d calls, want it refused\n%s", err, made.Load(), out)
+	}
+	if out, err := live("--spend", "20"); err != nil || made.Load() != 22 || !strings.Contains(out, "22 passed, 0 failed, 0 not checked") {
 		t.Errorf("honest backends: %v after %d calls\n%s", err, made.Load(), out)
 	}
-	if out, err := live("-spend", "0.01", "-backend", "fake"); !strings.Contains(out, "caller hangs up: the money left does not cover what the call holds: {\"error\"") {
+	if out, err := live("--spend", "0.01", "--backend", "fake"); !strings.Contains(out, "caller hangs up: the money left does not cover what the call holds: {\"error\"") {
 		t.Errorf("too little money: %v\n%s", err, out)
 	}
 	lies.Store(true)
-	out, err := live("-spend", "20", "-backend", "fake")
+	out, err := live("--spend", "20", "--backend", "fake")
 	if err == nil || !strings.Contains(out, "plain: the backend wrote more than the 64 tokens") || !strings.Contains(out, "plain: the gateway could not read the use") {
 		t.Errorf("a false backend: %v\n%s", err, out)
 	}
